@@ -383,6 +383,55 @@ class PalaceTests(unittest.TestCase):
         self.assertEqual(["evt-000001"], [e["id"] for e in self.client.replay_events()])
         self.assertNotIn("order", self.hub.calls("mempalace_event_list")[0])
 
+    def test_ordered_profiles_replay_with_optional_writer_and_native_order(self):
+        for writer, native_order in ((False, False), (True, False),
+                                     (False, True), (True, True)):
+            with self.subTest(writer=writer, native_order=native_order):
+                self.hub.tools = tool_fixture()
+                properties = self.hub.tools[1]["inputSchema"]["properties"]
+                if writer:
+                    properties["writer"] = {"type": "string"}
+                if native_order:
+                    properties["order"] = {
+                        "type": "string",
+                        "description": (
+                            "'desc' (newest first, default without cursor) or 'asc' "
+                            "(chronological forward, default with since_event_id, optional)"
+                        ),
+                    }
+                self.hub.events = [stored_event(1), stored_event(2)]
+                self.hub.requests.clear()
+                client = PalaceClient(self.hub.url, STREAM, timeout=1)
+                self.assertEqual(["evt-000001", "evt-000002"],
+                                 [event["id"] for event in client.replay_events()])
+                calls = self.hub.calls("mempalace_event_list")
+                self.assertEqual([None, "evt-000002"],
+                                 [arguments.get("since_event_id") for arguments in calls])
+                for arguments in calls:
+                    self.assertEqual("asc", arguments["order"])
+                    self.assertNotIn("writer", arguments)
+                    self.assertIs(False, arguments["preview"])
+
+    def test_optional_writer_does_not_allow_unknown_or_required_filters(self):
+        for field, schema, required, code in (
+            ("offset", {"type": "integer"}, [], "unsupported_profile"),
+            ("writer", {"type": "integer"}, [], "unsupported_schema"),
+            ("writer", {"type": "string"}, ["writer"], "unsupported_schema"),
+        ):
+            with self.subTest(field=field, schema=schema, required=required):
+                self.hub.tools = tool_fixture()
+                self.hub.tools[1]["inputSchema"]["properties"][field] = schema
+                self.hub.tools[1]["inputSchema"]["required"] = required
+                self.assert_palace_error(code, self.client.discover)
+        self.assertEqual([], self.hub.calls("mempalace_event_list"))
+
+    def test_unrecognized_string_order_contract_is_rejected(self):
+        self.hub.tools[1]["inputSchema"]["properties"]["order"] = {
+            "type": "string", "description": "Order events by timestamp",
+        }
+        self.assert_palace_error("unsupported_schema", self.client.discover)
+        self.assertEqual([], self.hub.calls("mempalace_event_list"))
+
     def test_absence_of_order_and_config_override_do_not_prove_ascending(self):
         self.hub.tools = tool_fixture(ordered=False)
         self.hub.tools[1]["description"] = "List events."
