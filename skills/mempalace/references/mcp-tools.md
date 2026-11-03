@@ -9,6 +9,7 @@ The MCP server exposes ~30 tools, all prefixed `mempalace_*`. Discoverable via t
 You don't need these if you discover the schema first — but they explain the failure mode. Prose about "drawers", "facts", and "diary entries" tends to prime three wrong guesses:
 
 - `add_drawer` — models invent a `title` param. There is none; the searchable lead line goes inside `content`.
+- `add_drawer` — `added_by` is optional and defaults to `"mcp"`; set it to the agent identity. Origin/approval go in the content's provenance line (no server field).
 - `kg_add` — models pass `fact` (colliding with other tools' `fact` param) or `source`. It's a triple: `subject` / `predicate` / `object`, with provenance under `source_file` / `source_drawer_id` / `source_closet`.
 - `diary_write` — models omit `agent_name`, assuming the wing is derived. `agent_name` is required.
 

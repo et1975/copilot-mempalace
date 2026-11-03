@@ -182,7 +182,8 @@ See the [exact correction contract](references/native.md#acceptance-rejection-an
 
 Preserve the approved plan **verbatim** through artifact MCP before decomposition;
 retain canonical ID, SHA-256 and size. Duplicate-check, then file a searchable
-drawer in the project's `plans` room with objective, stages, artifact ID/hash.
+drawer in the project's `plans` room with objective, stages, artifact ID/hash,
+led by `Origin: agent · Approval: <user's approval quote>`.
 This index contains no task status/ownership; the artifact wins any disagreement.
 Artifact failure blocks ingestion; report index failure without replacing provenance.
 The root holds concise objective, aggregate acceptance, scope/budgets and artifact
