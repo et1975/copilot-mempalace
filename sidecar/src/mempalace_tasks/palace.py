@@ -556,6 +556,8 @@ class PalaceClient:
         if "order" in properties:
             expected_ordered = {**_LIST_TYPES, "topic": "string",
                                 "before_event_id": "string", "order": "string"}
+            if "writer" in properties:
+                expected_ordered["writer"] = "string"
             if set(properties) != set(expected_ordered):
                 _fail("unsupported_profile", "Unknown ordered event-list profile")
             order_schema = properties["order"]
