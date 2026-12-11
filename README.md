@@ -78,13 +78,14 @@ audit hook that nags when an external tool is about to run without a prior `memp
   is proposed upstream as MemPalace/mempalace#1921.
   See [`skills/dreaming/references/pipeline.md`](skills/dreaming/references/pipeline.md) for the contract.
 - **[Drawer-backed procedural learning](skills/dreaming/references/procedural.md)** — an optional
-  `dream_procedure.py` CLI (`propose`, `validate`, `review`, `outcome`, `guidance`, `explain`).
+  `dream_procedure.py` CLI (`propose`, `validate`, `review`, `outcome`, `guidance`, `explain`, `impact`).
   Immutable event drawers retain original evidence, explicit reviewed outcomes and full lineage;
   deterministic decay/maturity is observed usefulness, never KG authority or logical truth.
   Guidance is exact-repository, read-only and bounded to five combined items / 6,000 serialized
   characters. No automatic enrollment, inferred feedback, textual inversion, new database or model
   download. Supported boundary: existing SQLite-exact palace, installed local MiniLM; WAL-aware
-  read-only access works with an open writer. Other backends/loaders are refused, not converted.
+  read-only access works with an open writer. Other backends/loaders are refused, not converted,
+  except for the `impact` command's Chroma inventory-only diagnostics.
 - **[skills/contemplate/SKILL.md](skills/contemplate/SKILL.md)** — on-demand deductive reasoning over the
   MemPalace KG: run `derive` inline when the user asks what follows, then adjudicate
   `materialize` / `skip` / `reject_rule` candidates. It shares the same Python mechanics in
@@ -207,6 +208,15 @@ are distinct; optional separately consented receipts record only agent-reported
 history. Advice/receipt refusal never suppresses independent ordinary context.
 No automatic hook registration, live consent, outcome attribution or pinned-cache
 host capability is enabled here.
+
+Use `dream_procedure.py impact --palace PATH --wing PROJECT --repository owner/repository`
+to inspect recorded evidence without enabling advice. The report separates stored
+receipt/application history and explicit outcomes from scoring and unmeasured
+activity; missing records do not establish that advice was never used. On Chroma,
+the report provides a read-only native inventory and marks validated procedural
+history unavailable; it does not enable advice or procedural publication there.
+Neither inventory counts nor recorded successful outcomes establish causal benefit
+or time saved. See the [reporting contract](skills/dreaming/references/procedural.md).
 
 First run the deterministic procedural
 tests on throwaway storage, using `TEST_PY` with the existing MemPalace/model
