@@ -88,6 +88,30 @@ def _cosine_matrix(vectors) -> np.ndarray:
     return sims
 
 
+def cosine_rows(vectors, *, dtype=float):
+    """Yield exact cosine rows using bounded blocks instead of an n-by-n matrix."""
+    n = len(vectors)
+    by_dim: dict[int, list[int]] = {}
+    for index, vector in enumerate(vectors):
+        if vector is not None and len(vector):
+            by_dim.setdefault(len(vector), []).append(index)
+    groups = []
+    for indexes in by_dim.values():
+        matrix = np.asarray([vectors[index] for index in indexes], dtype=dtype)
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        np.divide(matrix, norms, out=matrix, where=norms != 0)
+        groups.append((np.asarray(indexes), matrix))
+    for start in range(0, n, 128):
+        stop = min(start + 128, n)
+        block = np.zeros((stop - start, n), dtype=dtype)
+        for indexes, matrix in groups:
+            selected = (indexes >= start) & (indexes < stop)
+            if np.any(selected):
+                block[np.ix_(indexes[selected] - start, indexes)] = matrix[selected] @ matrix.T
+        for local_index, row in enumerate(block):
+            yield start + local_index, row
+
+
 def _mean_vectors(vectors: list[list[float]]) -> list[float]:
     vectors = [v for v in vectors if v]
     if not vectors:
@@ -163,30 +187,27 @@ def cluster_duplicates(drawers: list[dict[str, Any]], tau: float) -> list[dict[s
     n = len(drawers)
     uf = _UnionFind(n)
     sims: dict[tuple[int, int], float] = {}
-    sim_matrix = _cosine_matrix([d.get("embedding") or [] for d in drawers])
-    rows, cols = np.triu_indices(n, k=1)
-    matches = sim_matrix[rows, cols] >= tau
-    for i_np, j_np, s_np in zip(rows[matches], cols[matches], sim_matrix[rows[matches], cols[matches]]):
-        i, j = int(i_np), int(j_np)
-        s = float(s_np)
-        uf.union(i, j)
-        sims[(i, j)] = s
+    for i, row in cosine_rows([d.get("embedding") or [] for d in drawers]):
+        for j_np in np.flatnonzero(row[i + 1:] >= tau) + i + 1:
+            j = int(j_np)
+            uf.union(i, j)
+            sims[(i, j)] = float(row[j])
 
     comps: dict[int, list[int]] = {}
     for i in range(n):
         comps.setdefault(uf.find(i), []).append(i)
 
+    pairs_by_root: dict[int, list[dict[str, Any]]] = {}
+    for (i, j), similarity in sims.items():
+        pairs_by_root.setdefault(uf.find(i), []).append(
+            {"a": drawers[i]["id"], "b": drawers[j]["id"], "sim": round(similarity, 4)}
+        )
     clusters = []
-    for members in comps.values():
+    for root, members in comps.items():
         if len(members) < 2:
             continue
         members.sort()
-        pair_sims = [
-            {"a": drawers[i]["id"], "b": drawers[j]["id"], "sim": round(sims[(i, j)], 4)}
-            for i in members
-            for j in members
-            if i < j and (i, j) in sims
-        ]
+        pair_sims = pairs_by_root.get(root, [])
         clusters.append({"members": [drawers[k] for k in members], "pair_sims": pair_sims})
     return clusters
 
@@ -197,11 +218,9 @@ def compute_redundancy(drawers: list[dict[str, Any]]) -> dict[str, float]:
     n = len(drawers)
     if n < 2:
         return scores
-    sim_matrix = _cosine_matrix([d.get("embedding") or [] for d in drawers])
-    np.fill_diagonal(sim_matrix, 0.0)
-    row_max = np.maximum(sim_matrix, 0.0).max(axis=1)
-    for i, d in enumerate(drawers):
-        scores[d["id"]] = float(row_max[i])
+    for index, row in cosine_rows([d.get("embedding") or [] for d in drawers]):
+        row[index] = 0.0
+        scores[drawers[index]["id"]] = max(0.0, float(row.max()))
     return scores
 
 
@@ -558,6 +577,10 @@ def build_prune_worklist(
                 "topic": metadata.get("topic") or c.get("topic") or c.get("room"),
                 "pinned": bool(metadata.get("pinned", c.get("pinned", False))),
                 "salience": c["salience"],
+                "native_salience": c.get("native_salience", {
+                    "status": "unknown", "benefit": "unknown", "values": None,
+                    "reason": "native activity not evaluated",
+                }),
                 "decision": None,
             }
         )

@@ -8,6 +8,8 @@ dir (default `HOME/palace`). Keep the two distinct when backing up or importing.
 ├── config.json                       <- palace_path -> ~/.mempalace/palace
 ├── knowledge_graph.sqlite3           <- optional historical KG
 ├── tunnels.json
+├── hallways.sqlite3                  <- hallway store + optional WAL/SHM
+├── hallways.json*                    <- legacy JSON / migration copies
 ├── wal/  locks/
 └── palace/                           <- DATA
     ├── chroma.sqlite3                <- vectors + drawer metadata
@@ -15,8 +17,10 @@ dir (default `HOME/palace`). Keep the two distinct when backing up or importing.
     ├── sqlite_exact.sqlite3          <- SQLite-exact drawers
     ├── logstream.sqlite3             <- task events AND artifacts/link tables
     ├── replica.json                  <- stable log provenance, not restore epoch
+    ├── drawer_revisions.jsonl        <- prior verbatim drawer text/metadata
     ├── <uuid>/*.bin                  <- HNSW index
-    └── .mempalace/origin.json        <- embedder identity (critical)
+    ├── mempalace_embedder.json      <- Chroma embedder identity, if present
+    └── .mempalace/origin.json        <- optional corpus-origin classification
 ```
 
 ## DATA and physical backups
@@ -36,7 +40,9 @@ runtime version is unknown and the middle alias is set, provide `--data-path`.
 Configured DATA outside HOME or in a linked/control subtree is refused.
 Physical inventory and checkpointing cover both HOME and DATA KGs when present,
 including their WAL/SHM files; task-safe backup and restore writer exclusions
-also cover both. Both task and memory-only captures record DATA in
+also cover both and hallway SQLite beside DATA. With nested DATA this hallway
+store need not sit directly in HOME; existing uncovered hallway storage is an
+error. Both task and memory-only captures record DATA in
 `.palace-backup.json`, so restores do not use old live config or environment.
 
 The current user's historical state KG can lie outside these covered KG
@@ -49,6 +55,13 @@ The canonical writer lease is always under the **current user's**
 `~/.mempalace/locks/mine_palace_<16-hex-canonical-DATA-hash>.lock`, even for a
 different backup HOME. Keep this inode and namespace continuously in place.
 Publication moves content entries, not HOME or its `locks/`/`server/` controls.
+
+Native 3.12 hallway readers can still read legacy JSON until the first write
+imports it transactionally into `hallways.sqlite3` and moves the JSON aside.
+Keep both the SQLite/WAL state and any JSON/migration copies. A read-only
+checkup does not authorize that migration. Whole-tree restic capture also
+preserves `DATA/drawer_revisions.jsonl`; it is not recoverable from the redacted
+write log alone.
 
 ## Logical wing export/import
 
@@ -71,6 +84,10 @@ Publication moves content entries, not HOME or its `locks/`/`server/` controls.
 - The import **preflight** aborts when the resolved Chroma DB does not exist
   unless `--create-new-palace`. This guards against the common mistake of
   pointing `--palace` at the DATA dir and creating a stray Chroma DB.
+- Logical export uses the literal stored wing spelling, unlike native ordinary
+  alias reads. It refuses native escaped stored-text records and does not
+  preserve revision history, hallway state, all metadata or source-byte stamps;
+  use physical backup for those.
 
 ## mempalace quirk: brand-new palaces
 

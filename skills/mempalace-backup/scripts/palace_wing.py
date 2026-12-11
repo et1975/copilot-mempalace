@@ -219,6 +219,11 @@ def read_wing_drawer_rows(palace: str, wing: str) -> list[dict[str, Any]]:
                     )
                 )
                 meta[key] = value
+            if meta.get("_mempalace_escaped"):
+                raise ValueError(
+                    "Native escaped stored text is not supported by this logical exporter; "
+                    "use a whole-palace physical backup to preserve source bytes."
+                )
             text = meta.pop("chroma:document", "") or ""
             rows.append({"id": embedding_id, "text": text, "metadata": meta})
         return rows
@@ -583,7 +588,7 @@ def write_md_dir(records: list[dict[str, Any]], out_dir: str) -> str:
     index = []
     for i, drawer in enumerate(drawers):
         fname = lib.md_drawer_filename(drawer, i)
-        with open(os.path.join(wing_dir, fname), "w", encoding="utf-8") as fh:
+        with open(os.path.join(wing_dir, fname), "w", encoding="utf-8", newline="") as fh:
             fh.write(lib.encode_drawer_md(drawer))
         index.append({
             "drawer_id": drawer.get("orig_drawer_id"),
@@ -649,7 +654,8 @@ def read_md_dir(path: str, *, for_replay: bool = False) -> list[dict[str, Any]]:
         if not cf or cf in seen_files:
             continue
         seen_files.add(cf)
-        text = (wing_dir / cf).read_text(encoding="utf-8")
+        with (wing_dir / cf).open(encoding="utf-8", newline="") as handle:
+            text = handle.read()
         records.append(lib.decode_drawer_md(text, for_replay=for_replay))
 
     kg_file = manifest.get("kg_file")

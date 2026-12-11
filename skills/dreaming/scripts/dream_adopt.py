@@ -600,6 +600,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--archive-file", default=None,
                     help="Append-only archive JSONL path for merge/prune deletes (default: <palace>/dream-archive.jsonl)")
     ap.add_argument("--dry-run", action="store_true", help="Print planned changes; write nothing")
+    ap.add_argument("--mcp-hub", action="store_true",
+                    help="Use the bound palace's existing local HTTP MCP writer; never fall back locally")
     ap.add_argument("--rules", default=None,
                     help="Path to ontology config (default: <palace>/ontology.json)")
     ap.add_argument("--skips", default=None,
@@ -631,6 +633,13 @@ def main(argv: list[str] | None = None) -> int:
     with open(args.decisions, encoding="utf-8") as fh:
         worklist = json.load(fh)
     task = args.task or _task_from_worklist(worklist)
+    if args.mcp_hub and task not in {"merge", "prune", "pattern", "reflect"}:
+        ap.error("--mcp-hub supports drawer adoption only, not KG mutations")
+    if args.mcp_hub and task in {"merge", "prune"} and not args.dry_run:
+        ap.error(
+            "--mcp-hub cannot atomically archive revision history and delete; "
+            "use an exclusive offline local writer for merge/prune")
+    writer_options = {"use_hub": True} if args.mcp_hub else {}
 
     if args.dry_run:
         if task == "contradiction":
@@ -750,7 +759,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif task == "pattern":
         decisions = _resolve_pattern_decisions(worklist)
-        report = apply_pattern_decisions(decisions, dream_palace.MempalaceWriter(), _min_support(worklist))
+        report = apply_pattern_decisions(
+            decisions, dream_palace.MempalaceWriter(**writer_options), _min_support(worklist))
         print(
             f"adopted (pattern): surfaced {report['surfaced']}, skipped {report['skipped']}, "
             f"errors {len(report['errors'])}",
@@ -760,7 +770,7 @@ def main(argv: list[str] | None = None) -> int:
         decisions = _resolve_decisions(worklist)
         with dream_palace.palace_mutation_lock(path):
             decisions, preflight_errors = _preflight_merge_decisions(path, decisions)
-            writer = dream_palace.MempalaceWriter()
+            writer = dream_palace.MempalaceWriter(**writer_options)
             archiver = dream_palace.Archiver(path, writer=writer, archive_path=args.archive_file)
             report = _add_preflight_errors(
                 apply_merge_decisions(decisions, writer, archiver),
@@ -776,7 +786,9 @@ def main(argv: list[str] | None = None) -> int:
         with dream_palace.palace_mutation_lock(path):
             decisions, preflight_errors = _preflight_prune_decisions(path, decisions)
             report = _add_preflight_errors(
-                apply_prune_decisions(decisions, dream_palace.Archiver(path, archive_path=args.archive_file)),
+                apply_prune_decisions(decisions, dream_palace.Archiver(
+                    path, archive_path=args.archive_file,
+                    writer=dream_palace.MempalaceWriter(**writer_options))),
                 preflight_errors,
             )
         print(
@@ -820,9 +832,10 @@ def main(argv: list[str] | None = None) -> int:
     elif task == "reflect":
         decisions = _resolve_reflect_decisions(worklist)
         decisions, errs = _preflight_reflect_decisions(path, decisions)
+        writer = dream_palace.MempalaceWriter(**writer_options)
         report = _add_preflight_errors(
-            apply_reflect_decisions(decisions, dream_palace.MempalaceWriter(),
-                                    tunneler=dream_palace.MempalaceTunneler()), errs)
+            apply_reflect_decisions(decisions, writer,
+                                    tunneler=dream_palace.MempalaceTunneler(writer)), errs)
         _print_errors(report)
         print(
             f"adopted (reflect): surfaced {report['surfaced']}, skipped {report['skipped']}, "

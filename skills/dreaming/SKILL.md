@@ -104,6 +104,23 @@ For an *attended* run, `dream_adopt.py --dry-run` first previews the exact
 writes. For an *unattended* dream (the default), skip the separate dry-run and
 adopt with `--verify` in one call — the adjudication already is the decision.
 
+When a running local HTTP MCP server owns the palace writer lock, add
+`--mcp-hub` to `dream_adopt.py` for merge, prune, pattern, or reflect adoption.
+This routes sanctioned drawer/tunnel tool calls through the existing owner,
+using MemPalace's per-palace server registry and authentication helper. It
+requires a live, writable, matching local hub and never falls back to another
+writer. Do not stop the shared server or bypass its lock. Transport failures
+can leave an unknown write outcome: reconcile the exact effects before retrying.
+Archival, source protection, drift checks and delete readback remain in place;
+this is still cooperative local maintenance, not an atomic distributed transaction.
+KG tasks do not support this flag.
+
+Collection-wide wing enumeration and logical drawer loading use bounded pages
+to avoid Chroma's SQL-variable limit. Merge, redundancy and constructive
+reflection compare vectors in bounded blocks rather than allocating a full
+all-pairs matrix. Computation and dense merge evidence can still be quadratic;
+paging does not guarantee a snapshot under concurrent changes.
+
 For a mempalace tool install, prefer the interpreter that owns the package:
 
 ```bash
@@ -142,6 +159,46 @@ legitimately yields few themes.
 Prune and merge both archive superseded/deleted records to an append-only JSONL
 before the sanctioned delete; `--archive-file` sets the path for either (default
 `<palace>/dream-archive.jsonl`):
+
+New records include `revision_history` (schema 1), including native revisions for
+the logical parent and physical members. The complete native history log is
+validated before deletion; torn, malformed, duplicate or unsupported records
+refuse the operation rather than relying on the native loader's lossy skipping.
+Keep archives private: they contain prior verbatim text as well as current rows.
+Archive/delete requires an admitted **exclusive local MCP writer lease** held
+across capture and deletion. `--mcp-hub` cannot provide an atomic revision
+snapshot/delete operation and refuses destructive merge/prune; add-only
+pattern/reflect remain available through the hub. Dispatcher admission alone is
+not proof that an exclusive lease was acquired.
+
+`dream_restore.py --palace <p> [--archive-file <f>]` restores revision-aware
+records with their exact physical IDs, documents, metadata, embeddings and
+revision IDs/timestamps; existing physical/logical identities or conflicting
+revision IDs are refused, never overwritten. Physical archives also carry
+`embedder_identity` (schema 1), read from the native collection's recorded model
+identity. Unknown source identity refuses archive/delete; missing, unsupported
+or mismatched source/target identities refuse restore before history or rows
+are written. Matching vector widths or MemPalace versions do not establish model
+identity. Physical records lacking this identity do not fall back to logical
+replay. Legacy records without
+`revision_history` retain logical replay with newly minted IDs and recomputed
+embeddings. Unsupported native revision replay fails closed. Source-only and
+procedural events/evidence/receipts remain refused in both formats, including
+historical revisions: use coherent whole-palace recovery for identity-bound
+state. Restore honors read-only, integrity, stale-library and peer-writer gates.
+History is durable before rows are added; a partial/unknown outcome requires
+inspection and reconciliation, not blind retry or compensating deletion.
+These cooperating-writer locks are not a cross-file transaction or protection
+against code that bypasses native writer ownership.
+Backend-decoded stored text (including NUL/surrogateescaped content) is preserved.
+Raw rows still carrying `_mempalace_escaped` are refused before deletion or replay,
+not interpreted as ordinary source text; use a compatible backend or physical
+recovery instead.
+SQLite physical replay preserves legacy metadata without initializing new
+fields. Native backend encoding, indexing, write locks and overview-cache
+invalidation remain in place. If a backend's own normalization would alter the
+archived metadata, archive/delete and physical replay refuse rather than
+commit changed rows.
 
 ```bash
 "$MPY" "$DREAM_SCRIPTS/dream_harvest.py" --palace <palace> --task prune --wing <wing> \
@@ -237,6 +294,13 @@ For each `"kind": "prune"` item, read the drawer text and salience components
 (`age_days`, `kg_degree`, `redundancy`, `negatives`, `v`). Default to **KEEP**:
 omitted decisions are treated as keep, and pruning should be deliberate even
 though it is archived to JSONL and reversible.
+
+`native_salience` is separate read-only review evidence from the installed
+native dynamics API. Its status is `available`, `unknown` when activity fields
+were not recorded/cannot be evaluated, or `unavailable` when the API is absent.
+`benefit` remains `unknown`: native lazy-decayed strength, stability, activation
+time and access count describe activity, not usefulness or causal task impact.
+They do not change `v`, thresholds, candidate selection or deletion policy.
 
 - **Prune** — only for clearly low-value, stale, redundant, or one-off drawers:
   ```json
@@ -429,8 +493,8 @@ External deletion is still possible; never claim tamper-proof storage.
 Future `kind`s are reserved — see [`references/pipeline.md`](references/pipeline.md)
 for the full contract, formal task formulations, and the mempalace API facts the
 scripts rely on. A shadow palace for search-based preview (instead of file-based
-review) and upstream native drawer salience (MemPalace/mempalace#1921) are
-documented future enhancements.
+review) remains a documented future enhancement. Native drawer salience is
+available as read-only pruning-review context where the installed API supports it.
 
 ## Tests
 

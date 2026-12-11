@@ -113,6 +113,11 @@ class DrawerCollection:
     def __init__(self, rows=None):
         self.rows = rows if rows is not None else {}
 
+    def get_stored_embedder_identity(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(model_name="fixture-model", dimension=0)
+
     def get(self, *, ids=None, where=None, include=None, limit=None, offset=0):
         rows = [deepcopy(row) for key, row in sorted(self.rows.items())
                 if (ids is None or key in ids) and matches(row["metadata"], where)]
@@ -147,8 +152,9 @@ class DrawerCollection:
 
 def sanctioned_writer(path, collection, *, native=False, chunk_size=100000):
     writer = dream_palace.MempalaceWriter.__new__(dream_palace.MempalaceWriter)
+    writer._use_hub = False
     writer.palace_path = path
-    writer.mutation = lambda *args: nullcontext()
+    writer.mutation = lambda *args, **kwargs: nullcontext()
     if native:
         def add(wing, room, content, added_by, metadata):
             return collection.add(wing, room, content, added_by, metadata, chunk_size)

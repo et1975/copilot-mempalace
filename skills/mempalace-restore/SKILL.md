@@ -56,7 +56,7 @@ and `daemon wait` requires a job ID, not a wait-for-stop invocation.
 ```bash
 restic snapshots --tag palace
 restic ls <snapshot-id>
-restic find origin.json
+restic find mempalace_embedder.json
 restic find chroma.sqlite3
 restic find sqlite_exact.sqlite3
 ```
@@ -80,6 +80,9 @@ path of the companion `mempalace-backup/scripts/` directory (checkout or install
 skill, including `palace_restore_io.py` and `palace_runtime.py`). This restore
 skill has no local `scripts/` directory. Use the interpreter from the running
 server's MemPalace installation, rather than the helper's `python3` shebang.
+MemPalace 3.12 requires Python 3.10+; preserve the snapshot's backend and
+embedder configuration rather than selecting a model merely because it is
+the new runtime's default.
 
 ```bash
 "$MPY" "$BACKUP_SCRIPTS/palace_backup.py" --palace ~/.mempalace \
@@ -110,6 +113,12 @@ path under the target, for example
 `config.json`, `palace/`, `wal/`, and `tunnels.json` land directly under the
 restore target. The DATA-local KG stays under `palace/` in the default layout;
 an optional historical HOME-level KG stays alongside `config.json`.
+Also retain `DATA/drawer_revisions.jsonl` and the hallway SQLite store beside
+DATA, including any committed WAL and legacy/migrated `hallways.json` copies.
+The helper validates/checkpoints existing hallway SQLite with other covered
+databases; it does not migrate JSON, replay revisions or rewrite source text.
+Native deletion can purge drawer revisions, so a post-deletion snapshot is not
+a substitute for one captured before deletion.
 
 **Procedural closure is checked before publication or reconnection.** The helper
 discovers procedural wings and runs the read-only
@@ -191,22 +200,28 @@ identity problem.
 
 ## Critical: embedder identity
 
-`~/.mempalace/palace/.mempalace/origin.json` is **critical**. It records the
-embedder identity used to build the vector index. If a restore lacks
-`origin.json`, or it mismatches the current embedder, semantic search can return
-nothing or fail even when SQLite data exists.
+For Chroma, `DATA/mempalace_embedder.json` records embedder identity by
+collection. Preserve it when present and use the matching embedding model.
+Other backends can store identity in their own database metadata. A model
+mismatch can break semantic search even when the drawer database is intact.
 
-Before declaring recovery complete:
+`DATA/.mempalace/origin.json` is unrelated: it is optional corpus-origin
+classification used by entity extraction. Preserve it if captured, but its
+absence is not a restore failure and does not require re-embedding. Do not
+fabricate it or require older snapshots to contain it.
+
+Before declaring recovery complete, verify search under the intended embedder:
 
 ```bash
-test -f ~/.mempalace/palace/.mempalace/origin.json
 mempalace search "<known term>"
 ```
 
-If the file is missing or mismatched, restore the matching `origin.json` from the
-same snapshot as the palace, or re-embed/rebuild the palace under the intended
-embedder. Do not mix an index and origin metadata from different embedder
-configurations.
+If the runtime reports unknown or mismatched embedder identity, establish the
+original model from the snapshot/runtime configuration before recording its
+identity or deliberately rebuilding under a different model. Do not mix an
+index and embedder metadata from different configurations.
+Changing models, re-embedding, migration and re-mining are separate explicit
+maintenance decisions, not automatic restore steps.
 
 ## Verify recovery
 
@@ -221,7 +236,7 @@ restic check
 
 - `repair-status`: SQLite rows and HNSW elements match.
 - `status`: wings/rooms/drawers are plausible for the expected snapshot.
-- `search`: known terms return hits, proving the embedder/origin pairing works.
+- `search`: known terms return hits, verifying the embedder/vector-store pairing.
 - `restic check`: the local backup repository is readable for future restores.
 
 The helper uses stdlib SQLite; no sqlite3 executable is required. A checkpoint
@@ -244,6 +259,12 @@ rejects the complete selected batch before any replay if archive scope, row
 metadata or trailers identify procedural events/sources. Dry-run also refuses;
 it cannot certify an unsafe replay as a valid preview. Ordinary selected
 archive records remain restorable.
+
+Logical bundles do not include native revision JSONL, hallway state,
+embeddings, all timestamps/salience metadata or original source-byte stamps.
+Native escaped stored-text rows are refused by this exporter's Chroma reader;
+ordinary display text is not an authoritative replacement for exact bytes.
+Use coherent physical restore for those preservation requirements.
 
 Whole-palace restic restore has a logical counterpart: importing a **single
 wing** produced by the `mempalace-backup` skill's
@@ -289,7 +310,15 @@ Behavior and caveats:
 
 - **Replay, not byte restore.** Drawers are re-added (new IDs, re-embedded).
   Metadata `add_drawer` cannot set (topic/hall/type/date) is preserved via a
-  content trailer.
+  content trailer. Other native metadata is not restored by that trailer.
+- **Names and time are not identity-preserving replay.** Export selects a literal
+  stored wing; native 3.12 reads may expand ordinary aliases, while new writes
+  canonicalize wing names. Confirm the destination instead of assuming alias
+  matches are a complete exported wing. Native timestamp parsing accepts older
+  naive local-time values alongside newer UTC-offset values; do not rewrite old
+  timestamps or compare mixed forms lexicographically. Replay creates fresh
+  native write timestamps, not the originals. Procedural exact-repository,
+  SQLite-exact and local MiniLM boundaries are unchanged.
 - **Idempotent merge.** Re-importing into the same wing skips near-duplicates via
   `check_duplicate` (`--dup-threshold`). `--into-wing`/`--force-add` bypass dedup
   (palace-wide dedup would otherwise skip a clone).

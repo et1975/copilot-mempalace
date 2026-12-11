@@ -25,7 +25,8 @@ The fix for all three is the same: run tool-search first and read the real schem
 | `mempalace_list_drawers` | List drawers in a wing/room |
 | `mempalace_get_drawer` | Fetch a single drawer by id |
 | `mempalace_get_taxonomy` | Full wing/room/drawer tree |
-| `mempalace_search` | Semantic search (args: `query`, optional `wing`, `room`) |
+| `mempalace_search` | Semantic search; 3.12 defaults to no distance cutoff. Set `max_distance` explicitly when needed; discover the installed schema. |
+| `mempalace_drawer_salience` (where exposed) | Native drawer strength/stability/activation/access evidence; missing fields are unknown, not zero or proof of no use. Not usefulness/impact evidence. |
 | `mempalace_check_duplicate` | Check whether a memory already exists before adding |
 | `mempalace_memories_filed_away` | Recently-filed drawer summary |
 | `mempalace_get_aaak_spec` | Retrieve the AAAK compression dialect spec |

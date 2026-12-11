@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from dream_lib import cosine_similarity
+from dream_lib import cosine_rows, cosine_similarity
 from dream_palace import (
     MempalaceWriter,
     _palace_embed,
@@ -409,10 +409,11 @@ def rank_survey_clusters(
         groups.setdefault(len(item["embedding"]), []).append(item)
 
     for group in groups.values():
-        similarities = _cosine_matrix([item["embedding"] for item in group])
         ids = np.asarray([item["id"] for item in group], dtype=object)
-        for anchor_index, anchor in enumerate(group):
-            row = similarities[anchor_index]
+        for anchor_index, row in cosine_rows(
+            [item["embedding"] for item in group], dtype=np.float32
+        ):
+            anchor = group[anchor_index]
             mask = (float(min_sim) <= row) & (row <= float(max_sim)) & (ids != anchor["id"])
             neighbor_indices = np.flatnonzero(mask)
             if neighbor_limit <= 0 or len(neighbor_indices) == 0:

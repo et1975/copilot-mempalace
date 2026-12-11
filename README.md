@@ -74,17 +74,22 @@ audit hook that nags when an external tool is about to run without a prior `memp
   Both merge and prune archive full originals before sanctioned deletion; semantic preservation still
   requires review. Re-harvest measures residual work, not a guaranteed global fixpoint. Existing KG
   premise loading can reconcile legacy provenance and ontology candidate commands explicitly write,
-  so the whole pipeline is not strictly read-only. Native drawer usage-frequency
-  is proposed upstream as MemPalace/mempalace#1921.
+  so the whole pipeline is not strictly read-only. Native drawer salience is
+  currently available where the installed surface exposes `strength`,
+  `stability`, `last_activated` and `access_count`. Missing/unavailable values
+  remain unknown; a zero access count means no recorded activations, not no usefulness.
+  Read-only salience review does not change default pruning, and counters or
+  structural audit scores are not usefulness or causal-impact evidence.
   See [`skills/dreaming/references/pipeline.md`](skills/dreaming/references/pipeline.md) for the contract.
 - **[Drawer-backed procedural learning](skills/dreaming/references/procedural.md)** — an optional
-  `dream_procedure.py` CLI (`propose`, `validate`, `review`, `outcome`, `guidance`, `explain`).
+  `dream_procedure.py` CLI (`propose`, `validate`, `review`, `outcome`, `guidance`, `explain`, `impact`).
   Immutable event drawers retain original evidence, explicit reviewed outcomes and full lineage;
   deterministic decay/maturity is observed usefulness, never KG authority or logical truth.
   Guidance is exact-repository, read-only and bounded to five combined items / 6,000 serialized
   characters. No automatic enrollment, inferred feedback, textual inversion, new database or model
   download. Supported boundary: existing SQLite-exact palace, installed local MiniLM; WAL-aware
-  read-only access works with an open writer. Other backends/loaders are refused, not converted.
+  read-only access works with an open writer. Other backends/loaders are refused, not converted,
+  except for the `impact` command's Chroma inventory-only diagnostics.
 - **[skills/contemplate/SKILL.md](skills/contemplate/SKILL.md)** — on-demand deductive reasoning over the
   MemPalace KG: run `derive` inline when the user asks what follows, then adjudicate
   `materialize` / `skip` / `reject_rule` candidates. It shares the same Python mechanics in
@@ -149,7 +154,7 @@ audit hook that nags when an external tool is about to run without a prior `memp
 ## Requirements
 
 - [MemPalace](https://github.com/mempalace/mempalace) installed (`uv tool install mempalace` or `pip install mempalace`).
-  Verify with `mempalace status`.
+  MemPalace 3.12 requires Python **3.10+**. Verify with `mempalace status`.
 - MemPalace exposed as an MCP server in your harness — see [Step 0](#step-0--register-mempalace-as-an-mcp-server) below.
 - Python 3 on `PATH` (for the hook). If Python is missing, the adapter cannot run or report capture status.
 - For save hooks, `MEMPALACE_PYTHON` must name the absolute path of an executable Python
@@ -163,6 +168,17 @@ audit hook that nags when an external tool is about to run without a prior `memp
   Actual validation ran on Linux/Python 3.12, not native macOS/Windows.
   [Offline preparation](sidecar/README.md#requirements-and-offline-setup) uses
   preprovisioned artifacts; service startup never builds/downloads packages.
+
+MemPalace 3.12 search has no default `max_distance` cutoff; explicitly set one
+for tighter recall. PQL `SEARCH` uses unquoted uppercase operators (`IN`,
+`LIMIT`, `SINCE`, `BEFORE`, `MAX_DISTANCE`); lowercase words remain search text.
+The checkup includes read-only `mempalace audit --json`, not an automatic repair
+or consent to local LLM work/external transmission. Each requires explicit
+opt-in, as do applying changes with `--yes`, migration, re-mining and model
+changes. Physical backups preserve revision JSONL, native source representations
+and hallway SQLite/legacy state; logical wing replay is not equivalent. See the
+backup/restore skills for limits, timestamp/wing alias behavior and preservation
+of embedder identity.
 
 ## Tests
 
@@ -207,6 +223,15 @@ are distinct; optional separately consented receipts record only agent-reported
 history. Advice/receipt refusal never suppresses independent ordinary context.
 No automatic hook registration, live consent, outcome attribution or pinned-cache
 host capability is enabled here.
+
+Use `dream_procedure.py impact --palace PATH --wing PROJECT --repository owner/repository`
+to inspect recorded evidence without enabling advice. The report separates stored
+receipt/application history and explicit outcomes from scoring and unmeasured
+activity; missing records do not establish that advice was never used. On Chroma,
+the report provides a read-only native inventory and marks validated procedural
+history unavailable; it does not enable advice or procedural publication there.
+Neither inventory counts nor recorded successful outcomes establish causal benefit
+or time saved. See the [reporting contract](skills/dreaming/references/procedural.md).
 
 First run the deterministic procedural
 tests on throwaway storage, using `TEST_PY` with the existing MemPalace/model
@@ -505,8 +530,11 @@ or migrate older status formats.
 The helper honors MemPalace's auto-save setting and resolves the **hooks**, not CLI,
 write-routing policy. If policy requires a missing daemon, it reports
 `daemon_required_unavailable`. If policy selects a running daemon, it reports
-`daemon_capture_unavailable`: that installed runtime's daemon tool path lacks the
-required writer admission. Neither case starts a daemon or falls back silently.
+`daemon_capture_unavailable`: gated dispatcher admission is necessary but does
+not establish retry-safe durable capture receipts. Interrupted daemon jobs may
+be replayed without a settled whole-batch outcome. Neither case starts a daemon,
+enqueues capture or falls back silently. Explicitly select a hooks direct-routing
+policy (which retains the gated stdio/hub path), or disable capture.
 
 For a policy-permitted non-daemon route, the helper uses the installed stdio MCP dispatcher,
 with its existing hub forwarding or guarded local writer admission. It does not

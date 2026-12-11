@@ -89,6 +89,26 @@ def test_wing_data_path_accepts_bom_in_config(tmp_path):
     assert config.read_bytes() == original
 
 
+def test_export_refuses_native_escaped_rows_before_writing_bundle(tmp_path):
+    home = tmp_path / "home"
+    db = home / "palace" / "chroma.sqlite3"
+    _create_chroma(db)
+    with contextlib.closing(sqlite3.connect(db)) as con:
+        con.execute(
+            "UPDATE embedding_metadata SET string_value = ? WHERE key = 'chroma:document'",
+            ("\x01mpesc:source\\0bytes",))
+        con.execute(
+            "INSERT INTO embedding_metadata (id, key, int_value) VALUES "
+            "(7, '_mempalace_escaped', 1)")
+        con.commit()
+    before = db.read_bytes()
+    out = tmp_path / "wing.jsonl"
+    with pytest.raises(ValueError, match="physical backup"):
+        pw.main(["export", "avs", "--palace", str(home), "--out", str(out)])
+    assert not out.exists()
+    assert db.read_bytes() == before
+
+
 def test_export_uses_populated_data_graph_instead_of_legacy(tmp_path):
     home = tmp_path / "home"
     legacy = home / "knowledge_graph.sqlite3"

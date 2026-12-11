@@ -123,8 +123,10 @@ Before writing anywhere, check the destination for existing notes to avoid dupli
 When the user asks for a "memory checkup" / "palace checkup":
 
 1. `mempalace_status` + `mempalace_kg_stats` + `mempalace_graph_stats` → growth & connectivity snapshot.
-2. `mempalace_diary_read` (recent entries) → scan for: searches that returned no useful hits (recall gaps), repeated saves on the same topic (consolidation candidates), sessions with zero activity that should have had some.
-3. Report concisely: growth deltas, top recall gaps, suggested consolidations. Offer to act on each.
+2. Run native read-only `mempalace audit --json` for organization/navigation diagnostics (`mempalace --palace <DATA> audit --json` for a selected data directory). If unavailable, report the capability gap; do not substitute a repair.
+3. `mempalace_diary_read` (recent entries) → scan for: searches that returned no useful hits (recall gaps), repeated saves on the same topic (consolidation candidates), sessions with zero activity that should have had some.
+4. Report structural audit scores separately from recall gaps and observed usefulness. Native salience (`strength`, `stability`, `last_activated`, `access_count`) is available where exposed by the installed surface; missing/unavailable fields are unknown, not zero. An explicit zero access count means no recorded activations, not no usefulness. Neither frequency nor structural scores prove benefit or causal impact, and salience review does not change default pruning or procedural eligibility.
+5. Offer repairs/consolidation separately. A checkup authorizes no deletion, migration, `repair`, applying changes with `--yes`, model change, or LLM/network action. Local LLM work and external transmission each require explicit opt-in.
 
 For deeper workflow docs (init, mine, full search/status walkthrough), invoke the `mempalace` skill.
 

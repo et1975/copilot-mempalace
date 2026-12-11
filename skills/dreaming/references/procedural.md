@@ -16,7 +16,10 @@ metadata, natively or in the existing `<!--dreaming-meta: ...-->` trailer.
 Event chunks are reassembled without inserted delimiters. Records are historic,
 not instructions: resolve them through `guidance`/`explain` before use.
 
-New procedural commands support **existing SQLite-exact palaces only**. Strict
+New procedural commands support **existing SQLite-exact palaces only**, except
+[`impact` inventory-only diagnostics](#recorded-evidence-impact-report), which
+can inspect Chroma metadata read-only without validating procedural history or
+enabling advice. Strict
 read commands (`validate`, `guidance`, `task-guidance`, `use-check`, `explain`, `status`, `draft`,
 `feedback-prepare`, `feedback-adjudicate`,
 `receipt-get`, `delivery-status`, and write-command preparation/
@@ -562,6 +565,60 @@ same per-record limit and aggregate warning headroom as explicit capture.
 Health uses no embedding, host-session lookup, writer, capture, migration,
 repair or stored score. Python:
 `dream_procedural_palace.procedural_status(palace, wing, repository, *, as_of)`.
+
+### Recorded-evidence impact report
+
+```bash
+"$MPY" "$DREAM_SCRIPTS/dream_procedure.py" impact --palace "$PALACE" --wing project \
+  --repository owner/repository
+```
+
+`impact` inventories existing native procedural records without enrolling rules,
+publishing receipts or feedback, loading an embedder, or consulting a host session
+store. It does not accept `--session-store`. Ordinary lesson/workflow drawers and
+diary usefulness statements are not formal procedural records or measured benefit.
+The existing `status` command remains source/lifecycle health, independent of
+receipt integrity.
+
+Schema 1 separates wing-wide `native_inventory` from repository-scoped rule
+history. Inventory reports `physical` storage records and reconstructed `logical`
+drawers for `events`, `sources`, and `receipts`. The explicit inventory scope has
+`repository_filter:"unavailable"`: counts do not establish which repository a
+record belongs to. Wing matching is exact, without ordinary-retrieval aliases.
+Incomplete pages, chunks, conflicting markers and exceeded bounds fail rather
+than return partial counts.
+
+On the supported SQLite-exact backend, `validated_history:"available"` uses the
+existing event projection, published-source validation and receipt readers.
+`rules` lists current definitions, maturity, eligibility and suppression reasons,
+including held/stale/retired rules and receipt-only rule IDs whose current
+definition is unavailable. Reading lists delivery receipt IDs and occurrence
+counts: these receipts acknowledge `read_full_packet`, not merely an offered
+pointer. Application IDs distinguish `applied` and `not_applied`; repeated action
+occurrences remain separate, and delivery/rule pairs without reports stay
+unknown. Explicit outcome event counts retain helpful, harmful and neutral
+history separately from the existing decayed, source-session-deduplicated score
+with harmful precedence. No application/outcome pairing or conversion rate is
+inferred. Source failures return `status:"blocked"` and nonzero with diagnostics;
+unreadable event or receipt storage is an error, not empty history.
+
+For a Chroma palace, the same command provides **diagnostics only** by opening its
+existing SQLite metadata read-only, with a consistent committed-WAL snapshot and
+no persistent Chroma client. It reports `validated_history:"unsupported_backend"`
+and `rules:null`: native metadata/chunk inventory is not procedural body,
+source, receipt or rule-history validation and does not enable advice, enrollment
+or feedback. The configured collection and one metadata segment must exist in a
+recognized schema. Unsupported schemas, missing documents, ambiguous storage
+or incomplete WAL/SHM pairs fail explicitly; the command never repairs storage.
+
+`evidence_status:"no_recorded_evidence"` means no native records were found in
+the exact wing, not that no advice was offered, read or applied.
+`native_records_present` means stored records exist, not that they are valid
+guidance or useful. `status:"ok"` means the requested report succeeded, not that
+the procedural backend is enabled or the rules work. `unmeasured_stages`
+explicitly includes offered-only exposure, intention, actual usage, causal
+effect and efficiency. Receipts remain optional agent-reported history;
+outcomes remain explicit reviewed attributions, not measured causal benefit.
 
 ### Nonpublishing grounded drafts
 

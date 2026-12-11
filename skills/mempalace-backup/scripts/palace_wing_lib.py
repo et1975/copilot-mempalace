@@ -365,6 +365,8 @@ def decode_trailer(content: str) -> tuple[str, dict[str, Any]]:
 MD_DRAWER_MARKER = "mempalace-drawer"
 _MD_OPEN = f"<!--{MD_DRAWER_MARKER}\n"
 _MD_CLOSE = "\n-->\n"
+_MD_OPEN_RE = re.compile(re.escape(_MD_OPEN[:-1]) + r"(\r\n|\r|\n)")
+_MD_CLOSE_RE = re.compile(r"(?:\r\n|\r|\n)-->(?:\r\n|\r|\n)")
 _MD_HEADER_FIELDS = frozenset({"wing", "room", "drawer_id", "added_by", "source_file", "extra"})
 
 
@@ -393,17 +395,19 @@ def decode_drawer_md(text: str, *, for_replay: bool = False) -> dict[str, Any]:
 
     Inverse of ``encode_drawer_md``. Raises ``ValueError`` if ``text`` is not a
     mempalace drawer markdown file. ``for_replay`` also rejects unsafe header
-    metadata before tolerant archive decoding could discard it.
+    metadata before tolerant archive decoding could discard it. LF, CRLF and CR
+    header framing are accepted without translating the body.
     """
-    if not text.startswith(_MD_OPEN):
+    opening = _MD_OPEN_RE.match(text)
+    if opening is None:
         raise ValueError("not a mempalace drawer markdown file")
-    end = text.find(_MD_CLOSE, len(_MD_OPEN) - 1)
-    if end == -1:
+    closing = _MD_CLOSE_RE.search(text, opening.end() - len(opening.group(1)))
+    if closing is None:
         raise ValueError("drawer markdown header is not terminated")
-    header = text[len(_MD_OPEN):end]
-    content = text[end + len(_MD_CLOSE):]
+    header = text[opening.end():closing.start()]
+    content = text[closing.end():]
     meta: dict[str, str] = {}
-    for line in header.split("\n"):
+    for line in header.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         if not line.strip():
             continue
         key, sep, value = line.partition(":")

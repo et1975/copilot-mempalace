@@ -21,7 +21,7 @@ import sys
 import math
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
@@ -267,21 +267,6 @@ def load_source_drawer(palace: str, drawer_id: str, *, collection=None) -> dict[
                     raise ValueError(f"conflicting source chunk provenance: {key}")
                 provenance[key] = meta[key]
     logical["metadata"] = {**logical["metadata"], **provenance}
-    # MCP add_drawer slices verbatim characters; mined chunks retain the
-    # legacy newline convention. Recipe/author alone are shared by both.
-    handler_chunks = all(
-        (meta := row.get("metadata") or {}).get("id_recipe") in {"v2", "v3"}
-        and isinstance(meta.get("added_by"), str) and meta["added_by"].strip()
-        and "normalize_version" not in meta and "ingest_mode" not in meta
-        and meta.get("parent_drawer_id") == parent
-        and type(meta.get("chunk_index")) is int
-        and row["id"] == f"{parent}_chunk_{meta['chunk_index']:06d}"
-        for row in members
-    )
-    if handler_chunks:
-        if [row["metadata"]["chunk_index"] for row in members] != list(range(len(members))):
-            raise ValueError(f"incomplete source drawer chunks: {parent}")
-        logical["text"] = "".join(row["text"] for row in members)
     logical["content_hash"] = hashlib.sha256(logical["text"].encode("utf-8")).hexdigest()
     return logical
 
@@ -883,6 +868,24 @@ def _rows_from_collection_result(res: Any) -> list[dict[str, Any]]:
     return rows
 
 
+def _paged_collection_rows(collection: Any, **kwargs: Any) -> Iterator[dict[str, Any]]:
+    """Bound each backend read; reject overlapping pages rather than invent coverage."""
+    page_size = 500
+    seen: set[str] = set()
+    for page in range(100_000):
+        rows = _rows_from_collection_result(
+            collection.get(limit=page_size, offset=page * page_size, **kwargs)
+        )
+        for row in rows:
+            if row["id"] in seen:
+                raise RuntimeError("collection changed or repeated rows during paginated read")
+            seen.add(row["id"])
+            yield row
+        if len(rows) < page_size:
+            return
+    raise RuntimeError("collection pagination exceeded its bounded page limit")
+
+
 def _mean_vectors(vectors: list[list[float]]) -> list[float]:
     vectors = [v for v in vectors if v]
     if not vectors:
@@ -890,6 +893,25 @@ def _mean_vectors(vectors: list[list[float]]) -> list[float]:
     n = len(vectors)
     dim = len(vectors[0])
     return [sum(v[i] for v in vectors) / n for i in range(dim)]
+
+
+def _reassemble_chunk_text(parent: str, members: list[dict[str, Any]]) -> str:
+    # MCP add_drawer slices verbatim characters; mined chunks retain the
+    # legacy newline convention. Recipe/author alone are shared by both.
+    handler_chunks = all(
+        (meta := row.get("metadata") or {}).get("id_recipe") in {"v2", "v3"}
+        and isinstance(meta.get("added_by"), str) and meta["added_by"].strip()
+        and "normalize_version" not in meta and "ingest_mode" not in meta
+        and meta.get("parent_drawer_id") == parent
+        and type(meta.get("chunk_index")) is int
+        and row["id"] == f"{parent}_chunk_{meta['chunk_index']:06d}"
+        for row in members
+    )
+    if handler_chunks:
+        if [row["metadata"]["chunk_index"] for row in members] != list(range(len(members))):
+            raise ValueError(f"incomplete source drawer chunks: {parent}")
+        return "".join(row["text"] for row in members)
+    return "\n".join(row.get("text", "") for row in members)
 
 
 def _group_by_parent(rows: list[dict[str, Any]], key_fields: tuple[str, ...]) -> list[dict[str, Any]]:
@@ -914,7 +936,7 @@ def _group_by_parent(rows: list[dict[str, Any]], key_fields: tuple[str, ...]) ->
             {
                 "id": key,
                 "member_ids": [member["id"] for member in members],
-                "text": "\n".join(member.get("text", "") for member in members),
+                "text": _reassemble_chunk_text(key, members),
                 "embedding": _mean_vectors([member.get("embedding") or [] for member in members]),
                 "metadata": meta0,
                 "wing": meta0.get("wing"),
@@ -1014,8 +1036,7 @@ def load_logical_drawers(
     where = _where(wing, room)
     if where:
         kwargs["where"] = where
-    res = col.get(**kwargs)
-    rows = _rows_from_collection_result(res)
+    rows = list(_paged_collection_rows(col, **kwargs))
     from dream_metadata import decode_procedural_chunks, is_source_record_metadata, is_receipt_record_metadata
     rows = [r for r in rows if not is_source_record_metadata(r.get("metadata", {}))
             and not is_receipt_record_metadata(r.get("metadata", {}))]
@@ -1029,8 +1050,7 @@ def list_wings(palace_path: str) -> list[str]:
     from mempalace.palace import get_collection  # lazy: heavy import
 
     col = get_collection(palace_path)
-    res = col.get(include=["metadatas"])
-    metas = _field(res, "metadatas") or []
+    metas = [row["metadata"] for row in _paged_collection_rows(col, include=["metadatas"])]
     wings = {meta.get("wing") for meta in metas if meta and meta.get("wing")}
     return sorted(wings)
 
@@ -1728,10 +1748,98 @@ def kg_protection_degree(palace_path: str) -> dict[str, int]:
         con.close()
 
 
+def native_salience_evidence(drawer: dict, *, now: datetime | None = None) -> dict:
+    """Native activity is review context, never a retention score or benefit claim."""
+    metadata = drawer.get("metadata")
+    evidence = {"status": "unknown", "benefit": "unknown", "values": None}
+    fields = {"strength", "stability", "last_activated", "access_count"}
+    if not isinstance(metadata, dict) or not fields.issubset(metadata):
+        evidence["reason"] = "complete native activity fields not recorded"
+        return evidence
+    try:
+        for field in ("strength", "stability"):
+            value = metadata[field]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value) or value < 0 \
+                    or (field == "stability" and value == 0):
+                raise ValueError(f"invalid native {field}")
+        count = metadata["access_count"]
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError("invalid native access_count")
+        activated = metadata["last_activated"]
+        if not isinstance(activated, str):
+            raise ValueError("invalid native last_activated")
+        timestamp = activated.strip()
+        if timestamp.endswith(("Z", "z")):
+            timestamp = timestamp[:-1] + "+00:00"
+        datetime.fromisoformat(timestamp)
+    except (TypeError, ValueError, OverflowError):
+        evidence["reason"] = "recorded native activity fields are invalid"
+        return evidence
+    try:
+        from mempalace.dynamics import drawer_salience
+    except ImportError:
+        return {**evidence, "status": "unavailable", "reason": "native salience API unavailable"}
+    try:
+        values = drawer_salience(dict(metadata), now=now)
+    except (TypeError, ValueError, OverflowError):
+        return {**evidence, "reason": "native activity fields could not be evaluated"}
+    return {**evidence, "status": "available", "values": values,
+            "reason": "native lazy-decayed activity; retrieval frequency is not benefit"}
+
+
+def stored_embedder_identity(collection: Any) -> dict:
+    from dream_revisions import validate_embedder_identity
+
+    read_identity = getattr(collection, "get_stored_embedder_identity", None)
+    if not callable(read_identity):
+        raise ValueError("recorded native embedder identity is unavailable")
+    identity = read_identity()
+    return validate_embedder_identity({
+        "schema": 1, "model_name": getattr(identity, "model_name", None),
+        "dimension": getattr(identity, "dimension", None),
+    })
+
+
+def physical_replay_collection(collection: Any, rows: list[dict]) -> Any:
+    from mempalace.backends.chroma import ChromaCollection
+    from mempalace.backends.embedding_wrapper import EmbeddingCollection
+
+    # Explicit archived vectors need neither embedding nor metadata initialization.
+    # Keep the native backend's encoding, indexing and write-lock boundary intact.
+    replay = collection._inner if type(collection) is EmbeddingCollection else collection
+    if isinstance(replay, ChromaCollection):
+        metadatas = [row["metadata"] for row in rows]
+        prepared = replay._sanitize_metadatas_for_chromadb([dict(meta) for meta in metadatas])
+        if prepared != metadatas:
+            raise ValueError("native backend cannot replay archived metadata without alteration")
+    return replay
+
+
 class MempalaceWriter:
     """Writes through the sanctioned MCP tool handlers against the bound palace."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, use_hub: bool = False) -> None:
+        self._use_hub = use_hub
+        if use_hub:
+            from mempalace import server_registry
+            from urllib.parse import urlparse
+
+            path = os.environ.get("MEMPALACE_PALACE_PATH")
+            if not path:
+                raise RuntimeError("bind the target palace before selecting its MCP hub")
+            self.palace_path = os.path.realpath(os.path.expanduser(path))
+            info = server_registry.read_live_serverinfo(self.palace_path)
+            if not info or info.get("palace_path") != self.palace_path:
+                raise RuntimeError("no matching live MCP hub for the bound palace")
+            if info.get("read_only"):
+                raise RuntimeError("the bound palace MCP hub is read-only")
+            self._hub_url = server_registry.client_base_url(info)
+            if urlparse(self._hub_url).hostname not in {"127.0.0.1", "localhost", "::1"}:
+                raise RuntimeError("dream adoption requires a local palace MCP hub")
+            self._hub_registry = server_registry
+            return
+
         # Importing the MCP server redirects Python and native stdout for its
         # own protocol loop. Embedded callers do not run that restoration loop.
         stdout, fd = sys.stdout, os.dup(1)
@@ -1746,9 +1854,55 @@ class MempalaceWriter:
         self._tools = mcp_server.TOOLS
         self.palace_path = os.path.realpath(os.path.expanduser(mcp_server._config.palace_path))
 
+    def _call_hub(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        body = json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }).encode("utf-8")
+        # The registry retries only pre-dispatch HTTP 401, never uncertain writes.
+        with self._hub_registry.urlopen_with_server_tokens(
+            self.palace_path, f"{self._hub_url}/mcp", data=body,
+            headers={"Content-Type": "application/json"}, timeout=120,
+        ) as response:
+            payload = json.load(response)
+        if not isinstance(payload, dict) or payload.get("id") != 1:
+            raise RuntimeError("unrecognized MCP hub response; reconcile before retrying")
+        if payload.get("error"):
+            raise RuntimeError(f"MCP hub refused {name}: {payload['error']}")
+        result = payload.get("result")
+        if not isinstance(result, dict) or result.get("isError"):
+            raise RuntimeError(f"MCP hub tool failed: {name}; reconcile before retrying")
+        content = result.get("content")
+        if not isinstance(content, list) or len(content) != 1 \
+                or not isinstance(content[0], dict) or content[0].get("type") != "text":
+            raise RuntimeError("unrecognized MCP tool content; reconcile before retrying")
+        value = json.loads(content[0]["text"])
+        if not isinstance(value, dict):
+            raise RuntimeError("unrecognized MCP tool result; reconcile before retrying")
+        if value.get("error") or value.get("success") is False:
+            raise RuntimeError(f"MCP hub tool failed: {name}: {value.get('error', 'refused')}")
+        if name == "mempalace_create_tunnel":
+            if not isinstance(value.get("id"), str) or not value["id"] \
+                    or value.get("source") != {
+                        "wing": arguments["source_wing"], "room": arguments["source_room"],
+                    } or value.get("target") != {
+                        "wing": arguments["target_wing"], "room": arguments["target_room"],
+                    }:
+                raise RuntimeError("unrecognized MCP tunnel record; reconcile before retrying")
+        elif value.get("success") is not True:
+            raise RuntimeError(f"MCP hub omitted success acknowledgment: {name}")
+        return value
+
     @contextmanager
-    def mutation(self, tool_name: str = "mempalace_add_drawer") -> Iterator[None]:
+    def mutation(
+        self, tool_name: str = "mempalace_add_drawer", *, require_lease: bool = False,
+    ) -> Iterator[None]:
         """Honor MCP preflight and release only ownership acquired by this scope."""
+        if self._use_hub:
+            if require_lease:
+                raise RuntimeError("local writer lease required; hub admission is insufficient")
+            yield
+            return
         server = self._server
         if os.path.realpath(os.path.expanduser(server._config.palace_path)) != self.palace_path:
             raise RuntimeError("MCP palace binding changed after writer construction")
@@ -1757,6 +1911,8 @@ class MempalaceWriter:
             refusal = server._mcp_tool_preflight_refusal(None, tool_name)
             if refusal is not None:
                 raise RuntimeError(f"MCP mutation refused: {refusal['error']}")
+            if require_lease and server._MCP_WRITER_LOCK_CM is None:
+                raise RuntimeError("exclusive local writer lease unavailable")
             yield
         finally:
             if not already_owned:
@@ -1770,16 +1926,18 @@ class MempalaceWriter:
         added_by: str = "dreaming",
         metadata: dict[str, Any] | None = None,
     ) -> Any:
-        handler = self._tools["mempalace_add_drawer"]["handler"]
+        handler = None if self._use_hub else self._tools["mempalace_add_drawer"]["handler"]
         kwargs: dict[str, Any] = {"wing": wing, "room": room, "content": content, "added_by": added_by}
         if metadata:
-            try:
-                sig = inspect.signature(handler)
-                accepts_metadata = "metadata" in sig.parameters or any(
-                    param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
-                )
-            except (TypeError, ValueError):
-                accepts_metadata = False
+            accepts_metadata = False
+            if handler is not None:
+                try:
+                    sig = inspect.signature(handler)
+                    accepts_metadata = "metadata" in sig.parameters or any(
+                        param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_metadata = False
             if accepts_metadata:
                 kwargs["metadata"] = metadata
             else:
@@ -1788,10 +1946,88 @@ class MempalaceWriter:
                 meta_json = json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 kwargs["content"] = f"{content}\n\n<!--dreaming-meta: {meta_json}-->"
         with self.mutation():
-            result = handler(**kwargs)
+            result = self._call_hub("mempalace_add_drawer", kwargs) if self._use_hub else handler(**kwargs)
         if isinstance(result, dict) and result.get("success") is False:
             raise RuntimeError(f"add_drawer failed: {result.get('error', result)}")
+        if self._use_hub:
+            drawer_id = result.get("drawer_id")
+            if not isinstance(drawer_id, str) or not drawer_id.strip():
+                raise RuntimeError("MCP add returned no drawer identity; reconcile before retrying")
+            supersedes = (metadata or {}).get("supersedes") or []
+            if any(source == drawer_id or source.startswith(f"{drawer_id}_chunk_")
+                   for source in supersedes):
+                raise RuntimeError("MCP add reused a source identity; do not delete superseded sources")
         return result
+
+    def restore_archive(self, record: dict[str, Any]) -> Any:
+        """Recover physical rows without minting identities or recomputing vectors."""
+        from dream_restore import _preflight_records
+        from dream_revisions import archive_revisions, merge_revisions, read_revisions
+
+        errors = _preflight_records([record])
+        if errors:
+            raise ValueError(errors[0]["error"])
+        revisions = archive_revisions(record)
+        if self._use_hub:
+            raise RuntimeError("physical archive restore requires an offline local writer, not a hub")
+        from mempalace.palace import get_collection
+
+        with self.mutation(require_lease=True), palace_mutation_lock(self.palace_path):
+            collection = get_collection(self.palace_path)
+            source = record["embedder_identity"]
+            target = stored_embedder_identity(collection)
+            if source["model_name"] != target["model_name"]:
+                raise ValueError("archive embedder identity differs from target collection")
+            if target["dimension"] and any(
+                len(row["embedding"]) != target["dimension"] for row in record["rows"]
+            ):
+                raise ValueError("archive embedding dimension differs from target collection")
+            replay = physical_replay_collection(collection, record["rows"])
+            ids = record["member_ids"]
+            identity_set = list(dict.fromkeys([record["id"], *ids]))
+            existing = collection.get(ids=identity_set, include=["metadatas"])
+            if _field(existing, "ids"):
+                raise ValueError("archive identity collision: drawer already exists")
+            # A surviving sibling chunk also owns the logical parent identity.
+            siblings = collection.get(
+                where={"$or": [{"parent_drawer_id": record["id"]},
+                               {"parent_entry_id": record["id"]}]},
+                include=["metadatas"], limit=1)
+            if _field(siblings, "ids"):
+                raise ValueError("archive identity collision: logical parent already exists")
+            if revisions:
+                try:
+                    from mempalace.revisions import _revisions_lock, revisions_path
+                    from mempalace.fsio import atomic_write_bytes
+                except ImportError as error:
+                    raise RuntimeError("native revision restore support unavailable") from error
+                path = revisions_path(self.palace_path)
+                with _revisions_lock(path):
+                    current = read_revisions(self.palace_path)
+                    combined = merge_revisions(current, revisions)
+                    raw = "".join(json.dumps(row, ensure_ascii=True, allow_nan=False) + "\n"
+                                  for row in combined)
+                    # Durable history precedes rows. An uncertain row write must
+                    # be reconciled, never followed by a compensating deletion.
+                    atomic_write_bytes(path, raw.encode("utf-8"))
+            rows = record["rows"]
+            try:
+                replay.add(
+                    ids=ids, documents=[row["document"] for row in rows],
+                    metadatas=[row["metadata"] for row in rows],
+                    embeddings=[row["embedding"] for row in rows])
+            finally:
+                self._server._invalidate_overview_caches()
+            restored = _rows_from_collection_result(collection.get(
+                ids=ids, include=["documents", "metadatas", "embeddings"]))
+            by_id = {row["id"]: row for row in restored}
+            for row in rows:
+                actual = by_id.get(row["id"])
+                if actual is None or actual["text"] != row["document"] \
+                        or actual["metadata"] != row["metadata"] \
+                        or actual["embedding"] != row["embedding"]:
+                    raise RuntimeError("physical restore readback differs; reconcile before retrying")
+            return {"drawer_id": record["id"], "member_ids": ids, "revisions": len(revisions)}
 
     def delete_drawer(self, drawer_id: str) -> Any:
         from dream_procedural_palace import live_protected_drawer_ids
@@ -1800,7 +2036,11 @@ class MempalaceWriter:
             col = protection_collection(self.palace_path)
             if drawer_id in live_protected_drawer_ids(self.palace_path, collection=col):
                 raise ValueError("procedural evidence/event drawer is protected")
-            result = self._tools["mempalace_delete_drawer"]["handler"](drawer_id=drawer_id)
+            result = (
+                self._call_hub("mempalace_delete_drawer", {"drawer_id": drawer_id})
+                if self._use_hub
+                else self._tools["mempalace_delete_drawer"]["handler"](drawer_id=drawer_id)
+            )
             if isinstance(result, dict) and result.get("success") is False:
                 raise RuntimeError(f"delete_drawer failed: {result.get('error', result)}")
             if load_source_drawer(self.palace_path, drawer_id, collection=col) is not None:
@@ -1810,10 +2050,17 @@ class MempalaceWriter:
 
 class MempalaceTunneler:
     """Creates room-to-room tunnels via the sanctioned MCP handler."""
-    def __init__(self) -> None:
-        from mempalace.mcp_server import TOOLS  # lazy
-        self._tools = TOOLS
+    def __init__(self, writer: MempalaceWriter | None = None) -> None:
+        self._writer = writer
+        if writer is None or not writer._use_hub:
+            from mempalace.mcp_server import TOOLS  # lazy
+            self._tools = TOOLS
     def create_tunnel(self, source_wing, source_room, target_wing, target_room, label):
+        if self._writer is not None and self._writer._use_hub:
+            return self._writer._call_hub("mempalace_create_tunnel", {
+                "source_wing": source_wing, "source_room": source_room,
+                "target_wing": target_wing, "target_room": target_room, "label": label,
+            })
         return self._tools["mempalace_create_tunnel"]["handler"](
             source_wing=source_wing, source_room=source_room,
             target_wing=target_wing, target_room=target_room, label=label)
@@ -1860,17 +2107,29 @@ class Archiver:
         return [by_id[drawer_id] for drawer_id in member_ids]
 
     def archive_then_delete(self, record: dict[str, Any]) -> dict[str, Any]:
-        with palace_mutation_lock(self.palace_path):
+        if getattr(self._writer, "_use_hub", False):
+            raise RuntimeError(
+                "archive revision capture and deletion require one offline local writer lease; "
+                "the hub has no atomic archive/delete operation")
+        mutation = getattr(self._writer, "mutation", None)
+        options = {"require_lease": True} if isinstance(self._writer, MempalaceWriter) else {}
+        with (mutation("mempalace_delete_drawer", **options) if mutation else nullcontext()), \
+                palace_mutation_lock(self.palace_path):
             return self._archive_then_delete_locked(record)
 
     def _archive_then_delete_locked(self, record: dict[str, Any]) -> dict[str, Any]:
         from dream_procedural_palace import live_protected_drawer_ids
+        from dream_revisions import read_revisions
+        from dream_restore import _preflight_records
 
         member_ids = list(record.get("member_ids") or [record["id"]])
         protected = live_protected_drawer_ids(self.palace_path, collection=self._get_collection())
         if protected.intersection(member_ids + [record["id"]]):
             raise ValueError("procedural evidence/event drawer is protected")
         rows = self._reload_rows(member_ids)
+        identities = set(member_ids) | {record["id"]}
+        revisions = [row for row in read_revisions(self.palace_path)
+                     if row["drawer_id"] in identities]
         archive_record = {
             "schema": 1,
             "id": record["id"],
@@ -1880,6 +2139,8 @@ class Archiver:
             "salience": record.get("salience"),
             "reason": record.get("reason", "prune"),
             "archived_at": datetime.now(timezone.utc).isoformat(),
+            "revision_history": {"schema": 1, "records": revisions},
+            "embedder_identity": stored_embedder_identity(self._get_collection()),
             "rows": [
                 {
                     "id": row["id"],
@@ -1890,13 +2151,17 @@ class Archiver:
                 for row in rows
             ],
         }
+        errors = _preflight_records([archive_record])
+        if errors:
+            raise ValueError(errors[0]["error"])
+        physical_replay_collection(self._get_collection(), archive_record["rows"])
 
         parent = os.path.dirname(self.archive_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
 
         with open(self.archive_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(archive_record, ensure_ascii=False))
+            fh.write(json.dumps(archive_record, ensure_ascii=True, allow_nan=False))
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())

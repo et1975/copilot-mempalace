@@ -34,6 +34,10 @@ dependency, not part of `sidecar/pyproject.toml` or `sidecar/requirements.lock`.
 
 A full-suite environment also needs the sidecar's declared production
 dependencies and the existing MemPalace/model prerequisites in that interpreter.
+The installed-release contract tests require the hash-locked MemPalace 3.12
+artifact from `requirements-ci.lock`; the optional live-hub gate additionally
+requires that environment's `mempalace-mcp` on PATH. An older installation can
+exercise the adapter's legacy tests but does not satisfy release acceptance.
 It additionally requires preinstalled `uv` on PATH and the sidecar's
 [`[build-system]` prerequisites](../sidecar/pyproject.toml) in `TEST_PY`:
 `setuptools>=68`, plus `wheel` if the chosen backend requires it. These are
@@ -122,6 +126,8 @@ Select the smallest relevant suite while developing:
 ```bash
 "$TEST_PY" -m pytest --basetemp "$SESSION_FILES/pytest-hooks" tests/hooks -q
 "$TEST_PY" -W error -m pytest --basetemp "$SESSION_FILES/pytest-sidecar" tests/sidecar -q
+"$TEST_PY" -m pytest --basetemp "$SESSION_FILES/pytest-release" \
+  tests/dreaming/test_mempalace_release_contract.py -q
 "$TEST_PY" -m pytest --basetemp "$SESSION_FILES/pytest-dreaming" tests/dreaming -q
 "$TEST_PY" -W error -m pytest --basetemp "$SESSION_FILES/pytest-backup" tests/mempalace-backup -q
 
@@ -180,6 +186,18 @@ the `uv` version pinned in `requirements-ci.txt`:
 uv pip compile requirements-ci.txt --python-version 3.12 --universal \
   --only-binary=:all: --generate-hashes --output-file requirements-ci.lock
 ```
+
+MemPalace is pinned to 3.12.0. Installed-release tests exercise its real MCP
+schemas and disposable SQLite event store: append-order cursors (including
+late events with older timestamps), descending first-page and ascending resume
+defaults, exact Unicode/newline bodies, and `writer` author filtering versus
+non-filtering `from_agent` caller identity. The Tasks adapter explicitly requests
+ascending order and retains fail-closed negotiation of recognized legacy
+profiles; it must not filter away foreign events in its reserved stream.
+The optional live-hub gate separately verifies HTTP transport and restart replay.
+Matching version strings alone do not prove that a separately deployed tool is
+the same artifact as the locked CI wheel; characterize deployed capabilities
+separately rather than mutating that environment.
 
 Provisioning is separate from test execution: CI prepares the Python/runtime and
 build prerequisites, including `uv`, and preprovisions the MiniLM model cache

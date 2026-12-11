@@ -24,20 +24,31 @@ running process.
 | Path | Back up? | Notes |
 |---|---:|---|
 | `config.json`, `tunnels.json` | include | Small JSON config/link state. |
+| `hallways.sqlite3` plus `-wal`, `-shm` | include if present | Native 3.12 hallway store beside DATA (HOME in the default layout); inventory/checkpoint and writer guards include it. |
+| `hallways.json` and migrated/set-aside copies | include if present | Legacy hallway state; retain alongside the SQLite store, not instead of it. |
 | `knowledge_graph.sqlite3` plus `-wal`, `-shm` | include if present | Historical HOME-level SQLite KG. |
 | `palace/knowledge_graph.sqlite3` plus `-wal`, `-shm` | include if present | DATA-local SQLite KG. |
 | `palace/chroma.sqlite3` plus `-wal`, `-shm` | include | Chroma metadata; checkpoint before snapshot. |
 | `palace/sqlite_exact.sqlite3` plus `-wal`, `-shm` | include | SQLite-exact drawers, including procedural events and source captures/witnesses. |
 | `palace/logstream.sqlite3` plus `-wal`, `-shm` | include | Events, complete task protocol bodies, artifacts and their links share this database. |
 | `palace/replica.json` | include | Stable provenance identity; never rotate it as a restore epoch. |
+| `palace/drawer_revisions.jsonl` | include if present | Verbatim prior drawer text/metadata; native deletion can purge this history. Not the redacted WAL. |
 | `.palace-backup.json` | include | Captured layout and, for task snapshots, expected authorities and task-content digest; not another task authority store. |
 | `palace/<uuid>/*.bin` | include | HNSW vector index binaries. |
 | `palace/<uuid>.drift-*/` | include | Drift snapshots; keep for recovery context. |
-| `palace/.mempalace/origin.json` | **include** | Critical embedder identity; restoring without it breaks search. |
+| `palace/mempalace_embedder.json` | include if present | Chroma embedder identity, keyed by collection. Preserve with its vector store. |
+| `palace/.mempalace/origin.json` | include if present | Optional corpus-origin classification, not embedder identity. Absence does not block restore. |
 | `wal/` | include | MemPalace write-ahead log. |
 | `locks/` | **exclude** | Permanent cooperative lock inodes must remain at their canonical paths; never unlink or restore copies. |
 
-Never add an exclude that can hide `palace/.mempalace/origin.json`.
+Preserve embedder identity and optional corpus-origin metadata when present;
+do not fabricate either file to make an older snapshot look complete.
+Restic captures the complete covered tree, not just the SQLite inventory:
+revision JSONL, exact stored source representations, hallway migration copies,
+timestamps and other metadata travel with it. With custom nested DATA, the
+active hallway SQLite file is beside DATA; an existing hallway database outside
+the selected HOME is refused rather than silently omitted. No hallway migration,
+re-mining, model change or revision rewrite is part of backup.
 
 ## Backup safety model
 
@@ -72,7 +83,8 @@ export destinations belong in the external session workspace, not the skill.
 
 The helper refuses active or malformed/unreadable hub/daemon records, acquires
 the real current-user HOME-relative MemPalace writer lease, checkpoints existing
-HOME and DATA KGs and Chroma/SQLite-exact/logstream databases, then holds
+HOME and DATA KGs, palace-sibling hallway SQLite and
+Chroma/SQLite-exact/logstream databases, then holds
 bounded-acquisition SQLite `BEGIN IMMEDIATE` writer exclusions through restic
 capture and verification.
 This keeps each main DB/WAL pair stable. It validates task history/artifacts and
@@ -174,6 +186,8 @@ JSONL/markdown/legacy import rejects them across the complete bundle before
 writes, including clone/force modes: new drawer IDs cannot preserve immutable
 references and digests. Use a coherent whole-palace physical snapshot instead.
 The logical exporter currently reads Chroma SQLite, not SQLite-exact.
+It refuses native escaped stored-text rows before writing a bundle rather
+than exporting their encoded representation as ordinary source text.
 
 `restic` backup is **physical and whole-palace only** — wings share the same
 ChromaDB collections, HNSW index, and SQLite databases, so a file snapshot cannot
@@ -191,7 +205,7 @@ whole-palace logstream/artifact recovery unit above.
 "$MPY" "$BACKUP_SCRIPTS/palace_wing.py" export <wing> --out wing-<wing>.jsonl
 "$MPY" "$BACKUP_SCRIPTS/palace_wing.py" export copilot-mempalace --palace ~/.mempalace
 
-# Human-readable, git/OneDrive-friendly markdown directory (lossless round-trip):
+# Human-readable markdown directory (preserves supported bundle text/newlines):
 "$MPY" "$BACKUP_SCRIPTS/palace_wing.py" export <wing> --format md --out backups/mempalace-wings
 ```
 
@@ -218,6 +232,12 @@ KG triples** (only those whose `source_drawer_id` resolves to the wing — other
 are counted and skipped in the manifest `kg_note`), and **tunnels** that touch the
 wing. Closets are **not** exported — they regenerate from drawers on import.
 
+The wing argument selects a **literal stored name** in this exporter, not the
+native reader's expanded ordinary wing aliases. Inspect taxonomy and export
+each intended stored spelling; a native alias search returning drawers does
+not prove one logical bundle includes them all. Native canonicalization of new
+wing writes does not rename historical drawers.
+
 `--format md` writes `<out>/<wing>/` with **one markdown file per drawer**
 (verbatim content under an HTML metadata header), structured `kg.jsonl` /
 `tunnels.jsonl`, and a `manifest.json` index. One-file-per-drawer keeps drawer
@@ -226,7 +246,16 @@ which merged drawers and forced heuristic re-splitting on import. Both formats
 import via the same `palace_wing.py import` (auto-detected); see
 `mempalace-restore`.
 
-**This is a logical bundle, not a byte snapshot.** It is complementary to restic:
+**This is a logical bundle, not a byte snapshot.** Chunk reconstruction and
+replay do not preserve embeddings, IDs, revision JSONL, hallway state, salience,
+all timestamps or source-encoding/byte stamps. Only the supported bundle fields
+and topic/hall/type/date extras travel through replay; a markdown body retaining
+CR/LF does not turn it into an original-source-byte backup. Native
+`mempalace_get_drawer(include_source_bytes=True)` can return base64 for encoded
+drawer text when its source-encoding stamp permits; missing bytes or a
+`source_bytes_note` are limitations, not permission to guess the original.
+For full physical fidelity, retain the whole palace.
+It is complementary to restic:
 use restic for whole-palace disaster recovery, and the wing bundle for
 per-wing archival, migration, or cloning. Import is documented in the
 `mempalace-restore` skill.

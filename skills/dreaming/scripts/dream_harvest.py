@@ -172,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
             scored.append(
                 {
                     **drawer,
+                    "native_salience": dream_palace.native_salience_evidence(drawer),
                     "salience": drawer_salience(
                         drawer_for_salience,
                         redundancy[drawer["id"]],

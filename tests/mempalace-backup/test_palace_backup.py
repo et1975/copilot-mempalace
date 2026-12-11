@@ -648,6 +648,39 @@ def _make_exact_palace(home, *, configured_home=None):
     return data
 
 
+def test_memory_only_restore_without_optional_corpus_origin(tmp_path):
+    home, stage = tmp_path / "home", tmp_path / "stage"
+    data = _make_exact_palace(stage, configured_home=home)
+    (data / ".mempalace/origin.json").unlink()
+    (data / ".mempalace").rmdir()
+    args = pb.build_parser().parse_args([
+        "--palace", str(home), "restore", "saved", "--target", str(stage),
+        "--from-stage", "--in-place", "--offline"])
+
+    assert pb.cmd_restore(args) == 0
+
+    restored = home / "custom"
+    with contextlib.closing(sqlite3.connect(restored / "sqlite_exact.sqlite3")) as reader:
+        assert reader.execute("SELECT id FROM t").fetchall() == [(0,)]
+    assert not (restored / ".mempalace/origin.json").exists()
+
+
+def test_task_restore_without_optional_corpus_origin_validates_without_mutation(tmp_path):
+    home, stage = tmp_path / "home", tmp_path / "stage"
+    data = _make_task_palace(stage, configured_home=home)
+    (data / ".mempalace/origin.json").unlink()
+    before = (data / "logstream.sqlite3").read_bytes()
+    args = pb.build_parser().parse_args([
+        "--palace", str(home), "restore", "saved", "--target", str(stage),
+        "--from-stage", "--require-logstream"])
+
+    assert pb.cmd_restore(args) == 0
+
+    assert (data / "logstream.sqlite3").read_bytes() == before
+    assert not (data / ".mempalace/origin.json").exists()
+    assert not home.exists()
+
+
 def test_sqlite_exact_only_inventory_and_checkpoint_include_committed_wal(tmp_path):
     home = tmp_path / "home"
     data = _make_exact_palace(home)
@@ -678,6 +711,42 @@ def test_sqlite_exact_busy_writer_prevents_clean_checkpoint(tmp_path):
         assert pb.checkpoint_all(home) is False
         writer.rollback()
         assert pb.checkpoint_all(home) is True
+
+
+def test_hallway_inventory_and_checkpoint_include_committed_wal(tmp_path):
+    home = tmp_path / "home"
+    data = home / "nested" / "data"
+    data.mkdir(parents=True)
+    db = data.parent / "hallways.sqlite3"
+    _make_wal_db(db, 1)
+    with contextlib.closing(sqlite3.connect(db)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("INSERT INTO t VALUES (99)")
+        writer.commit()
+        wal = Path(str(db) + "-wal")
+        assert {db, wal, Path(str(db) + "-shm")} <= set(
+            pb.backup_inventory(home, data))
+        assert pb.checkpoint_all(home, data)
+        assert wal.stat().st_size == 0
+        assert writer.execute("SELECT id FROM t ORDER BY id").fetchall() == [(0,), (99,)]
+
+
+def test_hallway_orphan_sidecar_and_corruption_refuse_snapshot(tmp_path):
+    home = tmp_path / "home"
+    (home / "palace").mkdir(parents=True)
+    wal = home / "hallways.sqlite3-wal"
+    wal.write_bytes(b"orphan")
+    _assert_raises(pb.BackupError, lambda: pb.backup_inventory(home), "missing")
+    wal.unlink()
+    (home / "hallways.sqlite3").write_bytes(b"not SQLite")
+    _assert_raises(pb.BackupError, lambda: pb.checkpoint_all(home), "hallways")
+
+
+def test_hallway_outside_home_refuses_instead_of_omitting_storage(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    _make_wal_db(tmp_path / "hallways.sqlite3", 1)
+    _assert_raises(pb.BackupError, lambda: pb.backup_inventory(home, home), "outside")
 
 
 def test_sqlite_exact_orphan_sidecars_refuse_before_checkpoint(tmp_path):
@@ -1574,6 +1643,7 @@ def test_task_backup_sqlite_writers_are_excluded_through_restic_snapshot(tmp_pat
     data = _make_task_palace(home, "custom")
     _make_wal_db(data / "sqlite_exact.sqlite3", 1)
     _make_wal_db(data / "knowledge_graph.sqlite3", 1)
+    _make_wal_db(home / "hallways.sqlite3", 1)
     commands = []
 
     def restic(argv, *, dry_run=False):
@@ -1587,6 +1657,9 @@ def test_task_backup_sqlite_writers_are_excluded_through_restic_snapshot(tmp_pat
                 _assert_raises(sqlite3.OperationalError,
                                lambda: writer.execute("INSERT INTO t VALUES (99)"), "locked")
             with contextlib.closing(sqlite3.connect(data / "knowledge_graph.sqlite3", timeout=0)) as writer:
+                _assert_raises(sqlite3.OperationalError,
+                               lambda: writer.execute("INSERT INTO t VALUES (99)"), "locked")
+            with contextlib.closing(sqlite3.connect(home / "hallways.sqlite3", timeout=0)) as writer:
                 _assert_raises(sqlite3.OperationalError,
                                lambda: writer.execute("INSERT INTO t VALUES (99)"), "locked")
             manifest = json.loads((home / pb.BACKUP_MANIFEST).read_text(encoding="utf-8"))

@@ -18,6 +18,7 @@ from pathlib import Path
 
 import palace_wing as pw
 import palace_wing_lib as lib
+import pytest
 
 
 # --------------------------------------------------------------------------- #
@@ -192,6 +193,33 @@ def test_md_dir_write_read_round_trip(tmp_path):
     assert d0["room"] == "scripting" and d0["extra"] == {"topic": "t"}
     assert triples[0]["subject"] == "A"
     assert tunnels[0]["target"]["wing"] == "conveyor"
+
+
+def test_md_dir_round_trip_preserves_mixed_newlines(tmp_path):
+    records = _sample_records()
+    records[1]["content"] = "CRLF\r\nCR\rLF\nno final newline"
+    wing_dir = pw.write_md_dir(records, str(tmp_path))
+    back = pw.read_md_dir(wing_dir)
+    assert back[1]["content"] == "CRLF\r\nCR\rLF\nno final newline"
+    body = (Path(wing_dir) / "drawer_avs_scripting_1.md").read_bytes()
+    assert body.endswith(b"CRLF\r\nCR\rLF\nno final newline")
+
+
+@pytest.mark.parametrize("framing", [b"\r\n", b"\r"])
+def test_md_dir_accepts_legacy_envelope_newlines_without_translating_body(tmp_path, framing):
+    wing_dir = pw.write_md_dir(_sample_records(), str(tmp_path))
+    path = Path(wing_dir) / "drawer_avs_scripting_1.md"
+    header, _ = path.read_bytes().split(b"\n-->\n", 1)
+    body = b"CRLF\r\nCR\rLF\n\n-->\nverbatim body delimiter"
+    original = header.replace(b"\n", framing) + framing + b"-->" + framing + body
+    path.write_bytes(original)
+
+    for for_replay in (False, True):
+        records = pw.read_md_dir(wing_dir, for_replay=for_replay)
+        assert records[1]["content"].encode("utf-8") == body
+        assert records[1]["room"] == "scripting"
+        assert records[1]["extra"] == {"topic": "t"}
+    assert path.read_bytes() == original
 
 
 def test_import_from_md_dir_invokes_writes(tmp_path):

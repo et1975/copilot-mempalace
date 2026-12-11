@@ -4,8 +4,9 @@
 Run only with explicitly configured MEMPALACE_PYTHON. All palace writes use
 the installed stdio dispatcher: existing hub forwarding or guarded local writer
 admission, never a raw handler. A hooks policy selecting the installed daemon
-is refused because its raw mcp_tool path lacks that admission. No CLI policy,
-embedding provider, collection writer or daemon launcher is substituted.
+is refused: its gated mcp_tool dispatcher does not settle durable retries after
+an unknown write outcome. Select direct hooks routing or disable capture; no CLI
+policy, embedding provider, collection writer or daemon launcher is substituted.
 """
 from __future__ import annotations
 
@@ -99,9 +100,11 @@ def capture(request: dict) -> dict:
                 })
     except (adapter.CaptureError, KeyError, TypeError, ValueError):
         return receipt("failed", "observation_preflight_failed", write_started=False)
-    # The installed daemon's mcp_tool service invokes raw handlers without
-    # stdio writer admission. Do not offer that unsafe path or silently fall
-    # back after hooks policy selected the daemon.
+    # 3.12 service.run_mcp_tool uses gated mcp_server.call_tool, but QueueStore
+    # recovers running jobs for retry after a crash or failed result persistence.
+    # A queue dedupe key or content-derived drawer ID does not settle the whole
+    # batch's unknown outcome or prevent later writes. Refuse before enqueue;
+    # never silently fall back after hooks policy selected the daemon.
     if routing.use_daemon:
         return receipt("failed", "daemon_capture_unavailable", write_started=False)
     route = "mcp"

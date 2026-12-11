@@ -259,7 +259,7 @@ def _capture_locked(
 
     def finish(outcome, code, **fields):
         result = _report(outcome, code, session_id=session_id, **fields)
-        for name in ("captured_messages", "stderr_present", "returncode"):
+        for name in ("captured_messages", "stderr_present", "returncode", "capability", "action"):
             state.pop(name, None)
         state.update(result)
         _atomic_json(state_path, state)
@@ -346,6 +346,11 @@ def _capture_locked(
         return finish("unknown", "unrecognized_save_receipt")
     if outcome in ("failed", "skipped") and receipt.get("write_started") is False:
         state["pending"] = None
+        if code == "daemon_capture_unavailable":
+            return finish(
+                outcome, code, capability="daemon_retry_safe_receipts_unavailable",
+                action="select_direct_hooks_routing_or_disable_capture",
+            )
         return finish(outcome, code)
     drawer_ids = receipt.get("drawer_ids")
     if outcome != "saved":

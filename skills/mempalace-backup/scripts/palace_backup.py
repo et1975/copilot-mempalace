@@ -75,8 +75,6 @@ DEFAULT_PALACE = Path("~/.mempalace").expanduser()
 # Do not snapshot control locks or replace their permanent live inodes.
 EXCLUDE_DIRS = ("locks",)
 
-# Critical file: the embedder identity. A restore missing this breaks search.
-ORIGIN_JSON = "palace/.mempalace/origin.json"
 BACKUP_MANIFEST = ".palace-backup.json"
 RESTORE_MARKER = ".palace-restore-incomplete.json"
 CONTROL_DIRS = {"locks", "server"}
@@ -169,14 +167,19 @@ def resolve_data_path(
 
 
 def sqlite_paths(palace: Path, data_path: Path) -> tuple[Path, ...]:
-    """Include both legacy and palace-local graphs without duplicating paths."""
+    """Include graphs and palace-sibling hallway storage without duplicates."""
+    hallway = data_path.parent / "hallways.sqlite3"
+    hallways = (palace / "hallways.sqlite3",)
+    if data_path != palace or any(
+            Path(str(hallway) + suffix).exists() for suffix in ("", "-wal", "-shm")):
+        hallways += (_covered_path(palace, hallway),)
     return tuple(dict.fromkeys((
         palace / "knowledge_graph.sqlite3",
         data_path / "knowledge_graph.sqlite3",
         data_path / "chroma.sqlite3",
         data_path / "sqlite_exact.sqlite3",
         data_path / "logstream.sqlite3",
-    )))
+    ) + hallways))
 
 
 def ensure_covered_graph(
@@ -763,9 +766,6 @@ def _validate_stage(stage, data, *, required=False, expected=(), allow_incomplet
     required = required or bool(manifest and manifest["logstream_required"])
     expected = sorted(set(expected) | set(manifest["authorities"] if manifest else []))
     backup_inventory(stage, data, require_logstream=required or bool(expected))
-    origin = _covered_path(stage, data / ".mempalace/origin.json")
-    if not origin.is_file():
-        raise BackupError(f"Restored tree lacks embedder identity: {origin}")
     _validate_procedural_stage(stage, data)
     if not (data / "logstream.sqlite3").exists():
         return None

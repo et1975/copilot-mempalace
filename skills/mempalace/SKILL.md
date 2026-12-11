@@ -127,7 +127,8 @@ mempalace instructions <init|search|mine|status|help>
 
 - **Name the entity, not the category.** Use terms that live in the drawers: file paths (`AttributorBolt.fs`), symbols (`UMXArr.tag`), error strings, version pins. Category words ("skill", "fact", "memory", "drawer", "pattern") match the high-frequency noise wings (`.copilot` has 7000+ mined drawers) and crowd out real hits.
 - **Always set `wing` when the project is obvious.** Past wins in the diary all had wing filters; misses didn't. Filtering halves recall noise for free.
-- **Tighten `max_distance` for specific lookups.** Default 1.5 is permissive. Use `~0.5` when asking "is there a drawer about X"; leave it open for exploratory "what do I have on this area" queries.
+- **Set `max_distance` explicitly to tighten specific lookups.** MemPalace 3.12 has no default distance cutoff. A value around `0.5` is a stricter cosine-distance filter (0 = identical, 2 = opposite), not a universal relevance threshold. Omit it for exploratory recall; report an empty filtered result without treating it as proof of absence.
+- **Keep PQL operators distinct from search text.** In PQL `SEARCH`, unquoted uppercase keywords such as `IN`, `LIMIT`, `SINCE`, `BEFORE` and `MAX_DISTANCE` are operators. Lowercase words remain ordinary text; quote literal uppercase keywords when they belong in the query.
 - **Keep queries ≤ ~8 tokens, no stop-words.** Embeddings dilute fast. Three named terms beat a sentence.
 - **If recall fails, don't reword and retry blindly** — check the taxonomy (`list_wings` / `list_rooms`) or fall through to the external tool and save the gap to the diary.
 
@@ -279,13 +280,25 @@ Tunnels connect a room in one wing to a room in another wing (e.g., `react/hooks
 When the user asks for a "memory checkup" / "palace checkup":
 
 1. `mempalace_status` + `mempalace_kg_stats` + `mempalace_graph_stats` → growth & connectivity snapshot.
-2. `mempalace_diary_read` (recent entries) → scan for:
+2. Run native **read-only** `mempalace audit --json` for organization/navigation diagnostics. For a selected data directory, use `mempalace --palace <DATA> audit --json`; do not confuse DATA with the backup helper's HOME argument. If unavailable, report the capability gap rather than substitute a repair.
+3. `mempalace_diary_read` (recent entries) → scan for:
    - searches that returned no useful hits (**recall gaps**)
    - repeated saves on the same topic (**consolidation candidates**)
    - sessions that should have had memory activity but had none (**proactive-use lapses**)
-3. Inspect `~/.mempalace/wal/write_log.jsonl` for write op breakdown (add_drawer / update_drawer / diary_write / kg_add).
-4. Check `~/.mempalace/palace/` for `.drift-*` directories (HNSW quarantines) — see [HNSW drift](#hnsw-drift-recovery).
-5. Report concisely: deltas, top recall gaps, suggested consolidations. Offer to act on each.
+4. Inspect the selected HOME's `wal/write_log.jsonl` for write op breakdown (add_drawer / update_drawer / diary_write / kg_add).
+5. Check the selected DATA for `.drift-*` directories (HNSW quarantines) — see [HNSW drift](#hnsw-drift--recovery).
+6. Report structural scores separately from recall gaps and observed usefulness. An audit score measures organization, not whether memories helped. Offer repairs/consolidation separately: a checkup authorizes no deletion, migration, `repair`, applying changes with `--yes`, model change, or LLM/network action. Local LLM work and sending content to an external endpoint each require their own explicit opt-in.
+
+**Native salience is available, not impact evidence.** Where the installed
+surface exposes `mempalace_drawer_salience` or drawer salience fields, inspect
+`strength`, `stability`, `last_activated` and `access_count` as review context.
+Discover capabilities rather than infer them solely from the version string.
+Missing fields, unavailable tools and unparseable timestamps are **unknown**,
+not zero. An explicit `access_count=0` means no recorded activations in that
+counter, not proof the memory was never read or useful; initialized/backfilled
+values are not observed use. Retrieval/access frequency, decay and structural
+scores establish neither usefulness nor causal impact. Salience review does
+not change the default prune policy or procedural eligibility.
 
 ### Mine (CLI-only — no MCP tool)
 | Mode | Command |
@@ -306,7 +319,18 @@ When the user asks for a "memory checkup" / "palace checkup":
 Good targets: source code roots, design notes, decision logs, conversation exports from coherent projects.
 
 ### Init (CLI-only)
-Walk: Python ≥3.9 → `uv tool install mempalace` (or `pip`) → `mempalace init --yes <dir>` → register MCP for each harness (`copilot mcp add …`, edit VS Code `mcp.json`, etc.) → `mempalace status` verification. See `mempalace instructions init` for the full step-by-step with error handling.
+MemPalace 3.12 requires Python ≥3.10. Use an already provisioned, approved installation; initialization and MCP registration are explicit setup actions, not checkup steps. See `mempalace instructions init` for the runtime's current setup workflow.
+
+**Release/storage boundaries.** Whole-palace recovery must retain
+`DATA/drawer_revisions.jsonl` and the palace-sibling hallway store, including
+SQLite WAL/SHM when present; a write can import legacy `hallways.json` into
+`hallways.sqlite3` and move the JSON aside. Ordinary wing aliases and timestamp
+parsing in 3.12 do not authorize re-keying old drawers or rewriting dates.
+Native source-byte retrieval and stored-text escaping are distinct from a
+logical wing replay. See `mempalace-backup` / `mempalace-restore` for physical
+preservation, logical-export limits and embedder identity. No release upgrade
+alone calls for migration, re-mining or a model change; procedural advice keeps
+its separate SQLite-exact, installed local MiniLM and authorization boundaries.
 
 ## HNSW drift / recovery
 

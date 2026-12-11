@@ -129,13 +129,13 @@ Harvest:
   is therefore inverted: **remove carefully, reversibly**. `merge` preserves
   source facts by add-then-delete, `contradiction` soft-invalidates KG facts,
   and `pattern` is add-only; `prune` may delete drawers after approval.
-- Ideal salience is `v(d) = usage-freq × recency × KG-degree`. Because
-  mempalace v1 has no per-drawer usage counter and only `filed_at` (filing
-  time, not last-use time), the shipped score is a composite of observable
+- The shipped retention score is a composite of observable
   signals: age from `filed_at`, KG source-degree (`source_drawer_id` triple
   count), redundancy (maximum cosine similarity to neighbours), and ephemeral
-  marker negatives (`for now`, `one-off`, `scratch`, etc.). True usage-frequency
-  is deferred to a session-store oracle or native upstream salience.
+  marker negatives (`for now`, `one-off`, `scratch`, etc.). Native lazy-decayed
+  salience is separate read-only review evidence, with explicit
+  `available`/`unknown`/`unavailable` status. Retrieval/access frequency is
+  activity, not usefulness or causal benefit; it does not alter this score.
 - Candidate selection is the guardrail heart: **multi-gate AND**, never OR. A
   drawer is proposed only when `v < v_min` AND `age_days >= age_floor_days` AND
   `kg_degree == 0` AND it is not pinned. The `kg_degree == 0` gate also means the
@@ -144,7 +144,15 @@ Harvest:
   (including `salience` and `archived_at`) to an append-only JSONL cold store,
   flushed and `fsync`ed, and only then deleted through the sanctioned
   `mempalace_delete_drawer` handler, which purges the closet/AAAK index. A
-  failed archive deletes nothing; the archive is lossless and reversible.
+  failed archive deletes nothing. Revision-aware records also retain native
+  revision history and the native recorded embedder identity, and restore exact
+  physical rows through an exclusive admitted local writer. Unknown identity,
+  unsupported history or metadata that cannot be replayed exactly refuses
+  deletion; source/target model mismatch refuses replay before history/rows.
+  Matching dimensions or package versions are not model identity.
+  Hub RPCs cannot bind a revision snapshot to deletion, so destructive
+  merge/prune refuse `--mcp-hub`. Legacy archives retain logical replay with
+  new IDs/embeddings. See the skill's archive/restore limits and replay guards.
 - Apply has a protected re-check: drawers with `kg_degree > 0` or `pinned` are
   refused even if adjudication said `prune`.
 - All retained procedural events and their original source/lineage drawers
@@ -522,8 +530,8 @@ coupling), exact-cosine, and scalable. See
 for the paste-ready proposal. Until that lands, the script-based harvest here is
 the working approach.
 
-For prune, the clean long-term fix is native per-drawer salience dynamics:
-MemPalace/mempalace#1921 would add drawer usage-frequency / last-activated
-signals so `usage-freq` becomes native instead of proxied by host session data or
-observable heuristics. See
-[`upstream-drawer-salience-proposal.md`](upstream-drawer-salience-proposal.md).
+For prune, supported native per-drawer salience dynamics supply read-only
+activity context without replacing the conservative retention score or proving
+benefit. Older runtimes report unavailable native evidence. The
+[`upstream-drawer-salience-proposal.md`](upstream-drawer-salience-proposal.md)
+records the earlier proposal, not the current runtime contract.

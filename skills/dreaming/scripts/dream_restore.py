@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """dream_restore — restore drawers from the append-only prune archive.
 
-Restores archived logical drawers by adding new drawers with the original
-wing/room and reconstructed content. The original physical ids and chunking are
-not resurrected: mempalace mints new drawer ids and recomputes embeddings.
+Revision-aware archives restore exact physical ids, text, metadata, embeddings
+and native revision records through an admitted exclusive local writer. Legacy
+archives without revision_history retain logical replay: new ids and embeddings.
+Physical replay requires matching native recorded embedder identities; unknown
+identity or incompatible metadata refuses before history/rows are written.
 Procedural events/source records/receipts are refused before any selected archive
 record is replayed, including during dry-run. Use coherent physical recovery
 for identity-bound procedural state.
@@ -111,6 +113,16 @@ def _preflight_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     errors = []
     for record in records:
         try:
+            if "revision_history" in record:
+                from dream_revisions import archive_revisions
+
+                revisions = archive_revisions(record)
+                for revision in revisions:
+                    historical = {"id": revision["drawer_id"], "rows": [{
+                        "id": revision["drawer_id"], "document": revision["content"],
+                        "metadata": revision["metadata"]}]}
+                    if _preflight_records([historical]):
+                        raise ValueError("revision contains protected procedural/source material")
             native = [
                 record, record.get("metadata"),
                 *(row.get("metadata")
@@ -118,6 +130,8 @@ def _preflight_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             ]
             writers = set()
             for claim in native:
+                if isinstance(claim, dict) and "_mempalace_escaped" in claim:
+                    raise ValueError("raw encoded native stored text requires backend decoding")
                 metadata = decode_dream_metadata({"metadata": claim})
                 _reject_procedural_metadata(metadata)
                 if "added_by" in metadata:
@@ -187,13 +201,16 @@ def restore(
             report["skipped"] += 1
             continue
         try:
-            result = writer.add_drawer(
-                wing,
-                room,
-                content,
-                added_by="dreaming",
-                metadata=_metadata_for_record(record),
-            )
+            if "revision_history" in record:
+                result = writer.restore_archive(record)
+            else:
+                result = writer.add_drawer(
+                    wing,
+                    room,
+                    content,
+                    added_by="dreaming",
+                    metadata=_metadata_for_record(record),
+                )
         except Exception as ex:
             report["errors"].append({"id": logical_id, "error": str(ex)})
             continue
@@ -249,7 +266,9 @@ def main(argv: list[str] | None = None, *, writer_factory: Callable[[], Any] | N
     action = "would restore" if args.dry_run else "restored"
     print(
         f"{action} {report['restored']} drawer(s) from {archive_path} (skipped {skipped}); "
-        "new drawer ids are minted and embeddings are recomputed on add",
+        + ("revision-aware archives preserve physical rows/history; legacy archives mint new ids"
+           if any("revision_history" in record for record in records)
+           else "new drawer ids are minted and embeddings are recomputed on add"),
     )
     for err in report["errors"]:
         print(f"  ERROR {err['id']}: {err['error']}", file=sys.stderr)
