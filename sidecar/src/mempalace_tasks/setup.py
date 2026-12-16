@@ -191,7 +191,7 @@ def registration(task, copilot, args):
         ["mcp", "--config", args.config, "--timeout", "10s"],
         ["mcp", "--timeout", "10s", "--config", args.config],
     ]
-    require(value.get("type") == "local" and value.get("command") == task.argv[0]
+    require(value.get("type", "local") == "local" and value.get("command") == task.argv[0]
             and value.get("args") in [prefix + variant for variant in variants],
             "registration_mismatch")
     require(value.get("enabled", True) is True and value.get("tools") == ["*"],

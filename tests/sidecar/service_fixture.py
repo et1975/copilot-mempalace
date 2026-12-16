@@ -16,6 +16,7 @@ from mempalace_tasks.authority import TaskAuthority
 from mempalace_tasks.config import load_config
 from mempalace_tasks.lifecycle import HttpLifecycle
 from mempalace_tasks.maintenance import LeaseMaintenance
+from mempalace_tasks import platform_support as platform
 from mempalace_tasks.server import create_app
 from mempalace_tasks.server_identity import InstanceIdentity
 from test_config import config_document
@@ -69,13 +70,12 @@ class ServiceFixture:
         initial = genesis()
         initial.update(genesis_fields or {})
         initial["policy"] = {"sweep_seconds": 1, **(policy or {})}
-        root = Path(self.directory.name)
+        root = platform.ensure_private_directory(Path(self.directory.name) / "private")
         document = config_document(root)
         document["genesis"] = {key: value for key, value in initial.items()
                                if key not in {"operation", "command_id"}}
         token = root / "service.token"
-        token.write_text(TOKEN + "\n")
-        token.chmod(0o600)
+        platform.create_private(token, (TOKEN + "\n").encode())
         self.config_path = root / "config.json"
         self.config_path.write_text(json.dumps(document))
         self.config = load_config(self.config_path)

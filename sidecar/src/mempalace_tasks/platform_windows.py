@@ -95,10 +95,11 @@ def _current_sid():
 
 
 def _security_attributes():
-    types, _, con, _, security = _require()
+    types, _, _, _, security = _require()
+    from ntsecuritycon import FILE_ALL_ACCESS
     sid = _current_sid()
     acl = security.ACL()
-    acl.AddAccessAllowedAceEx(security.ACL_REVISION, 0, con.FILE_ALL_ACCESS, sid)
+    acl.AddAccessAllowedAceEx(security.ACL_REVISION, 0, FILE_ALL_ACCESS, sid)
     descriptor = security.SECURITY_DESCRIPTOR()
     descriptor.SetSecurityDescriptorOwner(sid, False)
     descriptor.SetSecurityDescriptorDacl(True, acl, False)
@@ -157,8 +158,12 @@ def _final_path(handle, requested: Path) -> Path:
 def _open(path: Path, *, directory: bool, access=None, sharing=None,
           disposition=None, attributes=None):
     _, _, con, file, _ = _require()
+    from ntsecuritycon import FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES
     if access is None:
-        access = con.READ_CONTROL | con.FILE_READ_ATTRIBUTES
+        access = con.READ_CONTROL | FILE_READ_ATTRIBUTES
+        if directory:
+            # Metadata-only handles do not enforce sharing-mode write exclusion.
+            access |= FILE_LIST_DIRECTORY
     if sharing is None:
         # Deny deletion AND write access on every ancestor: pinning its name
         # alone does not exclude in-place reparse conversion. OPEN_REPARSE_POINT
@@ -168,7 +173,7 @@ def _open(path: Path, *, directory: bool, access=None, sharing=None,
         disposition = con.OPEN_EXISTING
     handle = file.CreateFile(
         _extended(path), access, sharing, attributes, disposition,
-        con.FILE_FLAG_OPEN_REPARSE_POINT | con.FILE_FLAG_BACKUP_SEMANTICS, None)
+        file.FILE_FLAG_OPEN_REPARSE_POINT | con.FILE_FLAG_BACKUP_SEMANTICS, None)
     try:
         _information(handle, directory=directory)
         _final_path(handle, path)
@@ -180,6 +185,7 @@ def _open(path: Path, *, directory: bool, access=None, sharing=None,
 
 @contextmanager
 def _directory(path: Path):
+    types, _, _, _, _ = _require()
     handles = []
     try:
         current = Path(path.anchor)
@@ -188,6 +194,8 @@ def _directory(path: Path):
             current /= part
             handles.append(_open(current, directory=True))
         yield handles[-1]
+    except types.error as error:
+        raise _io(error) from error
     finally:
         for handle in reversed(handles):
             handle.Close()
@@ -195,6 +203,7 @@ def _directory(path: Path):
 
 def canonical_path(value) -> Path:
     path = _path(value)
+    from ntsecuritycon import FILE_READ_ATTRIBUTES
     handles = []
     try:
         _volume(path)
@@ -208,9 +217,9 @@ def canonical_path(value) -> Path:
                     # Open without assuming the leaf's type; validate the handle.
                     _, _, con, file, _ = _require()
                     handle = file.CreateFile(
-                        _extended(candidate), con.FILE_READ_ATTRIBUTES | con.READ_CONTROL,
+                        _extended(candidate), FILE_READ_ATTRIBUTES | con.READ_CONTROL,
                         con.FILE_SHARE_READ, None, con.OPEN_EXISTING,
-                        con.FILE_FLAG_OPEN_REPARSE_POINT | con.FILE_FLAG_BACKUP_SEMANTICS, None)
+                        file.FILE_FLAG_OPEN_REPARSE_POINT | con.FILE_FLAG_BACKUP_SEMANTICS, None)
                     handles.append(handle)
                     info = file.GetFileInformationByHandle(handle)
                     _information(handle, directory=bool(info[0] & con.FILE_ATTRIBUTE_DIRECTORY))
@@ -324,6 +333,47 @@ def ensure_private_directory(value) -> Path:
         raise _io(error) from error
 
 
+def _rename_cache(handle, name: str) -> None:
+    types, _, _, _, _ = _require()
+
+    class RenameInformation(ctypes.Structure):
+        _fields_ = [
+            ("replace_if_exists", ctypes.c_ubyte),
+            ("root_directory", ctypes.c_void_p),
+            ("file_name_length", ctypes.c_uint32),
+            ("file_name", ctypes.c_uint16 * 1),
+        ]
+
+    class IoStatusBlock(ctypes.Structure):
+        _fields_ = [("status", ctypes.c_void_p), ("information", ctypes.c_size_t)]
+
+    encoded = name.encode("utf-16-le", "surrogatepass")
+    offset = RenameInformation.file_name.offset
+    length = max(offset + len(encoded), ctypes.sizeof(RenameInformation))
+    buffer = ctypes.create_string_buffer(length)
+    information = RenameInformation.from_buffer(buffer)
+    information.replace_if_exists = True
+    information.file_name_length = len(encoded)
+    ctypes.memmove(ctypes.addressof(buffer) + offset, encoded, len(encoded))
+
+    native = ctypes.WinDLL("ntdll.dll", use_last_error=True, winmode=0x800)
+    rename = native.NtSetInformationFile
+    rename.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(IoStatusBlock), ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32,
+    ]
+    rename.restype = ctypes.c_long
+    status_block = IoStatusBlock()
+    # A simple NT name renames within the source handle's directory without
+    # reopening that directory for write access against its exclusion pins.
+    status = rename(int(handle), ctypes.byref(status_block), buffer, length, 10)
+    if status != 0:
+        translate = native.RtlNtStatusToDosError
+        translate.argtypes = [ctypes.c_long]
+        translate.restype = ctypes.c_uint32
+        raise types.error(translate(status), "NtSetInformationFile", "Native cache rename failed")
+
+
 def atomic_write_cache(value, data: bytes) -> None:
     path = _path(value)
     _, _, con, file, _ = _require()
@@ -345,11 +395,7 @@ def atomic_write_cache(value, data: bytes) -> None:
             handle = _create(candidate, data)
             published = False
             try:
-                # Handle-relative rename keeps the validated source object. It
-                # does not claim Windows namespace/power-loss durability.
-                file.SetFileInformationByHandle(
-                    handle, file.FileRenameInfo,
-                    {"ReplaceIfExists": True, "RootDirectory": parent, "FileName": path.name})
+                _rename_cache(handle, path.name)
                 published = True
             finally:
                 try:
@@ -426,7 +472,9 @@ def continuous_time_ns() -> int:
         raise PlatformError("unsupported_platform", "Native Windows clock is unavailable")
     if _interrupt_time is None:
         try:
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel = ctypes.WinDLL(
+                "api-ms-win-core-realtime-l1-1-1.dll", use_last_error=True,
+                winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
             function = kernel.QueryInterruptTimePrecise
             function.argtypes = [ctypes.POINTER(ctypes.c_ulonglong)]
             function.restype = None

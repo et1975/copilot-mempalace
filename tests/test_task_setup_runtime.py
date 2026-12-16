@@ -228,14 +228,14 @@ def test_windows_gate_assigns_job_before_selected_child_runs(tmp_path, monkeypat
             calls.append("closed")
 
     monkeypatch.setattr(runtime, "WindowsJob", Job)
-    monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt", environ=os.environ))
     argv = (sys.executable, "-c",
             "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text('started'); print('ok')",
             str(target))
     with runtime.Child(argv) as child:
         result = child.complete()
     assert target.read_text() == "started"
-    assert result.returncode == 0 and result.stdout == "ok\n"
+    assert result.returncode == 0 and result.stdout == "ok" + os.linesep
     assert calls == ["assigned", "closed"]
 
 

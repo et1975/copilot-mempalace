@@ -145,6 +145,24 @@ def proposal(command_id="command-1"):
     }
 
 
+def writer_tool_fixture():
+    tools = tool_fixture()
+    properties = tools[1]["inputSchema"]["properties"]
+    properties["order"] = {
+        "type": "string",
+        "description": "'desc' (newest first, default without cursor) or 'asc' (chronological forward, default with since_event_id, optional)",
+    }
+    properties["from_agent"]["description"] = (
+        "Your agent identity (optional). NOT a filter: it never narrows the result."
+        " To filter by who wrote an event use writer."
+    )
+    properties["writer"] = {
+        "type": "string",
+        "description": "Filter by the agent that wrote the event (optional)",
+    }
+    return tools
+
+
 def stored_event(index, body=None):
     return {
         "id": f"evt-{index:06}",
@@ -382,6 +400,27 @@ class PalaceTests(unittest.TestCase):
         self.assertEqual("mempalace-legacy-append-order-v1", profile["profile"])
         self.assertEqual(["evt-000001"], [e["id"] for e in self.client.replay_events()])
         self.assertNotIn("order", self.hub.calls("mempalace_event_list")[0])
+
+    def test_writer_profile_without_enum_replays_in_explicit_append_order(self):
+        self.hub.tools = writer_tool_fixture()
+        self.hub.events = [stored_event(i) for i in range(1, 4)]
+        self.assertEqual(["evt-000001", "evt-000002", "evt-000003"],
+                         [event["id"] for event in self.client.replay_events()])
+
+    def test_writer_profile_still_rejects_unknown_or_conflicting_contracts(self):
+        mutations = [
+            lambda props: props.update(offset={"type": "integer"}),
+            lambda props: props["from_agent"].update(description="Filter by writer"),
+            lambda props: props["order"].update(description="Newest first only"),
+        ]
+        for mutate in mutations:
+            with self.subTest(mutate=mutate):
+                self.hub.tools = writer_tool_fixture()
+                mutate(self.hub.tools[1]["inputSchema"]["properties"])
+                self.assert_palace_error("unsupported_profile", self.client.discover)
+        self.hub.tools = writer_tool_fixture()
+        self.hub.tools[1]["inputSchema"]["properties"]["order"]["enum"] = ["desc"]
+        self.assert_palace_error("unsupported_schema", self.client.discover)
 
     def test_absence_of_order_and_config_override_do_not_prove_ascending(self):
         self.hub.tools = tool_fixture(ordered=False)
@@ -732,8 +771,8 @@ class PalaceTests(unittest.TestCase):
         self.assertEqual(1, len(self.hub.calls("mempalace_event_append")))
 
     def test_timeout_during_mutation_is_bounded_and_not_retried(self):
-        self.client = PalaceClient(self.hub.url, STREAM, timeout=0.08)
         self.client.discover()
+        self.client._timeout = 0.08
         self.hub.hook = lambda request: WireResponse(delay=0.4)
         start = time.monotonic()
         self.assert_palace_error(
@@ -743,8 +782,8 @@ class PalaceTests(unittest.TestCase):
         self.assertEqual(1, len(self.hub.calls("mempalace_event_append")))
 
     def test_slow_drip_is_bounded_by_total_not_per_read_timeout(self):
-        self.client = PalaceClient(self.hub.url, STREAM, timeout=0.12)
         self.client.discover()
+        self.client._timeout = 0.12
         self.hub.hook = lambda request: WireResponse(body=b"x" * 100, drip=0.025)
         start = time.monotonic()
         self.assert_palace_error("timeout", self.client.list_events)
@@ -755,8 +794,9 @@ class PalaceTests(unittest.TestCase):
             with self.subTest(protocol=protocol):
                 self.hub.server.RequestHandlerClass.protocol_version = protocol
                 self.hub.hook = None
-                self.client = PalaceClient(self.hub.url, STREAM, timeout=0.08)
+                self.client = PalaceClient(self.hub.url, STREAM)
                 self.client.discover()
+                self.client._timeout = 0.08
                 self.hub.hook = lambda request: WireResponse(
                     body=b"x" * 80, drip=0.025, headers={"Connection": "close"},
                 )
@@ -915,8 +955,8 @@ class PalaceTests(unittest.TestCase):
         self.assertEqual(2, sum(r["method"] == "tools/list" for r in self.hub.requests))
 
     def test_stalled_dns_is_bounded_and_cannot_dispatch_late_mutation(self):
-        self.client = PalaceClient(self.hub.url, STREAM, timeout=0.04)
         self.client.discover()
+        self.client._timeout = 0.04
         release = threading.Event()
         returned = threading.Event()
         original = socket.getaddrinfo

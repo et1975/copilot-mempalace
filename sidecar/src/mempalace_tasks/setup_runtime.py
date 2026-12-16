@@ -156,7 +156,7 @@ class WindowsJob:
         except ImportError:
             raise SetupError("unsupported_child_control") from None
         self.api, self.job_api = win32api, win32job
-        self.handle = win32job.CreateJobObject(None, None)
+        self.handle = win32job.CreateJobObject(None, "")
         try:
             limits = win32job.QueryInformationJobObject(
                 self.handle, win32job.JobObjectExtendedLimitInformation)
@@ -198,7 +198,11 @@ class Child:
         options = {}
         if os.name == "nt":
             self.job = WindowsJob(allow_service)
-            argv = (sys.executable, "-I", str(Path(__file__).resolve()), "--child-gate", *argv)
+            # Start the real interpreter so a venv redirector cannot spawn the
+            # gated Python process before its Job assignment.
+            options["env"] = dict(os.environ, __PYVENV_LAUNCHER__=sys.executable)
+            argv = (sys._base_executable, "-I", str(Path(__file__).resolve()),
+                    "--child-gate", *argv)
         elif os.name == "posix":
             options["start_new_session"] = True
         else:
