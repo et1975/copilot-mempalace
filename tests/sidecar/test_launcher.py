@@ -212,6 +212,28 @@ class LauncherTests(unittest.TestCase):
         self.assertTrue(info.ready)
         launcher.stop(self.config, expected_instance_id=info.instance_id, timeout=3)
 
+    def test_default_budget_supports_delayed_start_reuse_and_explicit_restart(self):
+        try:
+            with patch.dict(os.environ, {"MPTASK_FIXTURE_DELAY": "0.2"}):
+                first = launcher.start(self.fixture.path)
+            self.assertTrue(first.ready)
+            reused = launcher.start(self.fixture.path)
+            self.assertEqual(reused.instance_id, first.instance_id)
+            self.assertEqual(len(self.children), 1)
+            launcher.stop(self.config, expected_instance_id=first.instance_id)
+            second = launcher.start(self.fixture.path)
+            self.assertNotEqual(second.instance_id, first.instance_id)
+            self.assertEqual(len(self.children), 2)
+            launcher.stop(self.config, expected_instance_id=second.instance_id)
+        except discovery.DiscoveryError as error:
+            for path in self.config.runtime_dir.glob("launch-*.log"):
+                log = path.read_text()
+                error.add_note(
+                    f"Test-owned child: ready_marker={'accepted_epoch' in log}, "
+                    f"traceback={'Traceback' in log}, "
+                    f"import_error={'ModuleNotFoundError' in log}")
+            raise
+
     def test_slow_authenticated_child_identity_is_confirmed_within_start_deadline(self):
         accepted_epoch = "22222222-2222-2222-2222-222222222222"
         with patch.dict(os.environ, {"MPTASK_FIXTURE_IDENTITY_DELAY": "0.4",

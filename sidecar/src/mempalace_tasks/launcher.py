@@ -168,6 +168,7 @@ def _optional_registry(config: ServiceConfig) -> InstanceIdentity | None:
 
 
 def _wait_owner(config: ServiceConfig, deadline: _Deadline) -> ConnectionInfo:
+    reason = "registry_missing"
     for _ in range(_POLL_LIMIT):
         try:
             deadline.remaining()
@@ -182,11 +183,15 @@ def _wait_owner(config: ServiceConfig, deadline: _Deadline) -> ConnectionInfo:
         except DiscoveryError as error:
             if error.code not in {"not_ready", "endpoint_unavailable", "timeout"}:
                 raise
+            reason = error.code
         try:
             deadline.pause()
         except DiscoveryError:
             break
-    raise DiscoveryError("owner_unready", "Occupied authority did not become ready; no child was started")
+    error = DiscoveryError(
+        "owner_unready", "Occupied authority did not become ready; no child was started")
+    error.phase, error.reason = "wait_owner", reason
+    raise error
 
 
 def _windows_in_job() -> bool:

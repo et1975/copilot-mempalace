@@ -1,10 +1,12 @@
 """Native Windows security/identity probes; skipped rather than emulated elsewhere."""
 
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -21,6 +23,55 @@ class WindowsPlatformTests(unittest.TestCase):
         self.parent = Path(self.directory.name).resolve()
         self.root = platform.ensure_private_directory(self.parent / "private")
         self.path = self.root / "credential"
+
+    def test_setup_child_is_job_owned_and_terminated_on_close(self):
+        import win32job
+        from mempalace_tasks.setup_runtime import Child
+        with Child((sys.executable, "-I", "-c", "import time; time.sleep(60)")) as child:
+            self.assertTrue(win32job.IsProcessInJob(child.process._handle, child.job.handle))
+            self.assertIsNone(child.process.poll())
+        self.assertIsNotNone(child.process.returncode)
+
+    def test_setup_gate_owns_actual_python_and_descendant_after_delayed_assignment(self):
+        import win32api
+        import win32con
+        import win32event
+        import win32job
+        from mempalace_tasks.setup_runtime import Child, WindowsJob
+        original = WindowsJob.assign
+        def assign(job, process):
+            time.sleep(0.5)
+            original(job, process)
+        program = (
+            "import os,subprocess,sys,time; print(os.getpid(),flush=True); "
+            "subprocess.Popen([sys.executable,'-c',"
+            "'import os,time; print(os.getpid(),flush=True); time.sleep(60)']); "
+            "time.sleep(60)"
+        )
+        for executable in sorted({sys.executable, sys._base_executable}):
+            with self.subTest(executable=executable):
+                handles = []
+                try:
+                    with patch.object(WindowsJob, "assign", assign), Child(
+                            (executable, "-c", program), timeout=10) as child:
+                        try:
+                            for _ in range(2):
+                                pid = int(child._line())
+                                handles.append(win32api.OpenProcess(
+                                    win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_TERMINATE
+                                    | win32con.SYNCHRONIZE, False, pid))
+                            self.assertTrue(all(win32job.IsProcessInJob(handle, child.job.handle)
+                                                for handle in handles))
+                        finally:
+                            for handle in handles:
+                                if not win32job.IsProcessInJob(handle, child.job.handle):
+                                    win32api.TerminateProcess(handle, 1)
+                    for handle in handles:
+                        self.assertEqual(win32event.WaitForSingleObject(handle, 5000),
+                                         win32event.WAIT_OBJECT_0)
+                finally:
+                    for handle in handles:
+                        handle.Close()
 
     def test_creation_uses_protected_user_dacl_not_inherited_permissions(self):
         import win32security
@@ -136,6 +187,50 @@ class WindowsPlatformTests(unittest.TestCase):
                 platform.atomic_write_cache(self.path, b"new")
         self.assertEqual(platform.read_regular(self.path, private=True), b"old")
         self.assertEqual(set(self.root.iterdir()), {self.path})
+
+    def test_failed_cache_rename_cleans_candidate_without_replacing_old_value(self):
+        import ntsecuritycon
+        import win32con
+        import win32file
+        platform.atomic_write_cache(self.path, b"old")
+        handle = win32file.CreateFile(
+            str(self.path), ntsecuritycon.FILE_READ_ATTRIBUTES, win32con.FILE_SHARE_READ,
+            None, win32con.OPEN_EXISTING, 0, None)
+        try:
+            with self.assertRaises(platform.PlatformError) as caught:
+                platform.atomic_write_cache(self.path, b"new")
+            self.assertEqual(caught.exception.code, "filesystem_error")
+            self.assertEqual(platform.read_regular(self.path, private=True), b"old")
+            self.assertEqual(set(self.root.iterdir()), {self.path})
+        finally:
+            handle.Close()
+
+    def test_cache_publication_replaces_unicode_target_with_parent_pinned(self):
+        self.path = self.root / "cache-\u96ea-\U0001f600"
+        original = platform_windows._directory
+        blocked_renames = []
+        @contextmanager
+        def directory(path):
+            with original(path) as handle:
+                yield handle
+                with self.assertRaises(OSError) as caught:
+                    self.root.rename(self.parent / "moved")
+                blocked_renames.append(caught.exception.winerror)
+        with patch.object(platform_windows, "_directory", side_effect=directory):
+            platform.atomic_write_cache(self.path, b"old")
+            platform.atomic_write_cache(self.path, b"new")
+        self.assertEqual(blocked_renames, [32, 32])
+        self.assertEqual(platform.read_regular(self.path, private=True), b"new")
+        self.assertEqual(set(self.root.iterdir()), {self.path})
+
+    def test_cache_publication_replaces_single_utf16_unit_target(self):
+        for name in ("x", "\u96ea"):
+            with self.subTest(name=name):
+                path = self.root / name
+                platform.atomic_write_cache(path, b"old")
+                platform.atomic_write_cache(path, b"new")
+                self.assertEqual(platform.read_regular(path, private=True), b"new")
+        self.assertEqual({path.name for path in self.root.iterdir()}, {"x", "\u96ea"})
 
     def test_reparse_point_is_rejected(self):
         target = self.root / "target"

@@ -266,7 +266,13 @@ def main(argv=None) -> int:
             ExecutionError, DiscoveryError, PlatformError) as error:
         # Never print exception details, full requests, credential paths or config blobs.
         code = error.code if re.fullmatch(r"[a-z0-9_]+", error.code) else "operation_failed"
-        print(f"{code}: Task operation failed; inspect authority diagnostics before retrying", file=sys.stderr)
+        phase, reason = getattr(error, "phase", None), getattr(error, "reason", None)
+        diagnostic = ""
+        if (phase in {"wait_owner"}
+                and reason in {"registry_missing", "not_ready", "endpoint_unavailable", "timeout"}):
+            diagnostic = f" (phase={phase} reason={reason})"
+        print(f"{code}: Task operation failed{diagnostic}; inspect authority diagnostics before retrying",
+              file=sys.stderr)
         return 1
     except (OSError, ValueError):
         print("operation_failed: Cannot complete the configured task operation", file=sys.stderr)

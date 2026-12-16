@@ -298,10 +298,26 @@ automatically retry mutations. A possibly sent mutation can have an ambiguous
 outcome after timeout/disconnection; use the original epoch and command ID to
 resolve it, not a rewritten request.
 
+After a transport failure or timeout, later independent requests can proceed only
+after a fresh, unauthenticated nonce challenge verifies the original owner.
+Failed requests are never resent automatically. Ambiguous or cancelled mutation
+IDs stay blocked for that frontend's lifetime, even if their arguments change;
+`mptask_outcome` remains available. At 32 unresolved/in-flight IDs, further
+mutations are refused without evicting earlier IDs. An ambiguous mutation without
+a usable command ID blocks all further mutations. Restarting a frontend clears
+this in-memory guard, not the authority's durable command deduplication: resolve
+unknown outcomes before resubmitting. Authentication and protocol failures remain
+terminal.
+
 The upstream connection is pinned to its authenticated numeric-loopback endpoint
 and owner instance. It does not silently adopt a replacement owner or follow
 redirects/proxies. After an owner dies or changes, explicitly reconnect/restart
 the frontend; an unresolved old mutation stays bound to its original identity.
+
+An occupied owner's readiness timeout reports `phase=wait_owner` and the last
+safe probe reason on stderr (`registry_missing`, `not_ready`,
+`endpoint_unavailable`, or `timeout`). This does not start a competing owner or
+disclose raw exception payloads.
 
 #### Registration examples
 

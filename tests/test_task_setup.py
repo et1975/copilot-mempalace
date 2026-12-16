@@ -40,7 +40,10 @@ def fixture_cli():
             if "mempalace-tasks" not in registrations:
                 print('Error: Server "mempalace-tasks" not found.', file=sys.stderr)
                 raise SystemExit(1)
-            emit({"mempalace-tasks": registrations["mempalace-tasks"]})
+            registration = dict(registrations["mempalace-tasks"])
+            if fault == "implicit_local":
+                registration.pop("type", None)
+            emit({"mempalace-tasks": registration})
         elif arguments[:2] == ["mcp", "add"]:
             if fault == "add_failure":
                 error("add_failed")
@@ -330,6 +333,14 @@ def test_enable_order_and_idempotence(deployment):
     assert json.loads((root / "registrations.json").read_text())["unrelated"] == {"env": {"KEEP": "yes"}}
 
 
+def test_copilot_implicit_local_registration_passes_enable_and_readonly_check(deployment, monkeypatch):
+    monkeypatch.setenv("SETUP_FIXTURE_FAULT", "implicit_local")
+    ready(deployment)
+    before = snapshot(deployment[0])
+    invoke(deployment, "check")
+    assert snapshot(deployment[0]) == before
+
+
 def test_enable_without_initialize_never_creates_genesis(deployment):
     configure(deployment)
     invoke(deployment, "enable", "--register-copilot", ok=False)
@@ -362,6 +373,7 @@ def test_check_is_readonly_and_absent_owner_never_spawns(deployment):
 
 @pytest.mark.parametrize("change", [
     {"command": "/bin/false"}, {"args": ["mcp", "--config", "/elsewhere"]},
+    {"type": "http"}, {"type": None}, {"type": []},
     {"tools": []}, {"tools": ["mptask_health"]}, {"enabled": False},
     {"env": {"CUSTOM": "SECRET-DO-NOT-PRINT"}}, {"headers": {"X": "SECRET-DO-NOT-PRINT"}},
     {"custom": "SECRET-DO-NOT-PRINT"},

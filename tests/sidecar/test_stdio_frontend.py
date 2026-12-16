@@ -47,6 +47,8 @@ class GatewayService:
         self.requests = []
         self.calls = []
         self.started = threading.Event()
+        self.initialize_started = threading.Event()
+        self.initialize_delay = 0
         self.disconnected = threading.Event()
         self.delay = 0
         self.status = None
@@ -122,6 +124,9 @@ class GatewayService:
         method = rpc.get("method")
         if dict(scope["headers"]).get(b"authorization") != ("Bearer " + self.token).encode():
             return await Response(ROOT_TOKEN, status_code=401)(scope, receive, send)
+        if method == "initialize":
+            self.initialize_started.set()
+            await asyncio.sleep(self.initialize_delay)
         if method == "tools/call" and self.status:
             return await Response(ROOT_TOKEN, status_code=self.status,
                                   headers={"location": self.identity.endpoint})(scope, receive, send)
@@ -333,6 +338,28 @@ class StdioFrontendTests(unittest.TestCase):
                     result = await self.raw_call(session, "mptask_future_write", {"command_id": "once"})
                     self.assertEqual(result.structuredContent["error"]["code"], "connection_closed")
                     self.assertFalse(result.structuredContent["error"]["ambiguous"])
+                    self.assertEqual(len(server.requests), count)
+            asyncio.run(scenario())
+
+    def test_timed_out_write_keeps_stdio_outcome_queries_available(self):
+        with GatewayService() as server:
+            async def scenario():
+                async with self.frontend(server.configuration.path, "5s") as session:
+                    server.delay = 6
+                    result = await self.raw_call(
+                        session, "mptask_future_write", {"command_id": "stdio-once"})
+                    self.assertTrue(result.structuredContent["error"]["ambiguous"])
+                    self.assertEqual(len(server.calls), 1)
+                    server.delay = 0
+                    result = await self.raw_call(
+                        session, "mptask_outcome", {"command_id": "stdio-once"})
+                    self.assertFalse(result.isError, wire(result))
+                    self.assertEqual(len(server.calls), 2)
+                    self.assertEqual(server.calls[1]["name"], "mptask_outcome")
+                    count = len(server.requests)
+                    result = await self.raw_call(
+                        session, "mptask_future_write", {"command_id": "stdio-once"})
+                    self.assertEqual(result.structuredContent["error"]["code"], "connection_closed")
                     self.assertEqual(len(server.requests), count)
             asyncio.run(scenario())
 

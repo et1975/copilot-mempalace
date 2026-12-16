@@ -33,6 +33,18 @@ _RESPONSE_LIMIT = 160 * 1024 * 1024
 # This is the deployed hub's implicit-order list API, not an old task envelope.
 _LEGACY_PROFILE = "mempalace-legacy-append-order-v1"
 _ORDERED_PROFILE = "mempalace-ordered-v1"
+_ORDERED_WRITER_PROFILE = "mempalace-ordered-writer-v1"
+_WRITER_DESCRIPTIONS = {
+    "order": (
+        "'desc' (newest first, default without cursor) or 'asc' (chronological forward,"
+        " default with since_event_id, optional)"
+    ),
+    "from_agent": (
+        "Your agent identity (optional). NOT a filter: it never narrows the result."
+        " To filter by who wrote an event use writer."
+    ),
+    "writer": "Filter by the agent that wrote the event (optional)",
+}
 _PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 _LIST_TYPES = {
     "stream": "string", "room": "string", "type": "string",
@@ -552,16 +564,30 @@ class PalaceClient:
         if "order" in properties:
             expected_ordered = {**_LIST_TYPES, "topic": "string",
                                 "before_event_id": "string", "order": "string"}
+            writer_profile = "writer" in properties
+            if writer_profile:
+                expected_ordered["writer"] = "string"
             if set(properties) != set(expected_ordered):
                 _fail("unsupported_profile", "Unknown ordered event-list profile")
             orders = properties["order"].get("enum")
-            if (any(properties[key].get("type") != kind
-                    for key, kind in expected_ordered.items())
-                    or not isinstance(orders, list)
-                    or any(not isinstance(order, str) for order in orders)
-                    or set(orders) != {"asc", "desc"}):
+            if any(properties[key].get("type") != kind
+                   for key, kind in expected_ordered.items()):
+                _fail("unsupported_schema", "Unsupported ordered event-list fields")
+            if writer_profile:
+                # This deployed contract declares ordering and caller identity
+                # in descriptions rather than an enum; reject unknown variants.
+                if any(properties[key].get("description") != description
+                       for key, description in _WRITER_DESCRIPTIONS.items()):
+                    _fail("unsupported_profile", "Unknown writer event-list contract")
+                if "enum" in properties["order"]:
+                    _fail("unsupported_schema", "Unknown writer order declaration")
+                profile = _ORDERED_WRITER_PROFILE
+            elif (not isinstance(orders, list)
+                  or any(not isinstance(order, str) for order in orders)
+                  or set(orders) != {"asc", "desc"}):
                 _fail("unsupported_schema", "Required ascending order is not supported")
-            profile = _ORDERED_PROFILE
+            else:
+                profile = _ORDERED_PROFILE
         else:
             description = tools[_LIST].get("description", "")
             if (set(properties) != set(_LIST_TYPES) or required
@@ -571,7 +597,7 @@ class PalaceClient:
             profile = _LEGACY_PROFILE
         sample_list = {"stream": self.stream, "limit": _PAGE_SIZE, "preview": False,
                        "since_event_id": "probe", "correlation_id": "probe"}
-        if profile == _ORDERED_PROFILE:
+        if profile in (_ORDERED_PROFILE, _ORDERED_WRITER_PROFILE):
             sample_list["order"] = "asc"
         try:
             _validate(sample_list, tools[_LIST]["inputSchema"])
@@ -677,7 +703,7 @@ class PalaceClient:
                 arguments["since_event_id"] = cursor
             if correlation_id is not None:
                 arguments["correlation_id"] = correlation_id
-            if self._descriptor["profile"] == _ORDERED_PROFILE:
+            if self._descriptor["profile"] in (_ORDERED_PROFILE, _ORDERED_WRITER_PROFILE):
                 arguments["order"] = "asc"
             result = self._call(exchange, _LIST, arguments)
             events = result.get("events")
