@@ -192,9 +192,20 @@ you still need. If you intentionally replace that registration, remove only
 that named entry through Copilot's MCP manager, then rerun
 `enable --register-copilot`. The helper never overwrites custom commands,
 arguments or restricted tool selections.
-Registrations with the default timeout omitted or explicitly set to
-`--timeout 10s` are supported; arbitrary custom arguments are not treated as
-equivalent.
+New registrations include `--timeout 60s` to give the task frontend more time
+to connect and complete requests while the owner verifies journal freshness.
+This is a timeout mitigation, not a startup or replay performance fix; an
+unresponsive request can also take longer to fail.
+
+Existing registrations with the timeout omitted or explicitly set to
+`--timeout 10s` or `--timeout 60s` are supported and preserved. Setup does not
+silently upgrade an existing registration. To adopt the longer timeout,
+explicitly replace only the intended registration as described above.
+Arbitrary custom arguments are not treated as equivalent.
+
+After changing registration arguments, fully restart the Copilot client if
+an MCP reload retains the previous launch arguments. A client's own request
+deadline is separate from the task frontend's `--timeout`.
 
 ## Completion and troubleshooting
 
