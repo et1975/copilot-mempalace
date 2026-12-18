@@ -20,7 +20,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 _READ_TOOLS = frozenset({
     "mptask_snapshot", "mptask_get", "mptask_list", "mptask_ready",
-    "mptask_history", "mptask_health", "mptask_wait_ready", "mptask_outcome",
+    "mptask_history", "mptask_health", "mptask_wait_ready", "mptask_outcome", "mptask_graph",
 })
 _CLIENT_IO = ContextVar("task_client_io", default=False)
 

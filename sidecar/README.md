@@ -422,6 +422,114 @@ generation as well as the epoch.
 
 ## Human supervision
 
+Use the dashboard to see what is active, ready, waiting, or needs attention.
+It connects to the configured Tasks service (`--config` or `MPTASK_CONFIG`);
+it never starts a service or changes task state. These commands work in
+PowerShell and POSIX shells when `mempalace-tasks` is on `PATH`:
+
+```text
+mempalace-tasks dashboard --goal GOAL_ID
+mempalace-tasks dashboard --project demo --watch
+mempalace-tasks dashboard --watch --plain --duration 1m
+mempalace-tasks dashboard --group-by status
+mempalace-tasks dashboard --project demo --group-by project --watch
+mempalace-tasks show TASK_ID
+mempalace-tasks history TASK_ID
+```
+
+By default the dashboard takes one snapshot. `--watch` refreshes every five
+seconds for up to ten minutes, or until Ctrl-C. It redraws on supported
+terminals; `--plain` or redirected output prints one frame after another.
+Counts cover the selected scope; the dashboard lists up to 12 attention,
+in-progress and blocked tasks from the first 500 captured rows and flags
+partial coverage. Use `list --needs-attention` for more attention items, with
+the same scope filters.
+A stale or unavailable view is not proof that no work is in progress, and a
+recorded owner is not proof that a worker is still running.
+Use `status --json` or `watch --json` for machine-readable output.
+
+Use `graph` to see the complete dependency graph for one root goal, including
+closed and cancelled tasks. A `blocks` arrow goes from the blocker to the blocked
+task; a `parent_child` arrow goes from parent to child. Other relationships and
+edges outside the goal are excluded.
+
+```text
+mempalace-tasks graph --goal GOAL_ID
+mempalace-tasks graph --goal GOAL_ID --show-titles
+mempalace-tasks graph --goal GOAL_ID --format dot
+mempalace-tasks graph --goal GOAL_ID --format mermaid
+```
+
+Text is the default. Use `--show-titles` to show task titles alongside the IDs at
+both ends of each text edge. DOT and Mermaid already include titles in node
+labels and emit UTF-8 graph source, not a rendered image.
+The CLI and running service must both support `mptask_graph`. The command reads
+one pinned capture, reports when it was verified, and writes nothing to stdout
+if it cannot retrieve every page. It never starts the service or changes tasks.
+
+A dashboard frame in an 80-column terminal looks like this:
+
+```text
+Project: demo                                                            CURRENT
+12 total, 1 in progress, 3 ready, 1 needs attention
+Verified 2026-12-18 16:04:21 UTC.
+
+A1 rollout: login bindings and agent dispatch
+  tsk_0f6c1a52-4b0e-5d6f-9a7b-3c2d1e0f9a8b
+  6 children: 1 attention, 1 in progress, 1 blocked, 1 ready, 2 closed
+  ATTENTION    Implement flat v1 login bindings
+                 Review requested | tsk_1b462098-07b9-5c77-833c-b02ab46993f2
+  IN PROGRESS  Add importer for legacy profiles
+                 recorded owner worker-2; checkpoint 20s ago
+                 tsk_6c121f6d-b969-57f4-8bcc-f5394379b42a
+  BLOCKED      Publish release notes
+                 Blocked by tsk_566793fa-caea-5e00-a2b2-b0b068ab59b2
+                 tsk_47a0c3e1-2b9d-5f8e-a6c4-1d2e3f4a5b6c
+
+Docs refresh                            tsk_9d3e2f10-7a6b-5c4d-8e9f-0a1b2c3d4e5f
+  2 children: 2 ready
+
+Showing 3 of 3 attention, in-progress and blocked tasks in the snapshot.
+1 goal with no open tasks.
+Ready tasks: mempalace-tasks list --status open --project "demo"
+Details: mempalace-tasks show TASK_ID | Timeline: mempalace-tasks history TASK_ID
+```
+
+The first line shows the scope and the view state. The second line counts the
+whole selected scope. The third line says how fresh those counts are: a current
+view shows when it was verified; any other view says why it is not current, when
+the last verified snapshot was taken and how long ago it was observed, for
+example `Watch stopped. Counts are from the last verified snapshot at
+2026-12-18 16:04:21 UTC (2.5s ago).` Times are shown in UTC.
+
+Tasks are grouped by goal. Each goal shows its title (or `Goal GOAL_ID` when the
+goal itself was not captured), then a summary row counting its child tasks by
+status: attention, in progress, blocked, ready, closed and cancelled, omitting
+zeros. `goal needs attention;` marks a goal that needs attention itself, and
+`(captured rows)` marks counts taken from a partial capture. Under the summary,
+only tasks that need attention, are in progress or are blocked are listed;
+ready and finished tasks are counted but not listed, and `Ready tasks:` gives
+the command that lists open tasks. Goals needing attention come first, then
+goals with work in progress, then blocked goals, then goals with only ready
+tasks. Tasks without a goal appear under `No goal`. Goals with no open tasks
+are counted in the footer rather than listed, as are goals beyond the first 12.
+
+`--group-by` chooses how the same snapshot is arranged, with or without
+`--watch`. `goal` is the default view described above. `status` lists open
+tasks, including goal tasks and ready tasks, under `NEEDS ATTENTION`,
+`IN PROGRESS`, `READY` and `WAITING` headings, omitting empty groups. `project`
+uses the goal layout keyed by project instead, with `No project` for tasks that
+have none; goal tasks themselves are not counted or listed there.
+
+Each task's ID ends the indented line below its title, or sits alone on the
+next line when details make that line too wide. A goal's ID is right-aligned
+on its title line, or sits alone on the next line when the title is too long;
+a goal shown as `Goal GOAL_ID` has no separate ID. IDs are never wrapped or shortened, so they can be copied
+into `show` or `history`. Labels and separators are ASCII; task text is shown
+as stored, with control characters escaped.
+
+The detailed inspection commands remain available:
+
 ```bash
 sidecar/.venv/bin/mempalace-tasks connect --config /srv/mptask-private/config.json --timeout 10s
 sidecar/.venv/bin/mempalace-tasks status --config /srv/mptask-private/config.json --project demo

@@ -426,9 +426,12 @@ def _error(error):
             "ambiguous": error.ambiguous, "details": error.details}
 
 
-def _emit(frame, json_mode, stdout):
-    stdout.write((render_json(frame) if json_mode else render_text(frame)) + "\n")
-    stdout.flush()
+def _emit(frame, json_mode, stdout, present=None):
+    if present is None:
+        stdout.write((render_json(frame) if json_mode else render_text(frame)) + "\n")
+        stdout.flush()
+    else:
+        present(frame)
     return 0 if frame["display"]["current"] else 1
 
 
@@ -446,7 +449,7 @@ def _read_frame(client, command, options, *, cached=None, cached_scope=None, obs
                            error=_error(TaskClientError("inspection_error", "Unexpected inspection failure.")))
 
 
-def _watch(client, options, stdout, stderr, monotonic, sleep):
+def _watch(client, options, emit, stderr, monotonic, sleep):
     start = monotonic()
     interval, duration = options["refresh_seconds"], options["duration_seconds"]
     timeout = getattr(client, "timeout", None)
@@ -461,7 +464,7 @@ def _watch(client, options, stdout, stderr, monotonic, sleep):
     if not valid:
         frame = build_frame("watch", None, error=_error(TaskClientError(
             "invalid_options", "Watch needs a finite positive client.timeout and representable time bounds.")))
-        _emit(frame, options["json"], stdout)
+        emit(frame)
         return 2
     deadline = start + duration
     cached, cached_scope, observed_at, last_exit = None, None, None, None
@@ -470,11 +473,10 @@ def _watch(client, options, stdout, stderr, monotonic, sleep):
             now = monotonic()
             if deadline - now < timeout:
                 if last_exit is None:
-                    return _emit(build_frame("watch", None, scope=_scope("watch", options),
+                    return emit(build_frame("watch", None, scope=_scope("watch", options),
                                             error=_error(TaskClientError(
                                                 "watch_budget_exhausted",
-                                                "Remaining watch duration is below client.timeout; no read started."))),
-                                 options["json"], stdout)
+                                                "Remaining watch duration is below client.timeout; no read started."))))
                 stderr.write("Watch stopped before next read: remaining duration is below client.timeout; "
                              "the final frame is the last completed observation.\n")
                 return last_exit
@@ -496,7 +498,7 @@ def _watch(client, options, stdout, stderr, monotonic, sleep):
                 frame = build_frame("watch", frame["data"], scope=_scope("watch", options),
                                     error=_error(TaskClientError(
                                         "watch_deadline_exceeded", "Client read exceeded the watch duration.")))
-            last_exit = _emit(frame, options["json"], stdout)
+            last_exit = emit(frame)
             if frame["error"] is not None and frame["error"]["code"] in {
                 "invalid_cursor", "unknown_tool", "invalid_configuration",
                 "invalid_arguments", "validation_error", "not_found",
@@ -513,12 +515,12 @@ def _watch(client, options, stdout, stderr, monotonic, sleep):
         frame = build_frame("watch", cached, scope=cached_scope or _scope("watch", options),
                             error=_error(TaskClientError("interrupted", "Inspection interrupted.")),
                             observation_age_seconds=None if observed_at is None else monotonic() - observed_at)
-        _emit(frame, options["json"], stdout)
+        emit(frame)
         return 130
 
 
 def run_inspection(client, command: str, options: dict, *, stdout, stderr,
-                   monotonic=time.monotonic, sleep=time.sleep) -> int:
+                   monotonic=time.monotonic, sleep=time.sleep, present=None) -> int:
     """Inspect via call_tool; exits 0=current, 1=noncurrent, 2=local error, 130=Ctrl-C.
 
     Watch never changes client.timeout. It stops before a read cannot fit that
@@ -531,17 +533,19 @@ def run_inspection(client, command: str, options: dict, *, stdout, stderr,
         safe_command = command if isinstance(command, str) and command in _COMMANDS else "unknown"
         frame = build_frame(safe_command, None, error=_error(error))
         json_mode = isinstance(options, dict) and options.get("json") is True
-        _emit(frame, json_mode, stdout)
+        _emit(frame, json_mode, stdout, present)
         if not json_mode:
             stderr.write("invalid_options: Invalid inspection command or options.\n")
         return 2
+    def emit(frame):
+        return _emit(frame, options["json"], stdout, present)
+
     if command == "watch":
-        return _watch(client, options, stdout, stderr, monotonic, sleep)
+        return _watch(client, options, emit, stderr, monotonic, sleep)
     try:
         frame = _read_frame(client, command, options)
     except KeyboardInterrupt:
-        _emit(build_frame(command, None, scope=_scope(command, options),
-                          error=_error(TaskClientError("interrupted", "Inspection interrupted."))),
-              options["json"], stdout)
+        emit(build_frame(command, None, scope=_scope(command, options),
+                         error=_error(TaskClientError("interrupted", "Inspection interrupted."))))
         return 130
-    return _emit(frame, options["json"], stdout)
+    return emit(frame)

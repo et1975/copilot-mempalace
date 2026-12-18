@@ -155,6 +155,50 @@ class AuthorityTests(unittest.TestCase):
                 self.authority.snapshot(cursor=first["next_cursor"])
         self.assertEqual(caught.exception.code, "snapshot_expired")
 
+    def test_goal_graph_pages_preserve_captured_nodes_and_cross_page_edges(self):
+        def bootstrap(number):
+            return self.send(command(
+                number, "bootstrap", project="demo", title="Goal", description="Plan",
+                acceptance="Done", goal_policy={"scope": "test"},
+                planning_task={"title": "Plan", "description": "Work", "acceptance": "Done",
+                               "execution_class": "isolated", "execution_profile": "local"},
+            ))["response"]
+
+        goal = bootstrap(2)
+        other = bootstrap(3)
+        goal_id, child_id = goal["goal_id"], goal["planning_task_id"]
+        before = len(self.client.sent)
+        with patch("mempalace_tasks.authority.time.monotonic", return_value=100):
+            first = self.authority.graph(goal_id, limit=1)
+        self.assertEqual(len(self.client.sent), before)
+        self.assertEqual([node["id"] for node in first["nodes"]], [goal_id])
+        self.assertEqual((first["node_count"], first["edge_count"], first["edges"]), (2, 1, []))
+        cursor = first["next_cursor"]
+        self.send(command(4, "update", task_id=child_id, expected_version=1,
+                          patch={"title": "Changed after capture"}))
+        with patch("mempalace_tasks.authority.time.monotonic", return_value=101):
+            second = self.authority.graph(goal_id, limit=7, cursor=cursor)
+            for read in (lambda: self.authority.graph(other["goal_id"], cursor=cursor),
+                         lambda: self.authority.snapshot(cursor=cursor)):
+                with self.assertRaises(AuthorityError) as caught:
+                    read()
+                self.assertEqual(caught.exception.code, "invalid_cursor")
+        self.assertEqual(second["snapshot_id"], first["snapshot_id"])
+        self.assertEqual(second["nodes"][0]["title"], "Plan")
+        self.assertEqual(second["edges"], [
+            {"source": goal_id, "target": child_id, "edge_type": "parent_child"},
+        ])
+        self.assertFalse(second["fresh"])
+        self.assertEqual(second["reason"], "pinned_snapshot")
+        self.assertIsNone(second["next_cursor"])
+        with patch("mempalace_tasks.authority.time.monotonic", return_value=160):
+            with self.assertRaises(AuthorityError) as expired:
+                self.authority.graph(goal_id, cursor=cursor)
+        self.assertEqual(expired.exception.code, "snapshot_expired")
+        with self.assertRaises(AuthorityError) as invalid:
+            self.authority.graph(child_id)
+        self.assertEqual(invalid.exception.code, "validation_error")
+
     def test_unknown_filters_limits_and_task_ids_fail_explicitly(self):
         for filters in ({"typo": "x"}, {"needs_attention": 1}, {"status": "bogus"}):
             with self.subTest(filters=filters), self.assertRaises(AuthorityError):

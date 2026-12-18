@@ -33,7 +33,7 @@ from .server_identity import InstanceIdentity, make_proof
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_IN_FLIGHT = 32
 PUBLIC_OPERATIONS = tuple(name for name in SCHEMAS if name not in {"authority_create", "expire"}) + ("native",)
-READ_OPERATIONS = ("get", "snapshot", "list", "ready", "history", "health", "wait_ready", "outcome")
+READ_OPERATIONS = ("get", "snapshot", "list", "ready", "history", "health", "wait_ready", "outcome", "graph")
 _in_request = ContextVar("mptask_http_request", default=False)
 
 
@@ -154,6 +154,7 @@ def _schemas():
     result["get"] = _object({"task_id": string}, ("task_id",))
     result["snapshot"] = _object({"filters": _object(filters), "limit": limit, "cursor": string})
     result["list"] = deepcopy(result["snapshot"])
+    result["graph"] = _object({"goal_id": string, "limit": limit, "cursor": string}, ("goal_id",))
     ready_filters = _object({
         **filters, "execution_profile": string, "priority_ceiling": fields["priority"], "limit": limit,
     })

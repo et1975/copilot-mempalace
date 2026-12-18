@@ -95,10 +95,10 @@ def _current_sid():
 
 
 def _security_attributes():
-    types, _, con, _, security = _require()
+    types, _, _, file, security = _require()
     sid = _current_sid()
     acl = security.ACL()
-    acl.AddAccessAllowedAceEx(security.ACL_REVISION, 0, con.FILE_ALL_ACCESS, sid)
+    acl.AddAccessAllowedAceEx(security.ACL_REVISION, 0, file.FILE_ALL_ACCESS, sid)
     descriptor = security.SECURITY_DESCRIPTOR()
     descriptor.SetSecurityDescriptorOwner(sid, False)
     descriptor.SetSecurityDescriptorDacl(True, acl, False)
@@ -157,8 +157,10 @@ def _final_path(handle, requested: Path) -> Path:
 def _open(path: Path, *, directory: bool, access=None, sharing=None,
           disposition=None, attributes=None):
     _, _, con, file, _ = _require()
+    import ntsecuritycon
+
     if access is None:
-        access = con.READ_CONTROL | con.FILE_READ_ATTRIBUTES
+        access = con.READ_CONTROL | ntsecuritycon.FILE_READ_ATTRIBUTES
     if sharing is None:
         # Deny deletion AND write access on every ancestor: pinning its name
         # alone does not exclude in-place reparse conversion. OPEN_REPARSE_POINT
@@ -168,7 +170,7 @@ def _open(path: Path, *, directory: bool, access=None, sharing=None,
         disposition = con.OPEN_EXISTING
     handle = file.CreateFile(
         _extended(path), access, sharing, attributes, disposition,
-        con.FILE_FLAG_OPEN_REPARSE_POINT | con.FILE_FLAG_BACKUP_SEMANTICS, None)
+        file.FILE_FLAG_OPEN_REPARSE_POINT | con.FILE_FLAG_BACKUP_SEMANTICS, None)
     try:
         _information(handle, directory=directory)
         _final_path(handle, path)
@@ -195,6 +197,8 @@ def _directory(path: Path):
 
 def canonical_path(value) -> Path:
     path = _path(value)
+    import ntsecuritycon
+
     handles = []
     try:
         _volume(path)
@@ -208,9 +212,9 @@ def canonical_path(value) -> Path:
                     # Open without assuming the leaf's type; validate the handle.
                     _, _, con, file, _ = _require()
                     handle = file.CreateFile(
-                        _extended(candidate), con.FILE_READ_ATTRIBUTES | con.READ_CONTROL,
+                        _extended(candidate), ntsecuritycon.FILE_READ_ATTRIBUTES | con.READ_CONTROL,
                         con.FILE_SHARE_READ, None, con.OPEN_EXISTING,
-                        con.FILE_FLAG_OPEN_REPARSE_POINT | con.FILE_FLAG_BACKUP_SEMANTICS, None)
+                        file.FILE_FLAG_OPEN_REPARSE_POINT | con.FILE_FLAG_BACKUP_SEMANTICS, None)
                     handles.append(handle)
                     info = file.GetFileInformationByHandle(handle)
                     _information(handle, directory=bool(info[0] & con.FILE_ATTRIBUTE_DIRECTORY))
@@ -345,11 +349,11 @@ def atomic_write_cache(value, data: bytes) -> None:
             handle = _create(candidate, data)
             published = False
             try:
-                # Handle-relative rename keeps the validated source object. It
-                # does not claim Windows namespace/power-loss durability.
+                # Win32 FileRenameInfo requires a null RootDirectory. The
+                # source is handle-bound and _directory pins the target's ancestors.
                 file.SetFileInformationByHandle(
                     handle, file.FileRenameInfo,
-                    {"ReplaceIfExists": True, "RootDirectory": parent, "FileName": path.name})
+                    {"ReplaceIfExists": True, "RootDirectory": None, "FileName": _extended(path)})
                 published = True
             finally:
                 try:
@@ -426,7 +430,7 @@ def continuous_time_ns() -> int:
         raise PlatformError("unsupported_platform", "Native Windows clock is unavailable")
     if _interrupt_time is None:
         try:
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel = ctypes.WinDLL("api-ms-win-core-realtime-l1-1-2", use_last_error=True)
             function = kernel.QueryInterruptTimePrecise
             function.argtypes = [ctypes.POINTER(ctypes.c_ulonglong)]
             function.restype = None

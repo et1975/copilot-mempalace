@@ -12,11 +12,13 @@ from uuid import uuid4
 from .authority import AuthorityError, TaskAuthority
 from .client import TaskClientError, TaskServiceClient
 from .config import ConfigError, create_service_token, load_config
+from .dashboard import GROUP_BY, make_presenter
 from .execution import ExecutionError
 from .discovery import DiscoveryError, connect
+from .graph import read_graph, render_graph
 from .launcher import start, startup_election, stop
 from .platform_support import PlatformError
-from .inspection import run_inspection
+from .inspection import build_frame, run_inspection
 from .runtime_clock import ClockError
 from .maintenance import LeaseMaintenance
 from .palace import PalaceClient, PalaceError
@@ -126,6 +128,8 @@ def _parser():
         ("show", "Read one task and its authority-provided eligibility"),
         ("history", "Read task event history"),
         ("watch", "Watch bounded read-only snapshots"),
+        ("dashboard", "See Tasks work in progress at a glance"),
+        ("graph", "Read a complete goal dependency graph"),
     ):
         command = commands.add_parser(name, help=description, description=description)
         command.add_argument("--config", default=argparse.SUPPRESS)
@@ -152,9 +156,26 @@ def _parser():
             )
             command.add_argument("--generate-token", action="store_true",
                                  help="Exclusively create a missing 0600 service token; never prints it")
-        if name in {"inspect", "status", "list", "show", "history", "watch"}:
+        if name in {"inspect", "status", "list", "show", "history", "watch", "dashboard", "graph"}:
             command.add_argument("--timeout", type=parse_duration, default=10.0,
                                  help="Overall timeout for each read, e.g. 10s")
+        if name == "graph":
+            command.add_argument("--goal", dest="goal_id", required=True, help="Root goal ID")
+            command.add_argument("--format", choices=("text", "dot", "mermaid"), default="text",
+                                 help="Output format (default: text)")
+            command.add_argument("--show-titles", action="store_true",
+                                 help="Show task titles alongside IDs in text edges")
+        if name == "dashboard":
+            command.add_argument("--project", help="Limit to this project")
+            command.add_argument("--goal", dest="goal_id", help="Limit to this goal ID")
+            command.add_argument("--watch", action="store_true", help="Refresh until duration or Ctrl-C")
+            command.add_argument("--plain", action="store_true", help="Append frames without terminal controls")
+            command.add_argument("--group-by", choices=GROUP_BY, default="goal",
+                                 help="Group tasks by goal (default), status or project")
+            command.add_argument("--refresh", dest="refresh_seconds", type=parse_duration,
+                                 help="Watch interval (default: 5s)")
+            command.add_argument("--duration", dest="duration_seconds", type=parse_duration,
+                                 help="Watch duration (default: 10m)")
         if name in {"status", "list", "show", "history", "watch"}:
             command.add_argument("--json", action="store_true", help="Canonical JSON, one frame per line")
             if name in {"show", "history"}:
@@ -198,6 +219,11 @@ def main(argv=None) -> int:
             from .stdio_frontend import main as stdio_main
             options = {"no_autostart": True} if args.no_autostart else {}
             return stdio_main(args.config, timeout=args.timeout, **options)
+        if args.command == "dashboard" and not args.watch and (
+            args.refresh_seconds is not None or args.duration_seconds is not None
+        ):
+            print("invalid_configuration: --refresh and --duration require --watch", file=sys.stderr)
+            return 2
         config = load_config(args.config, allow_missing_service_token=(
             (args.command == "init" and args.generate_token)
             or (args.command == "validate-config" and args.allow_missing_service_token)))
@@ -220,17 +246,44 @@ def main(argv=None) -> int:
                         else connect(config, timeout=args.timeout))
                 _emit(info.public())
             return 0
-        if args.command in {"inspect", "status", "list", "show", "history", "watch"}:
-            info = connect(config, timeout=args.timeout)
+        if args.command in {"inspect", "status", "list", "show", "history", "watch", "dashboard", "graph"}:
+            is_dashboard = args.command == "dashboard"
+            command = ("watch" if args.watch else "status") if is_dashboard else args.command
+            present = make_presenter(sys.stdout, live=args.watch, plain=args.plain,
+                                     group_by=args.group_by) if is_dashboard else None
+            try:
+                info = connect(config, timeout=args.timeout)
+            except (DiscoveryError, PlatformError) as error:
+                if not is_dashboard:
+                    raise
+                code = error.code if re.fullmatch(r"[a-z0-9_]+", error.code) else "connection_failed"
+                scope = {key: value for key in ("project", "goal_id")
+                         if (value := getattr(args, key)) is not None}
+                present(build_frame(command, None, scope=scope, error={"code": code}))
+                return 1
             client = TaskServiceClient(info.url, token=info.token, timeout=args.timeout)
+            if args.command == "graph":
+                first, nodes, edges = read_graph(client, args.goal_id)
+                output = render_graph(first, nodes, edges, args.format, show_titles=args.show_titles) + "\n"
+                binary = getattr(sys.stdout, "buffer", None)
+                if args.format != "text" and binary is not None:
+                    binary.write(output.encode("utf-8"))
+                else:
+                    sys.stdout.write(output)
+                return 0
             if args.command == "inspect":
                 health = client.call_tool("mptask_health", {})
                 _emit(health)
                 return 0 if (health.get("fresh") is True
                              and health.get("maintenance", {}).get("ok") is True) else 1
+            if is_dashboard:
+                options = {key: value for key in ("project", "goal_id", "refresh_seconds", "duration_seconds")
+                           if (value := getattr(args, key)) is not None}
+                return run_inspection(client, command, {"limit": 500, **options},
+                                      stdout=sys.stdout, stderr=sys.stderr, present=present)
             options = {key: value for key, value in vars(args).items()
                        if key not in {"command", "config", "timeout"}}
-            return run_inspection(client, args.command, options, stdout=sys.stdout, stderr=sys.stderr)
+            return run_inspection(client, command, options, stdout=sys.stdout, stderr=sys.stderr)
         if args.command == "init":
             result = initialize(config, generate_token=args.generate_token)
             _emit(result)

@@ -717,14 +717,25 @@ class TaskAuthority:
                 raise AuthorityError("validation_error", f"Invalid {key} filter")
         return filters
 
-    def _row(self, task, now):
+    def _needs_attention(self, task, now, eligibility=None):
         from .native import pending_review
-        eligibility = task_eligibility(self._log.state, task, now)
         attempt = task["attempt"]
         due = (task.get("coordination_mode") != "cooperative_native"
                and task["status"] == "in_progress" and instant(now) >= min(
             instant(task["lease_expires_at"]), instant(attempt["progress_deadline"]),
             instant(attempt["hard_deadline"])))
+        if due or task["status"] in {"recovering", "quarantined"} or (
+                task["escalation"] is not None or pending_review(task)):
+            return True
+        if task.get("coordination_mode") == "cooperative_native" and task["status"] == "in_progress":
+            eligibility = eligibility or task_eligibility(self._log.state, task, now)
+            return any(reason["code"] == "native_reconciliation_required"
+                       for reason in eligibility["reasons"])
+        return False
+
+    def _row(self, task, now):
+        eligibility = task_eligibility(self._log.state, task, now)
+        attempt = task["attempt"]
         return {**{key: deepcopy(task[key]) for key in (
             "id", "project", "goal_id", "title", "kind", "status", "priority", "version",
             "claim_generation", "lease_revision", "lease_expires_at", "resource_keys", "recovery")},
@@ -737,11 +748,7 @@ class TaskAuthority:
                     "native_agent_id": attempt["native_agent_id"] if attempt else None}
                    if task.get("coordination_mode") == "cooperative_native" else {}),
                 "ready": eligibility["ready"], "reasons": eligibility["reasons"],
-                "needs_attention": bool(due or task["status"] in {"recovering", "quarantined"}
-                                        or task["escalation"] is not None
-                                        or pending_review(task)
-                                        or any(reason["code"] == "native_reconciliation_required"
-                                               for reason in eligibility["reasons"])),
+                "needs_attention": self._needs_attention(task, now, eligibility),
                 "blockers": [edge["source"] for edge in self._log.state.edges
                              if edge["target"] == task["id"] and edge["edge_type"] == "blocks"
                              and self._log.state.tasks[edge["source"]]["status"] != "closed"]}
@@ -819,6 +826,42 @@ class TaskAuthority:
                                             {**self._metadata(now), "summary": summary}, rows)
                 offset = 0
             return self._page(snapshot_id, offset, limit)
+
+    def graph(self, goal_id, limit=100, cursor=None):
+        with self._boundary():
+            text(goal_id, "goal_id")
+            integer(limit, "limit", 1, 500)
+            if cursor is not None:
+                snapshot_id, offset = self._parse_cursor(cursor, "graph", goal_id)
+            else:
+                self._observe()
+                goal = self._task(goal_id)
+                if goal["kind"] != "epic" or goal["goal_id"] != goal_id:
+                    raise AuthorityError("validation_error", "Task is not a root goal")
+                now = self._now()
+                tasks = self._log.state.tasks
+                members = {tid: [] for tid, task in tasks.items() if task["goal_id"] == goal_id}
+                edge_count = 0
+                for edge in self._log.state.edges:
+                    if (edge["edge_type"] in {"blocks", "parent_child"}
+                            and edge["source"] in members and edge["target"] in members):
+                        members[edge["target"]].append(edge)
+                        edge_count += 1
+                rows = [
+                    ({**{key: tasks[tid][key] for key in ("id", "goal_id", "project",
+                                                         "title", "kind", "status")},
+                      "needs_attention": self._needs_attention(tasks[tid], now)}, members[tid])
+                    for tid in sorted(members, key=lambda tid: (tid != goal_id, tid))
+                ]
+                snapshot_id = self._capture(
+                    "graph", goal_id, {**self._metadata(now), "goal_id": goal_id,
+                                       "node_count": len(rows), "edge_count": edge_count}, rows)
+                offset = 0
+            page = self._page(snapshot_id, offset, limit)
+            rows = page.pop("rows")
+            return {**page, "nodes": [node for node, _ in rows],
+                    "edges": sorted((edge for _, incoming in rows for edge in incoming),
+                                    key=lambda edge: (edge["edge_type"], edge["source"], edge["target"]))}
 
     def ready(self, filters=None):
         with self._boundary():

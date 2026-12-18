@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -60,10 +61,16 @@ class LiveContractTests(unittest.TestCase):
             MEMPALACE_MCP_HTTP_TOKEN="isolated-contract-test",
             MEMPALACE_MCP_READ_ONLY="0",
         )
+        if os.name == "nt":
+            environment["USERPROFILE"] = str(home)
+            # The Windows wheel launcher wraps the server process and has a different PID.
+            command = [sys.executable, "-m", "mempalace.mcp_server"]
+        else:
+            command = [self.executable]
         self.log = (self.root / "hub.log").open("ab")
         self.process = subprocess.Popen(
             [
-                self.executable,
+                *command,
                 "--palace", str(self.palace),
                 "--backend", "sqlite_exact",
                 "--transport", "http",
@@ -212,15 +219,47 @@ class LiveContractTests(unittest.TestCase):
             "event": {"kind": "ContractFixture", "value": label},
         }
 
-    def run_cli(self, config, *arguments):
+    def cli_invocation(self, config, arguments):
         repository = Path(__file__).resolve().parents[2]
         environment = dict(os.environ, PYTHONPATH=str(repository / "sidecar" / "src"))
-        return subprocess.run(
-            [sys.executable, "-W", "error", "-m", "mempalace_tasks",
-             *arguments, "--config", str(config)],
-            cwd=repository, env=environment, capture_output=True, text=True,
-            timeout=30, check=False,
-        )
+        return ([sys.executable, "-W", "error", "-m", "mempalace_tasks",
+                 *arguments, "--config", str(config)], {"cwd": repository, "env": environment})
+
+    def run_cli(self, config, *arguments):
+        argv, options = self.cli_invocation(config, arguments)
+        return subprocess.run(argv, **options, capture_output=True, text=True, timeout=30, check=False)
+
+    def check_dashboard_terminal(self, config, goal_id):
+        if os.name != "posix":
+            return
+        import pty
+        import select
+        import signal
+
+        argv, options = self.cli_invocation(config, ("dashboard", "--goal", goal_id, "--watch"))
+        options["env"]["TERM"] = "xterm"
+        master, slave = pty.openpty()
+        try:
+            with subprocess.Popen(argv, **options, stdin=subprocess.DEVNULL, stdout=slave,
+                                  stderr=subprocess.PIPE) as process:
+                try:
+                    output = bytearray()
+                    deadline = time.monotonic() + 15
+                    while b"CURRENT" not in output and select.select(
+                        [master], [], [], max(0, deadline - time.monotonic())
+                    )[0] and time.monotonic() < deadline:
+                        output.extend(os.read(master, 4096))
+                    self.assertRegex(bytes(output), rb"\x1b\[H\x1b\[2JGoal: "
+                                     + re.escape(goal_id.encode()) + rb"  +CURRENT")
+                    process.send_signal(signal.SIGINT)
+                    _, errors = process.communicate(timeout=5)
+                    self.assertEqual(130, process.returncode, errors.decode(errors="replace"))
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+        finally:
+            os.close(slave)
+            os.close(master)
 
     @contextmanager
     def task_service(self, config_path):
@@ -280,9 +319,10 @@ class LiveContractTests(unittest.TestCase):
             runner.socket.close()
 
     def task_config(self, *, lifecycle="external", port=8766):
+        from mempalace_tasks.platform_support import create_private
+
         hub_token = self.root / "hub.token"
-        hub_token.write_text("isolated-contract-test", encoding="ascii")
-        hub_token.chmod(0o600)
+        create_private(hub_token, b"isolated-contract-test")
         config_path = self.root / "tasks.json"
         configuration = {
             "schema_version": 2,
@@ -488,6 +528,30 @@ class LiveContractTests(unittest.TestCase):
             ready = client.call_tool("mptask_ready", {"filters": {"goal_id": goal_id}})
             self.assertEqual([prerequisite_id], [item["id"] for item in ready["tasks"]])
             start(prerequisite_id)
+            status = self.run_cli(config_path, "status", "--goal", goal_id, "--json")
+            board = self.run_cli(config_path, "dashboard", "--goal", goal_id)
+            self.assertEqual(0, status.returncode, status.stderr)
+            self.assertEqual(0, board.returncode, board.stderr)
+            summary = json.loads(status.stdout)["data"]["summary"]
+            self.assertEqual({"open": 2, "in_progress": 1}, summary["statuses"])
+            board_lines = board.stdout.splitlines()
+            self.assertRegex(board_lines[0], rf"^Goal: {re.escape(goal_id)}  +CURRENT$")
+            self.assertEqual("3 total, 1 in progress, 0 ready, 0 needs attention", board_lines[1])
+            self.assertTrue(board_lines[2].startswith("Verified "), board_lines[2])
+            self.assertRegex(board.stdout, rf"(?m)^End-to-end goal  +{re.escape(goal_id)}$")
+            self.assertIn("  2 children: 1 in progress, 1 blocked", board_lines)
+            self.assertIn("  IN PROGRESS  Verify prerequisite", board_lines)
+            self.assertIn("  BLOCKED      Plan and integrate", board_lines)
+            self.assertLess(board_lines.index("  IN PROGRESS  Verify prerequisite"),
+                            board_lines.index("  BLOCKED      Plan and integrate"))
+            self.assertIn(f"Blocked by {prerequisite_id}", board.stdout)
+            self.assertNotIn("\x1b", board.stdout)
+            watch = self.run_cli(config_path, "dashboard", "--goal", goal_id, "--watch",
+                                 "--refresh", "1s", "--duration", "6s", "--timeout", "5s")
+            self.assertEqual(0, watch.returncode, watch.stderr)
+            self.assertRegex(watch.stdout, rf"(?m)^Goal: {re.escape(goal_id)}  +CURRENT$")
+            self.assertNotIn("\x1b", watch.stdout)
+            self.check_dashboard_terminal(config_path, goal_id)
             send("transition", target="closed", summary="Prerequisite verified",
                  evidence=["fixture:prerequisite-result"], **tokens(prerequisite_id))
             ready = client.call_tool("mptask_ready", {"filters": {"goal_id": goal_id}})
@@ -510,7 +574,39 @@ class LiveContractTests(unittest.TestCase):
             self.assertEqual("CURRENT", inspected["display"]["state"])
             self.assertEqual(3, inspected["data"]["summary"]["total"])
             self.assertEqual({"closed": 3}, inspected["data"]["summary"]["statuses"])
+            snapshot = client.call_tool("mptask_snapshot", {"filters": {"goal_id": goal_id}})
+            planner_row = next(row for row in snapshot["rows"] if row["id"] == planner_id)
+            self.assertEqual([], planner_row["blockers"])
+            relations = client.call_tool("mptask_get", {"task_id": planner_id})["relations"]
+            self.assertIn("discovered_from", {edge["edge_type"] for edge in relations})
+            first = client.call_tool("mptask_graph", {"goal_id": goal_id, "limit": 1})
+            rest = client.call_tool("mptask_graph", {
+                "goal_id": goal_id, "limit": 2, "cursor": first["next_cursor"],
+            })
+            self.assertEqual(first["snapshot_id"], rest["snapshot_id"])
+            self.assertFalse(rest["fresh"])
+            self.assertEqual("pinned_snapshot", rest["reason"])
+            self.assertEqual({"closed"}, {node["status"] for node in first["nodes"] + rest["nodes"]})
+            self.assertIsNone(rest["next_cursor"])
+            graph = self.run_cli(config_path, "graph", "--goal", goal_id)
+            self.assertEqual(0, graph.returncode, graph.stderr)
+            self.assertEqual("", graph.stderr)
+            self.assertIn("3 tasks, 3 edges", graph.stdout)
+            self.assertIn(f"{prerequisite_id} --blocks--> {planner_id}", graph.stdout)
+            self.assertNotIn("discovered_from", graph.stdout)
+            for format_name, marker in (("dot", "digraph"), ("mermaid", "flowchart TD")):
+                export = self.run_cli(config_path, "graph", "--goal", goal_id,
+                                      "--format", format_name)
+                self.assertEqual(0, export.returncode, export.stderr)
+                self.assertTrue(export.stdout.startswith(marker), export.stdout)
+                self.assertIn(prerequisite_id, export.stdout)
 
+        unavailable = self.run_cli(config_path, "dashboard", "--goal", goal_id)
+        self.assertEqual(1, unavailable.returncode, unavailable.stderr)
+        self.assertIn("No verified task state", unavailable.stdout)
+        unavailable_graph = self.run_cli(config_path, "graph", "--goal", goal_id)
+        self.assertEqual(1, unavailable_graph.returncode)
+        self.assertEqual("", unavailable_graph.stdout)
         self.stop_hub()
         self.start_hub()
         updated = json.loads(config_path.read_text(encoding="utf-8"))
