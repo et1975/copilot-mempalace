@@ -18,12 +18,14 @@ from authority_fixture import AUTHORITY, LogClient, command, create, genesis, st
 from mempalace_tasks.authority import TaskAuthority
 from mempalace_tasks import cli, server
 from mempalace_tasks.client import TaskClientError, TaskServiceClient
-from mempalace_tasks.discovery import connect, DiscoveryError
+from mempalace_tasks.discovery import attach, connect, DiscoveryError
 from mempalace_tasks.launcher import stop
 from mempalace_tasks.maintenance import LeaseMaintenance
 from mempalace_tasks.platform_support import LifetimeLock, PlatformError
 from mempalace_tasks.server import create_app, PUBLIC_OPERATIONS
-from mempalace_tasks.server_identity import InstanceIdentity, verify_proof
+from mempalace_tasks.server_identity import (
+    IdentityError, InstanceIdentity, verify_connector_proof, verify_proof,
+)
 from portable_lifecycle_fixture import ConfigurationFixture, ROOT_TOKEN
 from service_fixture import SocketRunner, TOKEN
 
@@ -265,6 +267,35 @@ class PortableHttpTests(unittest.TestCase):
                 connect(service.config)
             self.assertEqual(caught.exception.code, "not_ready")
             service.log.read_error = False
+
+    def test_connector_is_public_bounded_and_independent_of_journal_verification(self):
+        with PortableServer() as service, httpx.Client(trust_env=False) as http:
+            base = service.info.url.removesuffix("/mcp")
+            nonce = "c" * 64
+            for suffix, extra, expected in (
+                ("/connector?nonce=" + nonce, {"Host": "evil.invalid"}, 421),
+                ("/connector?nonce=" + nonce, {"Origin": "null"}, 403),
+                ("/connector?nonce=bad", {}, 400),
+                ("/connector?nonce=" + nonce + "&other=1", {}, 400),
+            ):
+                self.assertEqual(http.get(base + suffix, headers=extra).status_code, expected)
+            self.assertEqual(http.post(base + "/connector?nonce=" + nonce).status_code, 405)
+            service.log.read_error = True
+            reads = len(service.log.replay_cursors)
+            response = http.get(base + "/connector?nonce=" + nonce)
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(verify_connector_proof(service.identity, ROOT_TOKEN, nonce,
+                                                   response.json()))
+            self.assertEqual(len(service.log.replay_cursors), reads)
+            with self.assertRaises(IdentityError):
+                verify_proof(service.identity, ROOT_TOKEN, nonce, response.json())
+            self.assertFalse(attach(service.config).ready)
+            with self.assertRaises(DiscoveryError) as caught:
+                connect(service.config)
+            self.assertEqual(caught.exception.code, "not_ready")
+            self.assertFalse(service.client.call_tool("mptask_health", {})["fresh"])
+            service.log.read_error = False
+            self.assertTrue(connect(service.config).ready)
 
     def test_control_requires_instance_bearer_exact_body_and_proves_completed_drain(self):
         with PortableServer() as service, httpx.Client(trust_env=False) as http:

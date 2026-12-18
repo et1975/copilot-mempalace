@@ -527,18 +527,26 @@ class StdioFrontendTests(unittest.TestCase):
         config_bytes = fixture.path.read_bytes()
         registry = fixture.config.runtime_dir / "serverinfo.json"
         registry_bytes = registry.read_bytes()
-        with patch.object(launcher, "start", side_effect=AssertionError("Must not start")) as start, \
-                patch.object(discovery, "connect", wraps=discovery.connect) as connect, \
-                patch.object(stdio_frontend, "_run", new_callable=AsyncMock, return_value=0) as run:
-            self.assertEqual(stdio_frontend.main(fixture.path, timeout=1, no_autostart=True), 0)
-        start.assert_not_called()
-        connect.assert_called_once_with(fixture.config, timeout=1)
-        run.assert_awaited_once()
-        connection, timeout, _ = run.call_args.args
-        self.assertEqual(connection.instance_id, server.identity.instance_id)
-        self.assertEqual(connection.authority_id, fixture.config.authority_id)
-        self.assertTrue(connection.ready)
-        self.assertEqual(timeout, 1)
+        for connector in (False, True):
+            server.connector, server.ready = connector, not connector
+            server.requests.clear()
+            with self.subTest(connector=connector), patch.object(
+                    launcher, "start", side_effect=AssertionError("Must not start")) as start, \
+                    patch.object(discovery, "attach", wraps=discovery.attach) as attach, \
+                    patch.object(stdio_frontend, "_run", new_callable=AsyncMock,
+                                 return_value=0) as run:
+                self.assertEqual(stdio_frontend.main(fixture.path, timeout=1, no_autostart=True), 0)
+                start.assert_not_called()
+                attach.assert_called_once_with(fixture.config, timeout=1)
+                run.assert_awaited_once()
+                connection, timeout, _ = run.call_args.args
+                self.assertEqual(connection.instance_id, server.identity.instance_id)
+                self.assertEqual(connection.authority_id, fixture.config.authority_id)
+                # A connector proof never claims readiness; an older owner had to prove it.
+                self.assertIs(connection.ready, not connector)
+                self.assertEqual([row[1].split("?")[0] for row in server.requests],
+                                 ["/connector"] if connector else ["/connector", "/identity"])
+                self.assertEqual(timeout, 1)
         self.assertEqual(fixture.path.read_bytes(), config_bytes)
         self.assertEqual(registry.read_bytes(), registry_bytes)
         self.assertEqual(fixture.config.lifecycle, "launcher")
@@ -661,6 +669,100 @@ class StdioFrontendTests(unittest.TestCase):
                     self.assertTrue(result.isError)
                     self.assertEqual(result.structuredContent["error"]["code"], "stale_epoch")
             asyncio.run(scenario())
+
+    def test_blocked_journal_verification_still_completes_initialize_and_tool_discovery(self):
+        with ServiceFixture() as service:
+            gate, stalled = threading.Event(), threading.Event()
+            replay = service.log.replay_events
+
+            def blocked(cursor=None):
+                # Hold verification (and the authority mutex) past the frontend timeout.
+                stalled.set()
+                gate.wait(20)
+                yield from replay(cursor)
+
+            service.log.replay_events = blocked
+            verification = threading.Thread(
+                target=lambda: service.authority.refresh(verify_prefix=True))
+            verification.start()
+            self.assertTrue(stalled.wait(5))
+            began = time.monotonic()
+
+            async def scenario():
+                async with self.frontend(service.config_path, "2s") as session:
+                    tools = await session.list_tools()
+                    self.assertIn("mptask_health", {tool.name for tool in tools.tools})
+                    self.assertLess(time.monotonic() - began, 2 + 3)
+                    # Task state cannot be served while verification is stalled.
+                    result = await self.raw_call(session, "mptask_health", {})
+                    self.assertTrue(result.isError, wire(result))
+                    self.assertNotIn("fresh", result.structuredContent)
+
+            try:
+                asyncio.run(scenario())
+            finally:
+                gate.set()
+                verification.join(5)
+
+    def test_failing_journal_verification_connects_but_task_operations_fail_closed(self):
+        with ServiceFixture() as service:
+            sent, events = len(service.log.sent), len(service.log.events)
+            service.log.read_error = True
+            with self.assertRaises(discovery.DiscoveryError) as caught:
+                discovery.connect(service.config)
+            self.assertEqual(caught.exception.code, "not_ready")
+
+            async def scenario():
+                async with self.frontend(service.config_path) as session:
+                    self.assertTrue((await session.list_tools()).tools)
+                    for name, arguments in (("mptask_health", {}), ("mptask_snapshot", {})):
+                        result = await self.raw_call(session, name, arguments)
+                        self.assertFalse(result.isError, wire(result))
+                        self.assertIs(result.structuredContent["fresh"], False, name)
+                        self.assertEqual(result.structuredContent["reason"],
+                                         "upstream_unavailable", name)
+                    result = await self.raw_call(session, "mptask_create", {
+                        "actor": "operator", "command_id": str(uuid4()),
+                        "expected_epoch": service.epoch, "project": "p", "kind": "task",
+                        "title": "t", "description": "d", "acceptance": "a"})
+                    self.assertTrue(result.isError, wire(result))
+                    self.assertEqual(result.structuredContent["error"]["code"],
+                                     "upstream_unavailable")
+            asyncio.run(scenario())
+            self.assertEqual((len(service.log.sent), len(service.log.events)), (sent, events))
+            self.assertFalse(service.authority.health()["fresh"])
+
+    def test_rolled_back_journal_fences_owner_and_refuses_new_frontends(self):
+        with ServiceFixture() as service:
+            async def scenario():
+                async with self.frontend(service.config_path) as session:
+                    del service.log.events[-1]
+                    result = await self.raw_call(session, "mptask_create", {
+                        "actor": "operator", "command_id": str(uuid4()),
+                        "expected_epoch": service.epoch, "project": "p", "kind": "task",
+                        "title": "t", "description": "d", "acceptance": "a"})
+                    self.assertTrue(result.isError, wire(result))
+                    self.assertEqual(result.structuredContent["error"]["code"], "log_rollback")
+            asyncio.run(scenario())
+            self.assertTrue(service.authority.fenced)
+            with self.assertRaises(discovery.DiscoveryError) as caught:
+                discovery.attach(service.config)
+            self.assertEqual(caught.exception.code, "not_ready")
+            result = self.call_cli("mcp", "--config", str(service.config_path), "--no-autostart",
+                                   "--timeout", "2s")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("not_ready", result.stderr)
+
+    def test_draining_or_drained_owner_is_not_connected(self):
+        with ServiceFixture() as service:
+            self.assertFalse(discovery.attach(service.config).ready)
+            for phase in ("draining", "drained", "failed"):
+                service.lifecycle.phase = phase
+                with self.subTest(phase=phase), self.assertRaises(discovery.DiscoveryError) as caught:
+                    discovery.attach(service.config)
+                self.assertEqual(caught.exception.code, "not_ready")
+            service.lifecycle.phase = "ready"
 
     def call_cli(self, *args, env=None, input=""):
         return subprocess.run(

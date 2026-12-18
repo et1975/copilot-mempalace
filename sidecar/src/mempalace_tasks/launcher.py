@@ -58,8 +58,8 @@ from . import platform_support as platform
 from .codec import canonical_json
 from .config import ServiceConfig, load_config
 from .discovery import (
-    ConnectionInfo, DiscoveryError, _Deadline, _decode, _probe, _read_registry,
-    _request, binding_fingerprint,
+    ConnectionInfo, DiscoveryError, _Deadline, _decode, _probe, _probe_connector,
+    _read_registry, _request, binding_fingerprint,
 )
 from .server_identity import IdentityError, InstanceIdentity, verify_proof
 
@@ -167,7 +167,7 @@ def _optional_registry(config: ServiceConfig) -> InstanceIdentity | None:
         return None
 
 
-def _wait_owner(config: ServiceConfig, deadline: _Deadline) -> ConnectionInfo:
+def _wait_owner(config: ServiceConfig, deadline: _Deadline, probe=_probe) -> ConnectionInfo:
     for _ in range(_POLL_LIMIT):
         try:
             deadline.remaining()
@@ -175,7 +175,7 @@ def _wait_owner(config: ServiceConfig, deadline: _Deadline) -> ConnectionInfo:
                 raise DiscoveryError("owner_unready", "Existing owner exited before becoming ready")
             identity = _optional_registry(config)
             if identity is not None:
-                info = _probe(config, identity, deadline)
+                info = probe(config, identity, deadline)
                 if not _owner_busy(config):
                     raise DiscoveryError("owner_unready", "Existing owner released its lock")
                 return info
@@ -269,7 +269,7 @@ def _retain_child(child: subprocess.Popen) -> None:
 
 
 def _wait_child(config: ServiceConfig, previous: InstanceIdentity | None,
-                child: subprocess.Popen, deadline: _Deadline) -> ConnectionInfo:
+                child: subprocess.Popen, deadline: _Deadline, probe=_probe) -> ConnectionInfo:
     for _ in range(_POLL_LIMIT):
         try:
             deadline.remaining()
@@ -277,7 +277,7 @@ def _wait_child(config: ServiceConfig, previous: InstanceIdentity | None,
                 raise DiscoveryError("child_exited", "Owned child exited before confirmed readiness")
             identity = _optional_registry(config)
             if identity is not None and identity != previous:
-                info = _probe(config, identity, deadline)
+                info = probe(config, identity, deadline)
                 if child.poll() is not None or not _owner_busy(config):
                     raise DiscoveryError("startup_unknown", "Child readiness lost before confirmation",
                                          ambiguous=True)
@@ -292,12 +292,18 @@ def _wait_child(config: ServiceConfig, previous: InstanceIdentity | None,
     raise DiscoveryError("startup_timeout", "Child did not reach confirmed readiness before the deadline")
 
 
-def start(config_path: str | os.PathLike[str], *, timeout: float = 10.0) -> ConnectionInfo:
+def start(config_path: str | os.PathLike[str], *, timeout: float = 10.0,
+          connector: bool = False) -> ConnectionInfo:
     """Explicit opt-in start/reuse; timeout plus at most 2s of failed-child cleanup.
 
     Configuration/credentials stay local. No installation, hub fallback, service
     registration, alternate task storage, or implicit authority initialization.
+    ``connector`` (stdio frontend only) accepts the owner with a connected-only
+    proof instead of a readiness proof; election, ownership, ticket, cleanup and
+    deadline handling are unchanged, and a child is accepted only after it has
+    activated and published its registry.
     """
+    probe = _probe_connector if connector else _probe
     deadline = _Deadline(timeout)
     path = platform.canonical_path(config_path)
     config = load_config(path)
@@ -307,7 +313,7 @@ def start(config_path: str | os.PathLike[str], *, timeout: float = 10.0) -> Conn
     with _election(config, deadline):
         previous = _optional_registry(config)
         if _owner_busy(config):
-            return _wait_owner(config, deadline)
+            return _wait_owner(config, deadline, probe)
         if previous is not None:
             try:
                 _probe(config, previous, deadline, require_ready=False)
@@ -330,7 +336,7 @@ def start(config_path: str | os.PathLike[str], *, timeout: float = 10.0) -> Conn
                 child.stdin.close()
             except OSError:
                 raise DiscoveryError("startup_channel_failed", "Could not deliver private startup ticket") from None
-            info = _wait_child(config, previous, child, deadline)
+            info = _wait_child(config, previous, child, deadline, probe)
             _retain_child(child)
             return info
         except BaseException:

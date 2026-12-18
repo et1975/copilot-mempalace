@@ -10,6 +10,12 @@ GET /identity?nonce=<64 lowercase hex> accepts no bearer and returns the exact
 configuration checks, and the activation barrier have completed. Each connect
 authenticates that proof before deriving an instance-scoped MCP/control bearer.
 
+GET /connector?nonce=<64 lowercase hex> returns a separate, domain-separated
+``server_identity.make_connector_proof`` document stating only that the exact
+authority/instance/endpoint is connected. ``attach`` accepts it for the stdio
+frontend without waiting for journal verification and never reports
+``ready=True``; owners without /connector are checked with the readiness proof.
+
 The instance_id is the authority's accepted epoch_id, not a launcher-generated
 incarnation. Only the activated authority can supply it.
 ConnectionInfo is an immutable observation: callers freeze this epoch with each
@@ -34,7 +40,9 @@ from . import platform_support as platform
 from .client import _quiet_sdk_logs
 from .codec import canonical_json
 from .config import ServiceConfig, _constant, _pairs
-from .server_identity import IdentityError, InstanceIdentity, instance_bearer, verify_proof
+from .server_identity import (
+    IdentityError, InstanceIdentity, instance_bearer, verify_connector_proof, verify_proof,
+)
 
 
 _REGISTRY_LIMIT = 8192
@@ -164,7 +172,7 @@ def _read_registry(config: ServiceConfig) -> InstanceIdentity:
 
 async def _exchange(identity: InstanceIdentity, deadline: _Deadline, *, method: str,
                     path: str, token: str | None, body: dict | None,
-                    status: int) -> dict:
+                    status: int, unsupported: frozenset = frozenset()) -> dict:
     # Reuse httpx's native cancellation/transport and the existing log privacy
     # boundary. No resolver, proxy, redirects, SDK retries, or reusable root token.
     async with asyncio.timeout(deadline.remaining()):
@@ -183,6 +191,8 @@ async def _exchange(identity: InstanceIdentity, deadline: _Deadline, *, method: 
                 method, identity.endpoint.removesuffix("/mcp") + path,
                 headers=headers, content=encoded,
             ) as response:
+                if response.status_code in unsupported:
+                    raise DiscoveryError("unsupported", "Owner does not implement this route")
                 if response.status_code != status:
                     raise DiscoveryError("http_error", "Unexpected discovery/control HTTP status")
                 if response.headers.get("Content-Encoding", "identity") != "identity":
@@ -209,7 +219,7 @@ async def _exchange(identity: InstanceIdentity, deadline: _Deadline, *, method: 
 
 
 def _request(identity: InstanceIdentity, deadline: _Deadline, *, method="GET",
-             path: str, token=None, body=None, status=200) -> dict:
+             path: str, token=None, body=None, status=200, unsupported=frozenset()) -> dict:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -219,7 +229,8 @@ def _request(identity: InstanceIdentity, deadline: _Deadline, *, method="GET",
     try:
         with _quiet_sdk_logs():
             return asyncio.run(_exchange(identity, deadline, method=method, path=path,
-                                         token=token, body=body, status=status))
+                                         token=token, body=body, status=status,
+                                         unsupported=unsupported))
     except (TimeoutError, httpx.TimeoutException):
         raise DiscoveryError("timeout", "Operation exceeded its deadline") from None
     except httpx.ConnectError:
@@ -249,3 +260,40 @@ def connect(config: ServiceConfig, *, timeout: float = 5.0) -> ConnectionInfo:
     deadline = _Deadline(timeout)
     identity = _read_registry(config)
     return _probe(config, identity, deadline)
+
+
+def _probe_connector(config: ServiceConfig, identity: InstanceIdentity,
+                     deadline: _Deadline) -> ConnectionInfo:
+    """Connected-only proof for the stdio frontend; never reports readiness.
+
+    An owner without GET /connector (401/404 from an older release) is checked
+    with the full readiness proof instead; there is no weaker fallback.
+    """
+    nonce = secrets.token_hex(32)
+    try:
+        response = _request(identity, deadline, path="/connector?nonce=" + nonce,
+                            unsupported=frozenset({401, 404}))
+    except DiscoveryError as error:
+        if error.code != "unsupported":
+            raise
+        return _probe(config, identity, deadline)
+    try:
+        if not verify_connector_proof(identity, config.service_token, nonce, response):
+            raise DiscoveryError("not_ready", "Authenticated owner is not accepting connections")
+        token = instance_bearer(identity, config.service_token)
+    except IdentityError as error:
+        raise DiscoveryError(error.code, error.message) from None
+    deadline.remaining()
+    return ConnectionInfo(identity.endpoint, identity.authority_id, identity.instance_id,
+                          token, False)
+
+
+def attach(config: ServiceConfig, *, timeout: float = 5.0) -> ConnectionInfo:
+    """Frontend-only connect: proves the exact owner, not freshness or authorization.
+
+    Never auto-starts. ``ready`` is True only when an older owner required the
+    full readiness proof; task operations remain subject to live owner checks.
+    """
+    deadline = _Deadline(timeout)
+    identity = _read_registry(config)
+    return _probe_connector(config, identity, deadline)

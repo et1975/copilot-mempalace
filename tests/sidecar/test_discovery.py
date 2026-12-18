@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from mempalace_tasks import discovery
 from mempalace_tasks import platform_support as platform
-from mempalace_tasks.server_identity import InstanceIdentity
+from mempalace_tasks.server_identity import InstanceIdentity, instance_bearer
 from portable_lifecycle_fixture import ConfigurationFixture, IdentityServer, ROOT_TOKEN
 
 
@@ -191,6 +191,52 @@ class DiscoveryTests(unittest.TestCase):
         identity = InstanceIdentity(str(uuid4()), str(uuid4()), "http://127.0.0.1:1/mcp")
         self.error("binding_mismatch", lambda: discovery.publish_registry(self.config, identity))
         self.assertFalse((self.config.runtime_dir / "serverinfo.json").exists())
+
+    def test_attach_accepts_connected_only_proof_without_claiming_readiness(self):
+        server = self.server(connector=True, ready=False)
+        info = discovery.attach(self.config, timeout=2)
+        self.assertFalse(info.ready)
+        self.assertEqual((info.url, info.instance_id), (server.identity.endpoint,
+                                                        server.identity.instance_id))
+        self.assertEqual(info.token, instance_bearer(server.identity, ROOT_TOKEN))
+        self.assertEqual(len(server.requests), 1)
+        self.assertRegex(server.requests[0][1], r"^/connector\?nonce=[0-9a-f]{64}$")
+        self.assertNotIn("Authorization", server.requests[0][2])
+        self.error("not_ready", lambda: discovery.connect(self.config))
+        server.connected = False
+        self.error("not_ready", lambda: discovery.attach(self.config))
+
+    def test_attach_rejects_wrong_replayed_swapped_and_redirected_proofs(self):
+        server = self.server(connector=True)
+        for mode, code in (("wrong-authority", "identity_mismatch"),
+                           ("wrong-instance", "identity_mismatch"),
+                           ("wrong-endpoint", "identity_mismatch"),
+                           ("swapped-proof", "invalid_identity_response"),
+                           ("unrelated", "invalid_identity_response"),
+                           ("redirect", "http_error")):
+            server.mode = mode
+            with self.subTest(mode=mode):
+                self.error(code, lambda: discovery.attach(self.config))
+        server.mode = "normal"
+        discovery.attach(self.config)
+        server.mode = "replay"
+        self.error("identity_mismatch", lambda: discovery.attach(self.config))
+        # A connector proof never satisfies the human readiness connect.
+        server.mode = "swapped-proof"
+        self.error("invalid_identity_response", lambda: discovery.connect(self.config))
+        self.assertFalse(any(row[0] == "POST" for row in server.requests))
+
+    def test_attach_to_older_owner_requires_full_readiness_proof(self):
+        for mode in ("normal", "connector-unauthorized"):
+            with self.subTest(mode=mode):
+                server = self.server(mode=mode)
+                info = discovery.attach(self.config, timeout=2)
+                self.assertTrue(info.ready)
+                self.assertEqual([row[1].split("?")[0] for row in server.requests],
+                                 ["/connector", "/identity"])
+                server.ready = False
+                self.error("not_ready", lambda: discovery.attach(self.config))
+                server.close()
 
     def test_connect_with_external_lifecycle_still_never_starts_anything(self):
         config = replace(self.config, lifecycle="external")
