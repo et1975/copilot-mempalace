@@ -5,7 +5,9 @@ from mempalace_tasks.server_identity import (
     IdentityError,
     InstanceIdentity,
     instance_bearer,
+    make_connector_proof,
     make_proof,
+    verify_connector_proof,
     verify_proof,
 )
 
@@ -119,6 +121,46 @@ class ServerIdentityTests(unittest.TestCase):
                     make_proof(self.identity, secret, NONCE, ready=True)
                 if secret:
                     self.assertNotIn(secret, str(error.exception))
+
+
+    def test_connector_proof_is_connected_only_and_rejects_tampering(self):
+        for connected in (False, True):
+            proof = make_connector_proof(self.identity, SECRET, NONCE, connected=connected)
+            self.assertIs(verify_connector_proof(self.identity, SECRET, NONCE, proof), connected)
+            self.assertEqual((proof["proof"], proof["assurance"]), ("connector", "connected_only"))
+            self.assertNotIn("ready", proof)
+        proof = make_connector_proof(self.identity, SECRET, NONCE, connected=True)
+        changes = {
+            "authority_id": OTHER, "instance_id": OTHER,
+            "endpoint": "http://127.0.0.1:9999/mcp", "connected": False,
+            "nonce": "b2" * 32, "schema_version": 2, "mac": "0" * 64,
+            "proof": "identity", "assurance": "ready",
+        }
+        for field, value in changes.items():
+            with self.subTest(field=field):
+                with self.assertRaises(IdentityError):
+                    verify_connector_proof(self.identity, SECRET, NONCE, {**proof, field: value})
+        with self.assertRaises(IdentityError):
+            verify_connector_proof(self.identity, "another-owned-secret", NONCE, proof)
+        with self.assertRaises(IdentityError):
+            verify_connector_proof(self.identity, SECRET, "f0" * 32, proof)
+        with self.assertRaises(IdentityError):
+            make_connector_proof(self.identity, SECRET, NONCE, connected=1)
+
+    def test_readiness_and_connector_proofs_are_not_interchangeable(self):
+        ready = make_proof(self.identity, SECRET, NONCE, ready=True)
+        connected = make_connector_proof(self.identity, SECRET, NONCE, connected=True)
+        with self.assertRaises(IdentityError):
+            verify_connector_proof(self.identity, SECRET, NONCE, ready)
+        with self.assertRaises(IdentityError):
+            verify_proof(self.identity, SECRET, NONCE, connected)
+        # Same identity, nonce and boolean: the domain-separated MACs still differ.
+        grafted = {**{key: value for key, value in connected.items()
+                      if key not in {"proof", "assurance", "connected"}}, "ready": True}
+        self.assertEqual(set(grafted), set(ready))
+        with self.assertRaises(IdentityError):
+            verify_proof(self.identity, SECRET, NONCE, grafted)
+        self.assertNotEqual(ready["mac"], connected["mac"])
 
 
 if __name__ == "__main__":

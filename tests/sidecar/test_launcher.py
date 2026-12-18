@@ -181,6 +181,41 @@ class LauncherTests(unittest.TestCase):
         self.assertFalse(self.children)
         self.assertTrue(launcher._owner_busy(self.config))
 
+    def test_connector_start_reuses_connected_owner_but_human_start_requires_ready(self):
+        server = self.server(connector=True, ready=False)
+        info = launcher.start(self.fixture.path, timeout=1, connector=True)
+        self.assertEqual(info.instance_id, server.identity.instance_id)
+        self.assertFalse(info.ready)
+        self.error("owner_unready", lambda: launcher.start(self.fixture.path, timeout=0.3))
+        server.connected = False
+        self.error("owner_unready",
+                   lambda: launcher.start(self.fixture.path, timeout=0.3, connector=True))
+        self.assertFalse(self.children)
+        self.assertFalse(server.closed.is_set())
+
+    def test_connector_start_accepts_only_a_published_child_and_one_owner(self):
+        with patch.dict(os.environ, {"MPTASK_FIXTURE_MODE": "never-ready",
+                                     "MPTASK_FIXTURE_CONNECTOR": "1",
+                                     "MPTASK_FIXTURE_DELAY": "0.15"}):
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                results = list(pool.map(lambda _: launcher.start(
+                    self.fixture.path, timeout=4, connector=True), range(3)))
+        self.assertEqual(len(self.children), 1)
+        self.assertEqual(len({item.instance_id for item in results}), 1)
+        self.assertFalse(any(item.ready for item in results))
+        self.assertIsNone(self.children[0].poll())
+        launcher.stop(self.config, expected_instance_id=results[0].instance_id, timeout=3)
+        self.assertEqual(self.children[0].wait(3), 0)
+
+    def test_connector_start_of_older_child_falls_back_to_readiness(self):
+        info = launcher.start(self.fixture.path, timeout=3, connector=True)
+        self.assertTrue(info.ready)
+        launcher.stop(self.config, expected_instance_id=info.instance_id, timeout=3)
+        with patch.dict(os.environ, {"MPTASK_FIXTURE_MODE": "never-ready"}):
+            self.error("startup_timeout",
+                       lambda: launcher.start(self.fixture.path, timeout=0.8, connector=True))
+        self.assertIsNotNone(self.children[-1].poll())
+
     def test_held_owner_lock_without_registry_never_starts_a_competing_child(self):
         platform.ensure_private_directory(self.config.runtime_dir)
         with platform.LifetimeLock(self.config.runtime_dir / "authority.lock"):

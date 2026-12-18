@@ -27,7 +27,7 @@ from .authority import AuthorityError
 from .config import ConfigError, _constant, _pairs, validate_binding, validate_token
 from .domain import CLASSES, CONTENT, DEFAULT_POLICY, EDGE_TYPES, EXECUTION, ROLES, SCHEMAS, STATUSES
 from .lifecycle import HttpLifecycle
-from .server_identity import InstanceIdentity, make_proof
+from .server_identity import InstanceIdentity, make_connector_proof, make_proof
 
 
 MAX_REQUEST_BYTES = 256 * 1024
@@ -253,7 +253,7 @@ class _Boundary:
             headers = scope["headers"]
             auth = [value for key, value in headers if key.lower() == b"authorization"]
             expected = b"Bearer " + self.token
-            public = self.lifecycle is not None and scope["path"] == "/identity"
+            public = self.lifecycle is not None and scope["path"] in {"/identity", "/connector"}
             instance = (None if self.lifecycle is None else
                         b"Bearer " + self.lifecycle.instance_token.encode("ascii"))
             accepted = len(auth) == 1 and (
@@ -563,7 +563,7 @@ def create_app(authority, maintenance, *, token, host="127.0.0.1", port=8766,
                 finally:
                     workers.cancel_scope.cancel()
 
-    async def identity(request):
+    async def challenge(request):
         if re.fullmatch(rb"nonce=[0-9a-f]{64}", request.scope["query_string"]) is None:
             return Response("Invalid challenge", 400)
         try:
@@ -574,7 +574,12 @@ def create_app(authority, maintenance, *, token, host="127.0.0.1", port=8766,
             return Response("Invalid request", 400)
         except TimeoutError:
             return Response("Request timeout", 408)
-        nonce = request.scope["query_string"][6:].decode("ascii")
+        return request.scope["query_string"][6:].decode("ascii")
+
+    async def identity(request):
+        nonce = await challenge(request)
+        if isinstance(nonce, Response):
+            return nonce
         try:
             ready = await runtime.identity_ready()
         except Exception:
@@ -584,6 +589,16 @@ def create_app(authority, maintenance, *, token, host="127.0.0.1", port=8766,
                 "details": {}, "ambiguous": False,
             }}, status_code=503)
         return JSONResponse(make_proof(lifecycle.identity, token, nonce, ready=ready))
+
+    async def connector(request):
+        # Connected-only: no journal I/O and no authority mutex, so a slow or
+        # failing verification cannot block MCP bootstrap. Never readiness.
+        nonce = await challenge(request)
+        if isinstance(nonce, Response):
+            return nonce
+        return JSONResponse(make_connector_proof(lifecycle.identity, token, nonce, connected=(
+            lifecycle.published and lifecycle.phase == "ready" and not authority.fenced
+            and authority.epoch_id == lifecycle.identity.instance_id)))
 
     async def control_stop(request):
         try:
@@ -629,6 +644,7 @@ def create_app(authority, maintenance, *, token, host="127.0.0.1", port=8766,
     routes = [Route("/mcp", _MCPRoute(manager))]
     if lifecycle is not None:
         routes.extend([Route("/identity", identity, methods=["GET"]),
+                       Route("/connector", connector, methods=["GET"]),
                        Route("/control/stop", control_stop, methods=["POST"])])
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.runtime = runtime
