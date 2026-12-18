@@ -40,13 +40,14 @@ def _parser():
     parser = Parser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
     for name in ("propose", "review", "outcome", "validate", "guidance", "explain",
-                 "capture-sources", "status", "draft", "task-guidance", "use-check",
+                 "capture-sources", "status", "impact", "draft", "task-guidance", "use-check",
                  "receipt", "receipt-get", "delivery-status", "feedback-prepare", "feedback-adjudicate"):
         sub = commands.add_parser(name)
         sub.add_argument("--palace", required=True)
         sub.add_argument("--wing", required=True)
-        sub.add_argument("--session-store", required=name == "capture-sources",
-                         help="Original Copilot SQLite session store; opened read-only for acquisition")
+        if name != "impact":
+            sub.add_argument("--session-store", required=name == "capture-sources",
+                             help="Original Copilot SQLite session store; opened read-only for acquisition")
         if name in {"feedback-prepare", "feedback-adjudicate"}:
             sub.add_argument("--repository", required=True)
             sub.add_argument("--input", required=True)
@@ -87,7 +88,7 @@ def _parser():
             sub.add_argument("--out", help="Prepared artifact destination (required with --prepare)")
         elif name == "capture-sources":
             sub.add_argument("--dry-run", action="store_true")
-        elif name in {"status", "draft"}:
+        elif name in {"status", "impact", "draft"}:
             sub.add_argument("--repository", required=True)
             if name == "draft":
                 sub.add_argument("--input", required=True)
@@ -206,6 +207,9 @@ def _execute(args):
     if args.command == "status":
         from dream_procedural_palace import procedural_status
         return procedural_status(palace, args.wing, args.repository, as_of=as_of)
+    if args.command == "impact":
+        from dream_procedural_impact import impact_report
+        return impact_report(palace, args.wing, args.repository, as_of=as_of)
     if args.command == "draft":
         from dream_procedural_drafts import build_draft, read_receipt
         if Path(args.out).expanduser().is_symlink():
@@ -388,7 +392,7 @@ def main(argv=None) -> int:
     try:
         args = _parser().parse_args(argv)
         from dream_procedural_palace import nonmutating_read
-        read_only = args.command in {"validate", "guidance", "explain", "status", "draft", "feedback-prepare",
+        read_only = args.command in {"validate", "guidance", "explain", "status", "impact", "draft", "feedback-prepare",
                                      "feedback-adjudicate",
                                      "task-guidance", "use-check", "receipt-get", "delivery-status"} or \
             getattr(args, "dry_run", False) or getattr(args, "prepare", False)

@@ -26,6 +26,7 @@ from .model import DomainError, identifier, instant, integer, text, utc
 from .palace import PalaceError
 from .protocol import (
     LogState, ProtocolError, fold_record, make_epoch, make_proposal, make_settlement, normalize_command,
+    raw_chain_digest,
 )
 
 
@@ -124,6 +125,11 @@ class TaskAuthority:
     def startup_pending(self):
         return self._startup_pending
 
+    @property
+    def fenced(self):
+        """Lock-free, I/O-free observation; fencing is permanent once set."""
+        return self._fenced_error is not None
+
     def _same_process(self):
         if os.getpid() != self._process:
             raise AuthorityError("wrong_process", "Authority cannot be used after fork")
@@ -177,7 +183,7 @@ class TaskAuthority:
                 self.clock_source = self._initial_clock
                 self._started = True
                 self.client.discover()
-                self._refresh_locked(verify_prefix=True)
+                self._refresh_locked(verify_prefix=True, full=True)
                 self._activate()
                 self._startup_pending = any(task["status"] == "in_progress"
                                             for task in self._log.state.tasks.values())
@@ -253,7 +259,36 @@ class TaskAuthority:
             raise ProtocolError("invariant_violation", "Pending proposal conflicts with log")
         return outcome
 
-    def _audit_prefix(self):
+    def _audit_prefix(self, *, full=False):
+        """Return a log verified against the complete current journal.
+
+        The verified prefix is accepted only when the chain hash over every
+        re-read raw record reproduces its checkpoint, so only the suffix is
+        decided again. Without a verified prefix, on request, or on any prefix
+        mismatch, the whole journal is folded again and reports the same
+        rollback or invariant failure as a first replay.
+        """
+        verified = self._log
+        if full or verified.raw_cursor is None:
+            return self._replay_full()
+        records = iter(self.client.replay_events())
+        expected, consumed, digest = len(verified.history), 0, None
+        try:
+            for raw in records:
+                digest = raw_chain_digest(digest, raw)
+                consumed += 1
+                if consumed == expected:
+                    break
+        except DomainError:
+            digest = None
+        if consumed != expected or digest != verified.raw_hash:
+            return self._replay_full()
+        candidate = verified.fork()
+        for raw in records:
+            fold_record(candidate, raw)
+        return candidate
+
+    def _replay_full(self):
         checkpoint = self._log.checkpoint()
         matched = checkpoint["raw_cursor"] is None
         rebuilt = LogState(self.authority_id)
@@ -304,11 +339,12 @@ class TaskAuthority:
                 or self._log.activation_id != self._owner_activation):
             raise AuthorityError("activation_pending", "Current owner activation is not verified")
 
-    def _refresh_locked(self, *, verify_prefix=False):
+    def _refresh_locked(self, *, verify_prefix=False, full=False):
+        # Every refresh verifies the complete raw prefix; verify_prefix is kept for callers.
         self._raise_fenced()
         self._verified = False
         try:
-            rebuilt = self._audit_prefix()
+            rebuilt = self._audit_prefix(full=full)
             self._validate_configuration(rebuilt.state.configuration)
             if self._owner_epoch is not None and (
                     rebuilt.epoch_id != self._owner_epoch

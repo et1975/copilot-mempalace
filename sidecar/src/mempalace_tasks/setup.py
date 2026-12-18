@@ -190,6 +190,8 @@ def registration(task, copilot, args):
         ["mcp", "--config", args.config],
         ["mcp", "--config", args.config, "--timeout", "10s"],
         ["mcp", "--timeout", "10s", "--config", args.config],
+        ["mcp", "--config", args.config, "--timeout", "60s"],
+        ["mcp", "--timeout", "60s", "--config", args.config],
     ]
     require(value.get("type") == "local" and value.get("command") == task.argv[0]
             and value.get("args") in [prefix + variant for variant in variants],
@@ -308,7 +310,7 @@ def _readiness(task, args, progress):
     if args.mode == "enable" and args.register_copilot and not registered:
         if not registration(task, copilot, args):
             result = copilot.run("mcp", "add", "mempalace-tasks", "--",
-                                 *task.argv, "mcp", "--config", args.config)
+                                 *task.argv, "mcp", "--config", args.config, "--timeout", "60s")
             require(result.returncode == 0, "registration_add_failed")
         registered = registration(task, copilot, args)
         require(registered, "registration_add_failed")

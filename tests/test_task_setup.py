@@ -321,7 +321,12 @@ def test_enable_order_and_idempotence(deployment):
     ordered = [call[1] for call in calls(deployment)
                if call[0] == "mempalace-tasks" and "--help" not in call]
     assert ordered.index("connect") < ordered.index("init") < ordered.index("start") < ordered.index("mcp")
-    root, _ = deployment
+    root, config = deployment
+    registration = json.loads((root / "registrations.json").read_text())["mempalace-tasks"]
+    assert registration["args"] == [
+        str(root / "bin" / "mempalace-tasks.py"),
+        "mcp", "--config", str(config), "--timeout", "60s",
+    ]
     before = snapshot(root)
     offset = len(calls(deployment))
     invoke(deployment, "enable", "--initialize", "--generate-token", "--register-copilot")
@@ -643,10 +648,13 @@ def test_check_does_not_need_temporary_config(deployment, monkeypatch):
 
 
 @pytest.mark.parametrize("arguments", [
+    ["mcp", "--config", "CONFIG"],
     ["mcp", "--config", "CONFIG", "--timeout", "10s"],
     ["mcp", "--timeout", "10s", "--config", "CONFIG"],
+    ["mcp", "--config", "CONFIG", "--timeout", "60s"],
+    ["mcp", "--timeout", "60s", "--config", "CONFIG"],
 ])
-def test_default_timeout_registration_is_preserved(deployment, arguments):
+def test_supported_timeout_registration_is_preserved(deployment, arguments):
     ready(deployment)
     root, config = deployment
     path = root / "registrations.json"
@@ -682,7 +690,8 @@ def test_nondefault_timeout_registration_refuses_before_mutation(deployment):
     path = root / "registrations.json"
     registrations = json.loads(path.read_text())
     registrations["mempalace-tasks"]["args"] = [
-        "mcp", "--config", str(config), "--timeout", "60s",
+        str(root / "bin" / "mempalace-tasks.py"),
+        "mcp", "--config", str(config), "--timeout", "30s",
     ]
     path.write_text(json.dumps(registrations))
     (root / "owner").unlink()
@@ -790,7 +799,7 @@ def test_native_no_autostart_preserves_original_binding_on_registry_loss(
         assert observed_identity == identity
         events.append("probe")
         return discovery.ConnectionInfo(
-            identity.endpoint, identity.authority_id, identity.instance_id, "fixture-token", True,
+            identity.endpoint, identity.authority_id, identity.instance_id, "fixture-token", False,
         )
 
     async def frontend(connection, timeout, secrets):
@@ -799,7 +808,7 @@ def test_native_no_autostart_preserves_original_binding_on_registry_loss(
         return 0
 
     monkeypatch.setattr(stdio_frontend.launcher, "start", forbidden_start)
-    monkeypatch.setattr(discovery, "_probe", authenticated)
+    monkeypatch.setattr(discovery, "_probe_connector", authenticated)
     monkeypatch.setattr(stdio_frontend, "_run", frontend)
     arguments = ["mcp", "--config", str(deployment[1]), "--timeout", "10s", "--no-autostart"]
     before = snapshot(deployment[0])

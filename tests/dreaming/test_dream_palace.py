@@ -10,6 +10,8 @@ import tempfile
 import types
 import unittest
 
+import pytest
+
 import dream_palace
 from test_dream_procedural_palace import DrawerCollection, installed_palace
 
@@ -821,6 +823,83 @@ class TestLoadSourceDrawer(unittest.TestCase):
         })
         source = dream_palace.load_source_drawer("/unused", "legacy", collection=collection)
         self.assertEqual(source["text"], "first\nsecond")
+
+
+class TestOrdinaryHandlerChunks:
+    def _loaders(self, path, drawer_id):
+        return (
+            ("logical", lambda: dream_palace.load_logical_drawers(path, wing="w", room="diary")[0]),
+            ("by_id", lambda: dream_palace.load_drawer_by_id(path, drawer_id)),
+            ("observation", lambda: dream_palace.load_observation_entries(path, wing="w")[0]),
+        )
+
+    @pytest.mark.parametrize("loader", ("logical", "by_id", "observation"))
+    def test_handler_chunks_preserve_cross_boundary_text_and_hash(self, loader):
+        with _test_tmpdir() as path, installed_palace(path) as server:
+            prefix = "SESSION_ID: 11111111-1111-4111-8111-111111111111\n"
+            text = prefix + "x" * (server._config.chunk_size - 3 - len(prefix))
+            text += "regression was caught.\n" + "tail" * 80
+            written = dream_palace.MempalaceWriter().add_drawer("w", "diary", text)
+            assert written["chunks"] > 1
+            drawer = dict(self._loaders(path, written["drawer_id"]))[loader]()
+            assert drawer["text"] == text
+            if loader in {"by_id", "observation"}:
+                assert drawer["content_hash"] == hashlib.sha256(text.encode()).hexdigest()
+
+    @pytest.mark.parametrize("loader", ("logical", "by_id", "observation"))
+    def test_handler_chunks_preserve_metadata_trailer_split_inside_string(self, loader):
+        from dream_metadata import decode_dream_metadata
+        with _test_tmpdir() as path, installed_palace(path) as server:
+            trailer = '\n\n<!--dreaming-meta: {"kind":"reflect","quote":"'
+            body = "x" * (server._config.chunk_size - len(trailer) - 3)
+            text = body + trailer + 'alpha beta"}-->'
+            written = dream_palace.MempalaceWriter().add_drawer("w", "diary", text)
+            assert written["chunks"] > 1
+            drawer = dict(self._loaders(path, written["drawer_id"]))[loader]()
+            assert decode_dream_metadata(drawer)["quote"] == "alpha beta"
+            assert drawer["text"] == text
+
+    @pytest.mark.parametrize("marker", ("normalize_version", "ingest_mode"))
+    @pytest.mark.parametrize("loader", ("logical", "by_id", "observation"))
+    def test_mined_chunks_keep_newlines_and_mean_embeddings(self, marker, loader):
+        collection = DrawerCollection({
+            f"legacy_chunk_{index:06d}": {
+                "id": f"legacy_chunk_{index:06d}", "text": text,
+                "embedding": embedding,
+                "metadata": {
+                    "parent_drawer_id": "legacy", "chunk_index": index,
+                    "added_by": "copilot-cli", "id_recipe": "v3",
+                    "wing": "w", "room": "diary", marker: 1,
+                },
+            }
+            for index, text, embedding in ((1, "second", [3.0, 5.0]), (0, "first", [1.0, 3.0]))
+        })
+        module = types.SimpleNamespace(get_collection=lambda path: collection)
+        with unittest.mock.patch.dict(sys.modules, {"mempalace.palace": module}):
+            drawer = dict(self._loaders("/unused", "legacy"))[loader]()
+        assert drawer["text"] == "first\nsecond"
+        assert drawer["embedding"] == [2.0, 4.0]
+
+    @pytest.mark.parametrize("loader", ("logical", "by_id", "observation"))
+    def test_handler_chunks_with_missing_index_fail_instead_of_returning_partial_text(self, loader):
+        collection = DrawerCollection({
+            f"incomplete_chunk_{index:06d}": {
+                "id": f"incomplete_chunk_{index:06d}", "text": text,
+                "metadata": {
+                    "parent_drawer_id": "incomplete", "chunk_index": index,
+                    "added_by": "dreaming", "id_recipe": "v3",
+                    "wing": "w", "room": "diary",
+                },
+            }
+            for index, text in (
+                (0, "apparently valid observation"),
+                (2, '\n<!--dreaming-meta: {"kind":"reflect"}-->'),
+            )
+        })
+        module = types.SimpleNamespace(get_collection=lambda path: collection)
+        with unittest.mock.patch.dict(sys.modules, {"mempalace.palace": module}):
+            with pytest.raises(ValueError, match="incomplete source drawer chunks: incomplete"):
+                dict(self._loaders("/unused", "incomplete"))[loader]()
 
 
 class TestLoadDrawerById(unittest.TestCase):

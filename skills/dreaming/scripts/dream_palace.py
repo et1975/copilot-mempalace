@@ -267,21 +267,6 @@ def load_source_drawer(palace: str, drawer_id: str, *, collection=None) -> dict[
                     raise ValueError(f"conflicting source chunk provenance: {key}")
                 provenance[key] = meta[key]
     logical["metadata"] = {**logical["metadata"], **provenance}
-    # MCP add_drawer slices verbatim characters; mined chunks retain the
-    # legacy newline convention. Recipe/author alone are shared by both.
-    handler_chunks = all(
-        (meta := row.get("metadata") or {}).get("id_recipe") in {"v2", "v3"}
-        and isinstance(meta.get("added_by"), str) and meta["added_by"].strip()
-        and "normalize_version" not in meta and "ingest_mode" not in meta
-        and meta.get("parent_drawer_id") == parent
-        and type(meta.get("chunk_index")) is int
-        and row["id"] == f"{parent}_chunk_{meta['chunk_index']:06d}"
-        for row in members
-    )
-    if handler_chunks:
-        if [row["metadata"]["chunk_index"] for row in members] != list(range(len(members))):
-            raise ValueError(f"incomplete source drawer chunks: {parent}")
-        logical["text"] = "".join(row["text"] for row in members)
     logical["content_hash"] = hashlib.sha256(logical["text"].encode("utf-8")).hexdigest()
     return logical
 
@@ -892,6 +877,25 @@ def _mean_vectors(vectors: list[list[float]]) -> list[float]:
     return [sum(v[i] for v in vectors) / n for i in range(dim)]
 
 
+def _reassemble_chunk_text(parent: str, members: list[dict[str, Any]]) -> str:
+    # MCP add_drawer slices verbatim characters; mined chunks retain the
+    # legacy newline convention. Recipe/author alone are shared by both.
+    handler_chunks = all(
+        (meta := row.get("metadata") or {}).get("id_recipe") in {"v2", "v3"}
+        and isinstance(meta.get("added_by"), str) and meta["added_by"].strip()
+        and "normalize_version" not in meta and "ingest_mode" not in meta
+        and meta.get("parent_drawer_id") == parent
+        and type(meta.get("chunk_index")) is int
+        and row["id"] == f"{parent}_chunk_{meta['chunk_index']:06d}"
+        for row in members
+    )
+    if handler_chunks:
+        if [row["metadata"]["chunk_index"] for row in members] != list(range(len(members))):
+            raise ValueError(f"incomplete source drawer chunks: {parent}")
+        return "".join(row["text"] for row in members)
+    return "\n".join(row.get("text", "") for row in members)
+
+
 def _group_by_parent(rows: list[dict[str, Any]], key_fields: tuple[str, ...]) -> list[dict[str, Any]]:
     groups: dict[str, list[dict[str, Any]]] = {}
     order: list[str] = []
@@ -914,7 +918,7 @@ def _group_by_parent(rows: list[dict[str, Any]], key_fields: tuple[str, ...]) ->
             {
                 "id": key,
                 "member_ids": [member["id"] for member in members],
-                "text": "\n".join(member.get("text", "") for member in members),
+                "text": _reassemble_chunk_text(key, members),
                 "embedding": _mean_vectors([member.get("embedding") or [] for member in members]),
                 "metadata": meta0,
                 "wing": meta0.get("wing"),

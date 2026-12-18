@@ -6,15 +6,15 @@ a detached copy, never the owner's mutable instance. Only v2 envelopes are
 supported; None means no accepted activation, not an implicit request scope.
 """
 
-from copy import deepcopy
-from dataclasses import dataclass, field
+from copy import copy, deepcopy
+from dataclasses import dataclass, field, fields
 import hashlib
 import json
 import re
 from uuid import UUID, uuid5
 
 from .codec import canonical_json, command_hash, payload_hash
-from .domain import apply_event, decide
+from .domain import advance_state, decide
 from .model import DomainError, identifier, instant, new_state
 
 
@@ -90,6 +90,21 @@ class LogState:
     def checkpoint(self):
         return {"raw_cursor": self.raw_cursor, "raw_hash": self.raw_hash,
                 "domain_head": self.domain_head, "domain_ordinal": self.domain_ordinal}
+
+    def fork(self):
+        """Owner-private candidate for folding a verified log's suffix.
+
+        Containers are copied so that a failed fold leaves this log unchanged;
+        their entries and the domain state are shared because fold_record only
+        inserts new entries and replaces the state, never mutating either in place.
+        Domain states held by a LogState are therefore immutable by convention.
+        """
+        candidate = copy(self)
+        for item in fields(self):
+            value = getattr(self, item.name)
+            if type(value) in (dict, list, set):
+                setattr(candidate, item.name, copy(value))
+        return candidate
 
     def historical_outcome(self, epoch_id, command_id):
         """Resolve exactly one scope, never grant current execution authorization."""
@@ -284,10 +299,15 @@ def _decode_raw(log, raw):
         raise ProtocolError("invariant_violation", "Invalid raw JSON record") from error
 
 
-def _raw_digest(log, raw_event):
+def raw_chain_digest(previous_raw_hash, raw_event):
+    """Chain hash over the complete canonical raw record that fold_record consumes."""
     return hashlib.sha256(canonical_json({
-        "previous_raw_hash": log.raw_hash, "record": raw_event,
+        "previous_raw_hash": previous_raw_hash, "record": raw_event,
     }).encode("utf-8")).hexdigest()
+
+
+def _raw_digest(log, raw_event):
+    return raw_chain_digest(log.raw_hash, raw_event)
 
 
 def _advance_raw(log, raw_event, digest, history):
@@ -363,7 +383,7 @@ def fold_record(log, raw_event):
                      and payload["previous_event_id"] == log.domain_head,
                      "Broken accepted command chain")
             try:
-                state = apply_event(log.state, payload["event"])
+                state = advance_state(log.state, payload["event"])
             except DomainError as error:
                 raise ProtocolError("invariant_violation", "Invalid domain decision",
                                     {"cause": error.code}) from error

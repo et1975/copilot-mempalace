@@ -271,10 +271,12 @@ prefer an explicit absolute config path in harness registrations.
 Startup policy comes from that configuration:
 
 - **`lifecycle: "launcher"`** is explicit consent to autostart. Each frontend
-  authenticates/reuses the ready owner or starts one through the existing
-  election/startup-ticket flow. Concurrent sessions share **one HTTP owner**.
-- **`lifecycle: "external"`** (the default) only discovers/connects. If no ready
-  owner is available, startup fails; explicitly run `serve` or arrange external
+  authenticates/reuses the connected owner or starts one through the existing
+  election/startup-ticket flow. Concurrent sessions share **one HTTP owner**. A
+  newly started owner is accepted only after it has activated and published its
+  registry.
+- **`lifecycle: "external"`** (the default) only discovers/connects. If no
+  connected owner is available, startup fails; explicitly run `serve` or arrange external
   hosting first. There is no silent launcher fallback or systemd requirement.
 
 For a no-start probe of either configuration, invoke `mcp --no-autostart`.
@@ -282,9 +284,34 @@ This invocation-only restriction uses read-only discovery even for launcher
 configs. It does not change the configuration or its authenticated binding, and
 refuses if the owner disappears rather than starting a replacement.
 
+**Connecting is not readiness.** The frontend authenticates its owner with a
+*connector proof*, not the readiness proof used by human `start`, `connect`,
+`stop` and setup checks. `GET /connector?nonce=<64 lowercase hex>` (no bearer)
+returns `{schema_version: 1, proof: "connector", assurance: "connected_only",
+authority_id, instance_id, endpoint, nonce, connected, mac}`, where `mac` is
+HMAC-SHA256 under the root token over `mptask/connector-proof/v1\0` followed by
+the canonical JSON body. The readiness proof uses a different domain
+(`mptask/identity-proof/v1`) and field set, so neither proof is accepted in place
+of the other. The owner answers from in-memory state, without journal I/O or
+waiting for the authority lock, and reports `connected: true` only while its
+registry is published, its lifecycle is ready (not draining or drained), its
+authority is not fenced and its epoch is the published instance. The client
+still rejects a wrong authority, instance or endpoint, a tampered MAC, a
+different nonce, redirects and unauthenticated responses.
+
+A connector proof lets MCP `initialize` and `tools/list` proceed while journal
+verification is slow or failing. It does not make task state fresh or authorize
+anything: reads keep reporting `fresh: false` with a reason, and every mutation
+still passes the owner's live freshness, epoch and authorization checks, failing
+closed until verification succeeds. An owner that does not implement
+`/connector` (HTTP 404 or 401) is checked with the full readiness proof instead;
+the frontend then requires a ready owner, as before.
+
 `--timeout` defaults to ten seconds and accepts positive `s`/`m`/`h` durations up
 to 300 seconds. It bounds startup and each upstream exchange, **not the lifetime
-of the stdio session**. EOF/cancellation closes only the frontend's connections
+of the stdio session**. Connector startup does not wait for journal
+verification; a task call made while verification is stalled can instead time
+out or fail closed under the same bound. EOF/cancellation closes only the frontend's connections
 and pending local work; even an owner it launched stays running. Human
 `start`, `connect` and instance-qualified `stop` remain explicit lifecycle
 operations. Disconnecting a harness is not a service stop.
@@ -851,7 +878,10 @@ storage loss/corruption, unsupported upstream contracts, or unknown external
 effects remain explicit barriers; the software does not guess that an absent
 record or dead local process proves safety.
 
-The authority checks the live, in-memory verified prefix on refresh. Prefix
+The authority checks the live, in-memory verified prefix on refresh. Each
+refresh re-reads the whole journal and compares the chained hash of every raw
+record with the verified checkpoint; only records after that prefix are decided
+again, while startup re-decides the whole journal. Prefix
 rollback/corruption or a superseding epoch fences that owner closed. There is
 **no independent cross-process rollback anchor**: after process death, a
 self-consistent older snapshot cannot by itself prove whether rollback was
