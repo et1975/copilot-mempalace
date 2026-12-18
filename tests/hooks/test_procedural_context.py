@@ -97,6 +97,9 @@ class AdapterTests(unittest.TestCase):
             "XDG_CACHE_HOME": str(self.home), "COPILOT_HOME": str(self.home),
             "TMPDIR": str(self.root), "PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1",
         }
+        # setup-python uses this to load its libpython instead of the system copy.
+        if "LD_LIBRARY_PATH" in os.environ:
+            self.env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
 
     def write_config(self):
         self.config.write_text(encode(self.settings), encoding="utf-8")
