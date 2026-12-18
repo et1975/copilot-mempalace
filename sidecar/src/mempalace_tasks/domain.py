@@ -5,7 +5,7 @@ Actors are registered identities, not client-supplied role assertions.
 Transport authentication and evidence verification belong to the authority/host.
 """
 
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import timedelta
 from uuid import UUID, uuid5
 
@@ -986,7 +986,30 @@ def _execute(state, command, at):
     return kind, touched, response
 
 
+def _clone(value):
+    """Detached copy of a JSON tree; equivalent to deepcopy for alias-free JSON values."""
+    kind = type(value)
+    if kind is dict:
+        return {key: _clone(item) for key, item in value.items()}
+    if kind is list:
+        return [_clone(item) for item in value]
+    if kind in (str, int, bool) or value is None:
+        return value
+    return deepcopy(value)
+
+
+def _clone_state(state):
+    result = copy(state)
+    result.tasks, result.edges = _clone(state.tasks), _clone(state.edges)
+    result.resources, result.configuration = _clone(state.resources), _clone(state.configuration)
+    return result
+
+
 def decide(state, command: dict, now: str) -> dict:
+    return _decide(state, command, now)[0]
+
+
+def _decide(state, command, now):
     require(isinstance(state, State), "Expected State")
     canonical_json(command)
     require(type(command) is dict, "Command must be an object")
@@ -1007,7 +1030,7 @@ def decide(state, command: dict, now: str) -> dict:
     at = utc(instant(now))
     require(state.last_event_at is None or instant(at) >= instant(state.last_event_at),
             "Decision time must not move backwards")
-    working = deepcopy(state)
+    working = _clone_state(state)
     if native:
         from .native import execute
         kind, touched, response = execute(working, normalized, at)
@@ -1036,28 +1059,45 @@ def decide(state, command: dict, now: str) -> dict:
                          "resource_reservations": [key for key in resources if resources[key]["reservation"]
                                                    != state.resources.get(key, {}).get("reservation")]},
              "response": {**response, "tasks": deepcopy(tasks)}}
-    require(len(canonical_json(event).encode("utf-8")) <= 240 * 1024,
-            "Domain event exceeds 240 KiB")
-    return event
+    encoded = canonical_json(event)
+    require(len(encoded.encode("utf-8")) <= 240 * 1024, "Domain event exceeds 240 KiB")
+    return event, encoded
 
 
 def apply_event(state, event: dict) -> State:
-    canonical_json(event)
+    """Validate an event by re-deciding it and return a fully detached successor."""
+    return _apply(state, event, share=False)
+
+
+def advance_state(state, event: dict) -> State:
+    """Validate like apply_event, sharing unchanged entries with the predecessor.
+
+    Only for owners that never mutate a state in place, such as the journal fold.
+    """
+    return _apply(state, event, share=True)
+
+
+def _apply(state, event, *, share):
+    encoded = canonical_json(event)
     require(type(event) is dict and event.get("authority_id") == state.authority_id
             and event.get("schema_version") == 1, "Invalid event authority/schema", "invariant_violation")
     require("command" in event and "at" in event, "Missing event decision inputs", "invariant_violation")
-    expected = decide(state, event["command"], event["at"])
-    require(canonical_json(expected) == canonical_json(event),
+    require(_decide(state, event["command"], event["at"])[1] == encoded,
             "Event does not match deterministic decision", "invariant_violation")
-    result = deepcopy(state)
+    if share:
+        result = copy(state)
+        result.tasks, result.edges = dict(state.tasks), list(state.edges)
+        result.resources = dict(state.resources)
+    else:
+        result = _clone_state(state)
     for task in event["tasks"]:
-        result.tasks[task["id"]] = deepcopy(task)
+        result.tasks[task["id"]] = _clone(task)
     for edge in event["edges_removed"]:
         result.edges.remove(edge)
-    result.edges.extend(deepcopy(event["edges_added"]))
-    result.resources.update(deepcopy(event["resources"]))
+    result.edges.extend(_clone(event["edges_added"]))
+    result.resources.update(_clone(event["resources"]))
     if event["configuration"] is not None:
-        result.configuration = deepcopy(event["configuration"])
+        result.configuration = _clone(event["configuration"])
     result.last_event_at = event["at"]
     return result
 
