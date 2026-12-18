@@ -743,7 +743,10 @@ storage loss/corruption, unsupported upstream contracts, or unknown external
 effects remain explicit barriers; the software does not guess that an absent
 record or dead local process proves safety.
 
-The authority checks the live, in-memory verified prefix on refresh. Prefix
+The authority checks the live, in-memory verified prefix on refresh. Each
+refresh re-reads the whole journal and compares the chained hash of every raw
+record with the verified checkpoint; only records after that prefix are decided
+again, while startup re-decides the whole journal. Prefix
 rollback/corruption or a superseding epoch fences that owner closed. There is
 **no independent cross-process rollback anchor**: after process death, a
 self-consistent older snapshot cannot by itself prove whether rollback was
