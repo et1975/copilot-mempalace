@@ -1,7 +1,7 @@
 """Read-only health and grounded, nonpublishing receipt drafts."""
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 import json
 import os
@@ -14,7 +14,7 @@ from unittest.mock import patch
 import dream_palace
 from dream_metadata import canonical_json, content_hash
 from dream_procedural import event_to_data, parse_event
-from test_dream_procedural import NOW, event_data, stamp
+from test_dream_procedural import NOW, event_data, sha, stamp
 from test_dream_procedural_validate import GroundedFixture
 
 
@@ -421,7 +421,10 @@ class InstalledDraftTests(DraftFixture):
         from dream_procedural_palace import append_event, read_events
         from test_dream_procedural_palace import installed_palace
         self.storage_patch.stop()
+        now = datetime.now(timezone.utc) - timedelta(seconds=1)
         Path(self.store).chmod(0o600)
+        with sqlite3.connect(self.store) as con:
+            con.execute("UPDATE turns SET timestamp=?", (stamp(now),))
         for ref in self.refs:
             ref.update(source_kind="session_turn", source_id=ref["session_id"],
                        turn_index=0, field="user_message")
@@ -443,14 +446,17 @@ class InstalledDraftTests(DraftFixture):
         config.chmod(0o600)
         with installed_palace(self.path) as server:
             writer = dream_palace.MempalaceWriter()
-            events = [self.proposal(), self.review(), *[
-                parse_event(event_data("outcome", 10 + i, source_session_id=ref["session_id"],
+            review = event_to_data(self.review())["payload"]
+            review["validation_packet"]["validated_at"] = stamp(now)
+            review["validation_digest"] = sha(review["validation_packet"])
+            events = [self.proposal(at=now), parse_event(event_data("review", 2, at=now, **review)), *[
+                parse_event(event_data("outcome", 10 + i, at=now, source_session_id=ref["session_id"],
                                        evidence=[ref])) for i, ref in enumerate(self.refs)]]
             with writer.mutation():
                 writer.add_drawer("w", "diary", "Disposable integration fixture, not evidence.")
                 for event in events:
                     append_event(self.path, "w", event, writer=writer,
-                                 session_store=self.store, clock=lambda: NOW)
+                                 session_store=self.store, clock=lambda: now)
             col = server._get_collection()
             before_sql = tuple(col._handle.conn.iterdump())
             before_files = {p.name: p.read_bytes() for p in Path(self.path).iterdir()
@@ -458,7 +464,7 @@ class InstalledDraftTests(DraftFixture):
             task = self.refs[0]["quote"]
             def adapter(mode):
                 payload = {"sessionId": self.refs[0]["session_id"], "cwd": str(repo),
-                           "timestamp": 1790443200000}
+                           "timestamp": int(now.timestamp() * 1000)}
                 if mode == "prompt":
                     payload["prompt"] = task
                 if mode in {"before-tool", "after-tool"}:
