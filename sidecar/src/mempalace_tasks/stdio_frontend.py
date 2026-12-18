@@ -161,9 +161,11 @@ def main(config_path=None, *, timeout=10.0, no_autostart=False):
     discovery._Deadline(timeout)
     config_path = config_path or os.environ.get("MPTASK_CONFIG")
     config = load_config(config_path)
-    connection = (launcher.start(config_path, timeout=timeout)
+    # Connected-only bootstrap: MCP initialize/tools/list need the exact owner,
+    # not journal freshness. Task calls keep the owner's live checks.
+    connection = (launcher.start(config_path, timeout=timeout, connector=True)
                   if config.lifecycle == "launcher" and not no_autostart
-                  else discovery.connect(config, timeout=timeout))
+                  else discovery.attach(config, timeout=timeout))
     return asyncio.run(_run(connection, timeout, (
         connection.token, config.service_token, config.hub_token)))
 

@@ -17,6 +17,10 @@ _HEX_256 = re.compile(r"[0-9a-f]{64}")
 _PROOF_FIELDS = {
     "schema_version", "authority_id", "instance_id", "endpoint", "nonce", "ready", "mac",
 }
+_CONNECTOR_FIELDS = {
+    "schema_version", "proof", "assurance", "authority_id", "instance_id", "endpoint", "nonce",
+    "connected", "mac",
+}
 
 
 class IdentityError(ValueError):
@@ -108,6 +112,34 @@ def verify_proof(identity, secret, nonce, response):
     if not hmac.compare_digest(response["mac"], expected["mac"]):
         raise IdentityError("identity_mismatch", "Identity proof authentication failed")
     return response["ready"]
+
+
+def make_connector_proof(identity, secret, nonce, *, connected):
+    """Connected-only proof: exact listener identity, never journal freshness or readiness."""
+    _nonce(nonce)
+    if type(connected) is not bool:
+        raise IdentityError("invalid_connection", "Connection state must be an explicit boolean")
+    body = {"schema_version": 1, "proof": "connector", "assurance": "connected_only",
+            **_fields(identity), "nonce": nonce, "connected": connected}
+    message = b"mptask/connector-proof/v1\0" + canonical_json(body).encode("utf-8")
+    return {**body, "mac": hmac.new(_secret(secret), message, hashlib.sha256).hexdigest()}
+
+
+def verify_connector_proof(identity, secret, nonce, response):
+    _nonce(nonce)
+    if (type(response) is not dict or set(response) != _CONNECTOR_FIELDS
+            or type(response["schema_version"]) is not int or response["schema_version"] != 1
+            or response["proof"] != "connector" or response["assurance"] != "connected_only"
+            or type(response["connected"]) is not bool or type(response["mac"]) is not str
+            or _HEX_256.fullmatch(response["mac"]) is None):
+        raise IdentityError("invalid_identity_response", "Malformed connector proof")
+    if (response["nonce"] != nonce
+            or any(response[key] != value for key, value in _fields(identity).items())):
+        raise IdentityError("identity_mismatch", "Connector proof does not match the expected instance")
+    expected = make_connector_proof(identity, secret, nonce, connected=response["connected"])
+    if not hmac.compare_digest(response["mac"], expected["mac"]):
+        raise IdentityError("identity_mismatch", "Connector proof authentication failed")
+    return response["connected"]
 
 
 def instance_bearer(identity, secret):

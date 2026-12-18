@@ -125,6 +125,11 @@ class TaskAuthority:
     def startup_pending(self):
         return self._startup_pending
 
+    @property
+    def fenced(self):
+        """Lock-free, I/O-free observation; fencing is permanent once set."""
+        return self._fenced_error is not None
+
     def _same_process(self):
         if os.getpid() != self._process:
             raise AuthorityError("wrong_process", "Authority cannot be used after fork")

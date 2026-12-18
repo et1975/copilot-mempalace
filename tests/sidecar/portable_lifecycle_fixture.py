@@ -14,7 +14,9 @@ from uuid import uuid4
 
 from mempalace_tasks import platform_support as platform
 from mempalace_tasks.config import load_config
-from mempalace_tasks.server_identity import InstanceIdentity, instance_bearer, make_proof
+from mempalace_tasks.server_identity import (
+    InstanceIdentity, instance_bearer, make_connector_proof, make_proof,
+)
 
 
 ROOT_TOKEN = "owned-portable-root-token-NOT-FOR-THE-WIRE"
@@ -52,8 +54,11 @@ class ConfigurationFixture:
 
 class IdentityServer:
     def __init__(self, config, *, mode="normal", ready=True, own=True, instance_id=None,
-                 identity_delay=0):
+                 identity_delay=0, connector=False):
         self.config, self.mode, self.ready = config, mode, ready
+        # False emulates an owner released before GET /connector existed.
+        self.connector = connector
+        self.connected = True
         self.identity_delay = identity_delay
         self.requests = []
         self.owner = None
@@ -87,6 +92,11 @@ class IdentityServer:
             def do_GET(self):
                 fixture.requests.append(("GET", self.path, dict(self.headers), None))
                 nonce = parse_qs(urlsplit(self.path).query).get("nonce", [""])[0]
+                route = urlsplit(self.path).path
+                if route == "/connector" and not fixture.connector:
+                    # Older owners answer 404, or 401 from their bearer boundary.
+                    self.reply({}, status=401 if fixture.mode == "connector-unauthorized" else 404)
+                    return
                 time.sleep(fixture.identity_delay)
                 if fixture.mode == "stop-reset" and not fixture.ready:
                     self.connection.shutdown(socket.SHUT_RDWR)
@@ -129,9 +139,12 @@ class IdentityServer:
                     identity = replace(identity, instance_id=str(uuid4()))
                 if fixture.mode == "wrong-endpoint":
                     identity = replace(identity, endpoint="http://127.0.0.1:1/mcp")
-                proof = make_proof(
+                connector = (route == "/connector") != (fixture.mode == "swapped-proof")
+                proof = (make_connector_proof(identity, ROOT_TOKEN, nonce,
+                                              connected=fixture.connected)
+                         if connector else make_proof(
                     identity, ROOT_TOKEN, nonce,
-                    ready=fixture.ready and time.monotonic() >= fixture.after)
+                    ready=fixture.ready and time.monotonic() >= fixture.after))
                 if fixture.mode == "replay" and fixture.previous_proof:
                     proof = fixture.previous_proof
                 fixture.previous_proof = proof
@@ -165,7 +178,7 @@ class IdentityServer:
                 if fixture.mode == "stop-unimplemented":
                     self.reply({}, status=404)
                     return
-                fixture.ready = False
+                fixture.ready = fixture.connected = False
                 completed = fixture.mode not in {"stop-accepted-only", "stop-never"}
                 if completed:
                     time.sleep(fixture.drain_delay)
@@ -243,7 +256,8 @@ def main():
         fixture = IdentityServer(
             config, mode=mode, ready=mode != "never-ready",
             instance_id=os.environ.get("MPTASK_FIXTURE_ACCEPTED_EPOCH"),
-            identity_delay=float(os.environ.get("MPTASK_FIXTURE_IDENTITY_DELAY", "0")))
+            identity_delay=float(os.environ.get("MPTASK_FIXTURE_IDENTITY_DELAY", "0")),
+            connector=os.environ.get("MPTASK_FIXTURE_CONNECTOR") == "1")
         fixture.publish()
         diagnostic_pid = os.environ.get("MPTASK_FIXTURE_DIAGNOSTIC_PID")
         if diagnostic_pid is not None:
