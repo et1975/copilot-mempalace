@@ -790,7 +790,7 @@ def test_native_no_autostart_preserves_original_binding_on_registry_loss(
         assert observed_identity == identity
         events.append("probe")
         return discovery.ConnectionInfo(
-            identity.endpoint, identity.authority_id, identity.instance_id, "fixture-token", True,
+            identity.endpoint, identity.authority_id, identity.instance_id, "fixture-token", False,
         )
 
     async def frontend(connection, timeout, secrets):
@@ -799,7 +799,7 @@ def test_native_no_autostart_preserves_original_binding_on_registry_loss(
         return 0
 
     monkeypatch.setattr(stdio_frontend.launcher, "start", forbidden_start)
-    monkeypatch.setattr(discovery, "_probe", authenticated)
+    monkeypatch.setattr(discovery, "_probe_connector", authenticated)
     monkeypatch.setattr(stdio_frontend, "_run", frontend)
     arguments = ["mcp", "--config", str(deployment[1]), "--timeout", "10s", "--no-autostart"]
     before = snapshot(deployment[0])
