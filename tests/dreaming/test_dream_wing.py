@@ -8,11 +8,17 @@ from mempalace.knowledge_graph import KnowledgeGraph
 import pytest
 
 from dream_hub import HubResult
+from dream_procedural_store import StoreUnavailable
 from dream_wing import main_worktree_dir, record_alias_fact, resolve_wing
 from fake_hub import fake_hub
 
 
 REMOTE = "et1975/copilot-mempalace"
+
+
+def no_aliases(tool, args):
+    assert tool == "mempalace_kg_query"
+    return kg_query([])
 
 
 @pytest.fixture
@@ -54,7 +60,7 @@ def test_legacy_hyphen_wing_reused(tmp_path):
 
 def test_renamed_clone_matches_remote(checkout):
     names = iter(["copilot-mempalace", "copilot_mempalace", "unrelated"])
-    res = resolve_wing(checkout, known_wings=names, override=None, remote_repo=REMOTE)
+    res = resolve_wing(checkout, known_wings=names, override=None, remote_repo=REMOTE, call=no_aliases)
     assert (res.wing, res.status) == ("copilot_mempalace", "existing")
     assert res.candidates == ["copilot_mempalace", "cm2"]
 
@@ -65,13 +71,13 @@ def test_yaml_override_wins(checkout, override, expected):
     child = checkout / "src"
     child.mkdir()
     res = resolve_wing(child, known_wings=["cm2", "copilot-mempalace"],
-                       override=override, remote_repo=REMOTE)
+                       override=override, remote_repo=REMOTE, call=no_aliases)
     assert (res.wing, res.status) == (expected, "explicit")
 
 
 def test_two_distinct_matches_ambiguous(checkout):
     names = iter(["cm2", "copilot-mempalace"])
-    res = resolve_wing(checkout, known_wings=names, override=None, remote_repo=REMOTE)
+    res = resolve_wing(checkout, known_wings=names, override=None, remote_repo=REMOTE, call=no_aliases)
     assert (res.wing, res.status) == (None, "ambiguous")
 
 
@@ -80,13 +86,13 @@ def test_no_match_proposes_dir_slug(tmp_path):
     child = root / "src"
     child.mkdir(parents=True)
     (root / ".git").mkdir()
-    res = resolve_wing(child, known_wings=["other"], override=None, remote_repo=REMOTE)
+    res = resolve_wing(child, known_wings=["other"], override=None, remote_repo=REMOTE, call=no_aliases)
     assert (res.wing, res.status) == ("my_clone", "proposed")
 
 
 def test_cursor_alias_matched_before_filtering(checkout):
     res = resolve_wing(checkout, known_wings=["repo_name"], override=None,
-                       remote_repo="owner/repo.name")
+                       remote_repo="owner/repo.name", call=no_aliases)
     assert (res.wing, res.status) == ("repo_name", "existing")
 
 
@@ -101,7 +107,7 @@ def kg_query(active):
     ([], "cm2"), (["cm2"], "cm2"), (["copilot-mempalace"], "copilot_mempalace"),
 ])
 def test_alias_fact_written_only_when_names_differ(checkout, known, wing):
-    res = resolve_wing(checkout, known_wings=known, override=None, remote_repo=REMOTE)
+    res = resolve_wing(checkout, known_wings=known, override=None, remote_repo=REMOTE, call=no_aliases)
     calls = []
 
     def call(tool, args):
@@ -124,8 +130,8 @@ def test_alias_fact_written_only_when_names_differ(checkout, known, wing):
     assert "observed" in write[1]["source_file"]
 
 
-def test_alias_fact_dedup_exists(checkout, fake_hub, monkeypatch):
-    res = resolve_wing(checkout, known_wings=[], override=None, remote_repo=REMOTE)
+@pytest.fixture
+def kg_call(fake_hub, monkeypatch):
     tools = {
         "mempalace_kg_query": fake_hub.server.tool_kg_query,
         "mempalace_kg_add": fake_hub.server.tool_kg_add,
@@ -136,10 +142,75 @@ def test_alias_fact_dedup_exists(checkout, fake_hub, monkeypatch):
 
     with KnowledgeGraph.empty() as kg:
         monkeypatch.setattr(fake_hub.server, "_call_kg", lambda fn, **kwargs: fn(kg))
-        assert record_alias_fact(res, REMOTE, call=call) == "written"
-        assert record_alias_fact(res, REMOTE, call=call) == "exists"
-        fact, = kg.query_entity("cm2")
-        assert (fact["predicate"], fact["object"]) == ("has_remote", REMOTE)
+        yield call
+
+
+def test_alias_fact_dedup_exists(checkout, kg_call):
+    res = resolve_wing(checkout, known_wings=[], override=None, remote_repo=REMOTE, call=kg_call)
+    assert record_alias_fact(res, REMOTE, call=kg_call) == "written"
+    assert record_alias_fact(res, REMOTE, call=kg_call) == "exists"
+    fact, = kg_call("mempalace_kg_query", {"entity": "cm2"}).value["active_facts"]
+    assert (fact["predicate"], fact["object"]) == ("has_remote", REMOTE)
+
+
+def test_active_alias_deduplicates_mixed_case_repository(checkout, kg_call):
+    kg_call("mempalace_kg_add", {"subject": "cm2", "predicate": "has_remote",
+                                "object": "Et1975/Copilot-MemPalace"})
+    res = resolve_wing(checkout, known_wings=[], override=None, remote_repo=REMOTE, call=kg_call)
+    assert record_alias_fact(res, REMOTE.upper(), call=kg_call) == "exists"
+
+
+def test_alias_write_rejects_same_leaf_different_owner(checkout):
+    res = resolve_wing(checkout, known_wings=[], override=None, remote_repo="alice/project",
+                       call=no_aliases)
+    assert record_alias_fact(res, "bob/project", call=lambda *_: pytest.fail("wrong owner")) == "skipped"
+
+
+def test_alias_write_refuses_conflicting_active_owner(checkout, kg_call):
+    kg_call("mempalace_kg_add", {"subject": "cm2", "predicate": "has_remote", "object": "alice/project"})
+    res = resolve_wing(checkout, known_wings=["cm2"], override=None, remote_repo="bob/project",
+                       call=kg_call)
+    assert record_alias_fact(res, "bob/project", call=kg_call) == "skipped"
+    fact, = kg_call("mempalace_kg_query", {"entity": "cm2"}).value["active_facts"]
+    assert fact["object"] == "alice/project"
+
+
+def test_second_renamed_clone_reuses_observed_alias(checkout, kg_call):
+    first = resolve_wing(checkout, known_wings=[], override=None, remote_repo=REMOTE, call=kg_call)
+    assert record_alias_fact(first, REMOTE, call=kg_call) == "written"
+    second = checkout.parent / "cm3"
+    second.mkdir()
+    res = resolve_wing(second, known_wings=["cm2"], override=None,
+                       remote_repo=REMOTE.upper(), call=kg_call)
+    assert (res.wing, res.status) == ("cm2", "existing")
+    assert record_alias_fact(res, REMOTE, call=kg_call) == "exists"
+
+
+@pytest.mark.parametrize(("mapped", "known"), [(["cm1", "cm3"], []), (["cm1"], ["cm2"])])
+def test_conflicting_reverse_aliases_abstain(checkout, kg_call, mapped, known):
+    for wing in mapped:
+        kg_call("mempalace_kg_add", {"subject": wing, "predicate": "has_remote", "object": REMOTE})
+    res = resolve_wing(checkout, known_wings=known, override=None, remote_repo=REMOTE, call=kg_call)
+    assert (res.wing, res.status) == (None, "ambiguous")
+
+
+def test_reverse_alias_filters_active_exact_repository_and_predicate(checkout):
+    def lookup(tool, args):
+        assert (tool, args) == ("mempalace_kg_query", {"entity": REMOTE, "direction": "incoming"})
+        return kg_query([
+            {"subject": "team-wing", "predicate": "has_remote", "object": REMOTE.upper()},
+            {"subject": "unrelated", "predicate": "has_remote", "object": "other/copilot-mempalace"},
+            {"subject": "unrelated", "predicate": "links_to", "object": REMOTE},
+        ])
+
+    res = resolve_wing(checkout, known_wings=[], override=None, remote_repo=REMOTE, call=lookup)
+    assert (res.wing, res.status) == ("team_wing", "existing")
+
+
+def test_unavailable_reverse_lookup_does_not_propose_a_new_wing(checkout):
+    with pytest.raises(StoreUnavailable):
+        resolve_wing(checkout, known_wings=[], override=None, remote_repo=REMOTE,
+                     call=lambda *_: HubResult(False, None, False))
 
 
 @pytest.mark.parametrize(("known", "override", "remote"), [
@@ -150,7 +221,8 @@ def test_alias_fact_dedup_exists(checkout, fake_hub, monkeypatch):
     (["cm2", "copilot-mempalace"], None, REMOTE),
 ])
 def test_alias_fact_skipped_without_remote_or_distinct_inferred_names(checkout, known, override, remote):
-    res = resolve_wing(checkout, known_wings=known, override=override, remote_repo=remote)
+    res = resolve_wing(checkout, known_wings=known, override=override, remote_repo=remote,
+                       call=no_aliases)
 
     def no_call(tool, args):
         pytest.fail(f"unexpected alias call: {tool}")
@@ -164,7 +236,7 @@ def test_alias_fact_skipped_without_remote_or_distinct_inferred_names(checkout, 
     HubResult(True, {"active_facts": [{}]}, False),
 ])
 def test_alias_fact_skips_write_if_query_unreliable(checkout, reply):
-    res = resolve_wing(checkout, known_wings=[], override=None, remote_repo=REMOTE)
+    res = resolve_wing(checkout, known_wings=[], override=None, remote_repo=REMOTE, call=no_aliases)
 
     def call(tool, args):
         assert tool == "mempalace_kg_query"
@@ -174,6 +246,6 @@ def test_alias_fact_skips_write_if_query_unreliable(checkout, reply):
 
 
 def test_alias_fact_unknown_write_outcome_is_not_success_or_retried(checkout):
-    res = resolve_wing(checkout, known_wings=[], override=None, remote_repo=REMOTE)
+    res = resolve_wing(checkout, known_wings=[], override=None, remote_repo=REMOTE, call=no_aliases)
     replies = iter([kg_query([]), HubResult(True, None, True)])
     assert record_alias_fact(res, REMOTE, call=lambda *_: next(replies)) == "skipped"
