@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "hooks": {
+    "userPromptSubmitted": [
+      {
+        "type": "command",
+        "exec": "/absolute/path/to/python3",
+        "args": [
+          "/absolute/path/to/hooks/task_steering.py",
+          "--config",
+          "/absolute/private/task-steering-config.json",
+          "--event",
+          "prompt"
+        ],
+        "timeoutSec": 3
+      }
+    ],
+    "postToolUse": [
+      {
+        "type": "command",
+        "exec": "/absolute/path/to/python3",
+        "args": [
+          "/absolute/path/to/hooks/task_steering.py",
+          "--config",
+          "/absolute/private/task-steering-config.json",
+          "--event",
+          "after-tool"
+        ],
+        "timeoutSec": 3
+      }
+    ],
+    "postToolUseFailure": [
+      {
+        "type": "command",
+        "exec": "/absolute/path/to/python3",
+        "args": [
+          "/absolute/path/to/hooks/task_steering.py",
+          "--config",
+          "/absolute/private/task-steering-config.json",
+          "--event",
+          "after-tool-failure"
+        ],
+        "timeoutSec": 3
+      }
+    ]
+  }
+}

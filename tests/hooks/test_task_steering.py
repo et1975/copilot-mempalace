@@ -1,0 +1,195 @@
+"""Parent-side estimate steering hook, exercised against a fake task CLI."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+
+SCRIPT = Path(__file__).resolve().parents[2] / "hooks" / "task_steering.py"
+SESSION = "11111111-1111-4111-8111-111111111111"
+OTHER = "22222222-2222-4222-8222-222222222222"
+AGENT = "worker-agent-1"
+
+FAKE_CLI = r'''
+import sys, time
+from pathlib import Path
+response, log = Path(sys.argv[1]), Path(sys.argv[2])
+with log.open("a") as handle:
+    handle.write(" ".join(sys.argv[3:]) + "\n")
+body = response.read_text()
+if body.startswith("SLEEP"):
+    time.sleep(10)
+if body.startswith("FAIL"):
+    sys.exit(3)
+sys.stdout.write(body)
+'''
+
+
+def row(task="tsk_a", attempt="att_a", level="over", session=SESSION, agent=AGENT, ratio=1.3):
+    return {
+        "id": task, "title": f"Title {task}", "status": "in_progress",
+        "attempt_id": attempt, "attempt_status": "running",
+        "coordination_mode": "cooperative_native",
+        "native": {"session_id": session, "session_generation": 1},
+        "native_agent_id": agent, "needs_attention": True,
+        "steering": {"code": "over_estimate", "level": level, "estimate_seconds": 600,
+                     "elapsed_seconds": int(600 * ratio), "ratio": ratio,
+                     "attempt_id": attempt, "since": "2026-12-23T12:00:00Z"},
+    }
+
+
+def frame(*rows):
+    return json.dumps({"inspection_schema_version": 1, "command": "list",
+                       "data": {"rows": list(rows), "next_cursor": None}, "error": None}) + "\n"
+
+
+class Harness:
+    def __init__(self, root: Path, throttle=0, timeout=2.0):
+        self.root = root
+        self.response = root / "response.txt"
+        self.log = root / "calls.log"
+        fake = root / "fake_cli.py"
+        fake.write_text(FAKE_CLI)
+        self.state = root / "state"
+        self.config = root / "steering.json"
+        self.config.write_text(json.dumps({
+            "command": [sys.executable, str(fake), str(self.response), str(self.log)],
+            "throttle_seconds": throttle, "timeout_seconds": timeout,
+            "state_dir": str(self.state),
+        }))
+        self.respond(frame())
+
+    def respond(self, body: str) -> None:
+        self.response.write_text(body)
+
+    def calls(self) -> int:
+        return len(self.log.read_text().splitlines()) if self.log.exists() else 0
+
+    def run(self, event: str, payload: dict) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "--config", str(self.config), "--event", event],
+            input=json.dumps(payload), capture_output=True, text=True, timeout=30)
+
+
+def copilot(**extra):
+    return {"sessionId": SESSION, "timestamp": 1, "cwd": "/w", "toolName": "bash",
+            "toolArgs": "{}", **extra}
+
+
+def claude(event="PostToolUse", **extra):
+    return {"session_id": SESSION, "hook_event_name": event, "cwd": "/w",
+            "tool_name": "Bash", "tool_input": {}, **extra}
+
+
+def context(result: subprocess.CompletedProcess) -> str | None:
+    assert result.returncode == 0, result.stderr
+    if not result.stdout.strip():
+        return None
+    body = json.loads(result.stdout)
+    if "hookSpecificOutput" in body:
+        return body["hookSpecificOutput"]["additionalContext"]
+    return body["additionalContext"]
+
+
+@pytest.fixture
+def hook(tmp_path):
+    return Harness(tmp_path)
+
+
+def test_subagent_events_only_count_and_never_emit(hook):
+    hook.respond(frame(row()))
+    for _ in range(3):
+        assert context(hook.run("after-tool", copilot(agentId=AGENT, agentType="general-purpose"))) is None
+    assert context(hook.run("after-tool-failure", claude("PostToolUseFailure", agent_id=AGENT))) is None
+    assert hook.calls() == 0
+    message = context(hook.run("after-tool", copilot()))
+    assert "4 tool calls" in message and "1 failure" in message
+
+
+def test_parent_event_emits_once_then_dedups(hook):
+    hook.respond(frame(row()))
+    message = context(hook.run("after-tool", copilot()))
+    assert "tsk_a" in message and "Title tsk_a" in message and "1.3" in message
+    assert "write_agent" in message and AGENT in message
+    for option in ("justification", "expand", "yield", "approach", "request_changes", "hold", "user"):
+        assert option in message
+    assert "advisory" in message
+    assert context(hook.run("after-tool", copilot())) is None
+    assert hook.calls() == 2
+
+
+def test_level_escalation_emits_again(hook):
+    hook.respond(frame(row()))
+    assert context(hook.run("prompt", copilot(prompt="hi"))) is not None
+    hook.respond(frame(row(level="far_over", ratio=2.4)))
+    message = context(hook.run("prompt", copilot(prompt="hi")))
+    assert "far_over" in message and "2.4" in message
+
+
+def test_other_session_and_within_rows_ignored(hook):
+    hook.respond(frame(row(session=OTHER), row(task="tsk_b", level="within"),
+                       {"id": "tsk_c", "steering": None, "native": {"session_id": SESSION}}))
+    assert context(hook.run("after-tool", copilot())) is None
+
+
+def test_throttle_skips_cli_reads(tmp_path):
+    hook = Harness(tmp_path, throttle=120)
+    assert context(hook.run("after-tool", copilot())) is None
+    hook.respond(frame(row()))
+    assert context(hook.run("after-tool", copilot())) is None
+    assert hook.calls() == 1
+
+
+def test_claude_dialect_output_shape(hook):
+    hook.respond(frame(row()))
+    result = hook.run("prompt", {"session_id": SESSION, "hook_event_name": "UserPromptSubmit",
+                                 "prompt": "go"})
+    body = json.loads(result.stdout)
+    assert body["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+    assert "tsk_a" in body["hookSpecificOutput"]["additionalContext"]
+
+
+def test_copilot_dialect_output_shape(hook):
+    hook.respond(frame(row()))
+    body = json.loads(hook.run("after-tool", copilot()).stdout)
+    assert set(body) == {"additionalContext"}
+
+
+@pytest.mark.parametrize("body", ["FAIL", "not json\n", json.dumps({"data": {"rows": "x"}}), "[]"])
+def test_cli_failures_are_silent(hook, body):
+    hook.respond(body)
+    result = hook.run("after-tool", copilot())
+    assert result.returncode == 0 and result.stdout == ""
+
+
+def test_cli_timeout_is_silent(tmp_path):
+    hook = Harness(tmp_path, timeout=0.5)
+    hook.respond("SLEEP")
+    result = hook.run("after-tool", copilot())
+    assert result.returncode == 0 and result.stdout == ""
+
+
+@pytest.mark.parametrize("stdin", ["", "garbage", "[]", json.dumps({"toolName": "x"})])
+def test_bad_payloads_are_silent(hook, stdin):
+    hook.respond(frame(row()))
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--config", str(hook.config), "--event", "after-tool"],
+        input=stdin, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0 and result.stdout == ""
+
+
+def test_missing_config_is_off(hook):
+    result = subprocess.run([sys.executable, str(SCRIPT), "--event", "after-tool"],
+                            input=json.dumps(copilot()), capture_output=True, text=True, timeout=30,
+                            env={"PATH": "/usr/bin:/bin"})
+    assert result.returncode == 0 and result.stdout == ""
+
+
+def test_cli_invoked_with_needs_attention_json(hook):
+    hook.run("after-tool", copilot())
+    call = hook.log.read_text()
+    assert "list" in call and "--needs-attention" in call and "--json" in call

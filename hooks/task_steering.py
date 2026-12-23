@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Optional parent-side steering when tracked native work outruns its estimate.
+
+Estimates are steering signals, not caps: this hook only adds advisory context.
+Subagent tool events (carrying agentId/agent_id) update per-agent counters and
+never emit. Parent events read a throttled ``mempalace-tasks list
+--needs-attention --json`` snapshot and surface each over-estimate attempt of
+this session once per (task, attempt, level).
+
+Config: ``--config PATH`` or ``MPTASK_STEERING_CONFIG``; no config means off.
+Shape (see ``task-steering.json.example`` for hook registration)::
+
+    {"command": ["/abs/sidecar/.venv/bin/mempalace-tasks", "--config", "/abs/mptask.json"],
+     "throttle_seconds": 120, "timeout_seconds": 2.5,
+     "state_dir": "/abs/private/task-steering"}
+
+``command`` is the CLI argv prefix; the hook appends the ``list`` arguments.
+Only the first 500 needs-attention rows are read.
+
+Failure mode: any error, timeout or malformed data -> exit 0 with no output.
+Never blocks a tool and never mutates tasks.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Iterator
+
+LEVELS = frozenset({"over", "far_over"})
+EVENT_NAMES = {"prompt": "UserPromptSubmit", "after-tool": "PostToolUse",
+               "after-tool-failure": "PostToolUseFailure"}
+AGENT_KEYS = ("agentId", "agent_id")
+SAFE = re.compile(r"[^A-Za-z0-9_.-]")
+MAX_INPUT = 1024 * 1024
+MAX_OUTPUT = 4 * 1024 * 1024
+MAX_EMITTED = 200
+MAX_AGENTS = 50
+MAX_REPORTED = 5
+DEFAULT_THROTTLE = 120.0
+DEFAULT_TIMEOUT = 2.5
+LOCK_TIMEOUT = 0.3
+LIST_ARGS = ["list", "--needs-attention", "--json", "--limit", "500"]
+
+
+class Skip(Exception):
+    """Expected abstention."""
+
+
+def load_config(path: str | None) -> dict:
+    path = path or os.environ.get("MPTASK_STEERING_CONFIG")
+    if not path:
+        raise Skip("steering is off without a config")
+    config = json.loads(Path(path).read_text())
+    command = config.get("command")
+    if not (isinstance(command, list) and command and all(isinstance(a, str) and a for a in command)):
+        raise Skip("config.command must be a non-empty argv list")
+    throttle = config.get("throttle_seconds", DEFAULT_THROTTLE)
+    timeout = config.get("timeout_seconds", DEFAULT_TIMEOUT)
+    if not all(type(v) in (int, float) and v >= 0 for v in (throttle, timeout)) or timeout == 0:
+        raise Skip("invalid throttle/timeout")
+    state_dir = config.get("state_dir") or str(Path(tempfile.gettempdir()) / f"copilot-task-steering-{os.getuid()}")
+    return {"command": command, "throttle": float(throttle), "timeout": float(timeout),
+            "state_dir": Path(state_dir)}
+
+
+def normalize(payload: object) -> dict:
+    if not isinstance(payload, dict):
+        raise Skip("payload must be an object")
+    snake = "session_id" in payload
+    session = payload.get("session_id" if snake else "sessionId")
+    if not (isinstance(session, str) and session.strip()):
+        raise Skip("no session identity")
+    agent = next((payload[k] for k in AGENT_KEYS if isinstance(payload.get(k), str) and payload[k]), None)
+    return {"snake": snake, "session": session, "agent": agent}
+
+
+@contextmanager
+def locked_state(directory: Path, session: str) -> Iterator[tuple[dict, callable]]:
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = directory / f"{SAFE.sub('_', session)[:96]}.json"
+    with open(directory / f".{path.name}.lock", "a") as lock:
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise Skip("state busy")
+                time.sleep(0.01)
+        try:
+            state = json.loads(path.read_text())
+        except (FileNotFoundError, ValueError):
+            state = {}
+        if not isinstance(state, dict):
+            state = {}
+        state.setdefault("agents", {})
+        state.setdefault("emitted", [])
+        state.setdefault("last_read", 0.0)
+
+        def save() -> None:
+            state["agents"] = dict(list(state["agents"].items())[-MAX_AGENTS:])
+            state["emitted"] = state["emitted"][-MAX_EMITTED:]
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(state, sort_keys=True))
+            os.replace(tmp, path)
+
+        yield state, save
+
+
+def count(state: dict, agent: str, failure: bool) -> None:
+    counters = state["agents"].pop(agent, None) or {"tool_calls": 0, "failures": 0}
+    counters["tool_calls"] += 1
+    counters["failures"] += 1 if failure else 0
+    state["agents"][agent] = counters
+
+
+def read_rows(config: dict) -> list[dict]:
+    result = subprocess.run(config["command"] + LIST_ARGS, stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=config["timeout"], check=True)
+    lines = [line for line in result.stdout[:MAX_OUTPUT].decode("utf-8").splitlines() if line.strip()]
+    if not lines:
+        raise Skip("empty CLI output")
+    frame = json.loads(lines[-1])
+    data = frame.get("data") if isinstance(frame, dict) else None
+    rows = data.get("rows") if isinstance(data, dict) else None
+    if not (isinstance(rows, list) and all(isinstance(r, dict) for r in rows)):
+        raise Skip("malformed snapshot rows")
+    return rows
+
+
+def over_estimate(rows: list[dict], session: str) -> list[dict]:
+    selected = []
+    for row in rows:
+        steering, native = row.get("steering"), row.get("native")
+        if (isinstance(steering, dict) and steering.get("level") in LEVELS
+                and isinstance(native, dict) and native.get("session_id") == session
+                and isinstance(row.get("id"), str)):
+            selected.append(row)
+    return selected
+
+
+def describe(row: dict, agents: dict) -> str:
+    steering = row["steering"]
+    attempt = steering.get("attempt_id") or row.get("attempt_id")
+    line = (f"- {row['id']} \"{row.get('title', '')}\" attempt {attempt}: {steering['level']}, "
+            f"elapsed {steering.get('elapsed_seconds')}s vs estimate {steering.get('estimate_seconds')}s "
+            f"(ratio {steering.get('ratio')})")
+    agent = row.get("native_agent_id")
+    if isinstance(agent, str) and agent:
+        line += f"; bound worker {agent}"
+        counters = agents.get(agent)
+        if counters:
+            failures = counters["failures"]
+            line += (f" ({counters['tool_calls']} tool calls, "
+                     f"{failures} failure{'' if failures == 1 else 's'} observed)")
+    return line
+
+
+def message(rows: list[dict], agents: dict) -> str:
+    shown = rows[:MAX_REPORTED]
+    lines = ["[task-steering] Tracked work is running past its estimate (advisory steering signal, not a cap):"]
+    lines += [describe(row, agents) for row in shown]
+    if len(rows) > len(shown):
+        lines.append(f"- ...and {len(rows) - len(shown)} more over-estimate attempts.")
+    lines.append(
+        "Reassess before continuing: first ask the bound worker via write_agent for a checkpoint "
+        "(progress, remaining work, blockers), then choose one: (1) continue, recording a stated "
+        "justification; (2) decompose via expand/yield into smaller tasks; (3) change approach; "
+        "(4) request_changes with hold, or escalate to the user. Nothing was stopped or changed.")
+    return "\n".join(lines)
+
+
+def output(event: str, snake: bool, text: str) -> dict:
+    if snake:
+        return {"hookSpecificOutput": {"hookEventName": EVENT_NAMES[event], "additionalContext": text}}
+    return {"additionalContext": text}
+
+
+def run(argv: list[str]) -> dict | None:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--config")
+    parser.add_argument("--event", choices=tuple(EVENT_NAMES), required=True)
+    args = parser.parse_args(argv)
+    config = load_config(args.config)
+    event = normalize(json.loads(sys.stdin.read(MAX_INPUT)))
+    with locked_state(config["state_dir"], event["session"]) as (state, save):
+        if event["agent"] is not None:
+            count(state, event["agent"], args.event == "after-tool-failure")
+            save()
+            return None
+        if args.event == "after-tool-failure":
+            return None
+        now = time.time()
+        if now - float(state["last_read"]) < config["throttle"]:
+            return None
+        state["last_read"] = now
+        save()
+    rows = over_estimate(read_rows(config), event["session"])
+    with locked_state(config["state_dir"], event["session"]) as (state, save):
+        emitted = set(state["emitted"])
+        fresh = []
+        for row in rows:
+            key = "|".join((row["id"], str(row["steering"].get("attempt_id") or row.get("attempt_id")),
+                            row["steering"]["level"]))
+            if key not in emitted:
+                fresh.append(row)
+                emitted.add(key)
+                state["emitted"].append(key)
+        if not fresh:
+            return None
+        text = message(fresh, state["agents"])
+        save()
+    return output(args.event, event["snake"], text)
+
+
+def main() -> int:
+    try:
+        result = run(sys.argv[1:])
+    except BaseException:
+        return 0
+    if result is not None:
+        sys.stdout.write(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
