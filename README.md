@@ -143,6 +143,13 @@ audit hook that nags when an external tool is about to run without a prior `memp
   The version-1 registration uses PascalCase event names and snake_case payloads.
   POSIX-only (`python3` `command`); Windows is untested. See
   [save-hook verification](#verifying-the-save-hook) for lifecycle and notification limits.
+- **[hooks/task_steering.py](hooks/task_steering.py) +
+  [hooks/task-steering.json.example](hooks/task-steering.json.example)** — optional, unregistered
+  parent-side steering for [tracked native goals](sidecar/README.md#native-lifecycle). Off without a
+  config. Subagent tool events (carrying an agent ID) only update per-agent call/failure counters.
+  Parent prompt/tool events read a throttled `mempalace-tasks list --needs-attention --json` view and
+  inject one reassessment prompt per over-estimate task, attempt and level for this session.
+  Advisory only: never blocks, never mutates tasks, and fails open with no output.
 - **[memories/mempalace-first.md](memories/mempalace-first.md)** — terse auto-loaded reflex stub designed for
   Copilot's user memory (`/memories/`). First 200 lines of user memory are auto-loaded into every conversation,
   so the rule is in context even when the full instructions get pushed out.
@@ -388,6 +395,25 @@ compare them with the checkout before declaring deployment complete; editing onl
 `~/.copilot/` does not deliver a repository change. Preserve local customizations
 before replacing copies. Refresh the MemPalace section of merged instructions
 without overwriting instructions contributed by other packs.
+
+The optional task steering hook is separate from the task skill, Tasks registration
+and the memory hooks. `hooks/task-steering.json.example` is an **example only**;
+nothing registers it by default. To enable it, write a config JSON and pass it with
+`--config` (or `MPTASK_STEERING_CONFIG`):
+
+```json
+{"command": ["/abs/sidecar/.venv/bin/mempalace-tasks", "--config", "/abs/tasks.json"],
+ "throttle_seconds": 120, "timeout_seconds": 2.5,
+ "state_dir": "/abs/private/task-steering"}
+```
+
+`command` is the CLI argv prefix; `throttle_seconds` (default 120) spaces task
+reads, `timeout_seconds` (default 2.5) bounds each read, and `state_dir` holds
+per-session counters (default: `$XDG_RUNTIME_DIR/copilot-task-steering`, else
+`~/.cache/copilot-task-steering`; the hook skips silently unless that directory is
+a private, current-user-owned real directory). Copy the example with absolute interpreter, script and config paths
+into the hooks directory as a separate file; do not merge it into existing hook
+registrations. Remove that file, or the config, to turn steering off.
 
 ### Seeding Copilot user memory
 

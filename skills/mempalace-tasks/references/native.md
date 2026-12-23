@@ -159,7 +159,7 @@ UTF-8 bytes. A supplied evidence/reference string is exact, not a fuzzy plan nam
 `tasks`. Optional `edges` have `source`, `target`, `edge_type`.
 Each task entry requires `intent_key`; new tasks supply title/description/
 acceptance. Other supported fields are `kind` (`task`/`epic`), `priority`,
-`hold_reason`, `deferred_until`, `admitted`, or explicit reuse fields
+`hold_reason`, `deferred_until`, `estimate_seconds`, `admitted`, or explicit reuse fields
 `reuse_task_id`/`expected_version`. Do not send managed execution-class/profile/
 resource fields. File/effect scope, input artifacts and plan-section pointers
 belong in descriptions/acceptance, not invented JSON properties.
@@ -424,8 +424,8 @@ do not cancel/recreate it or invent a claim. Use `action="update"` and exactly
 ```
 
 The nonempty patch permits only `title`, `description`, `acceptance`, `priority`,
-`hold_reason`, `deferred_until`, with existing content validators. JSON null clears
-hold/defer; priority is an integer 0–4, and non-null defer is an explicit UTC
+`hold_reason`, `deferred_until`, `estimate_seconds`, with existing content validators.
+JSON null clears hold/defer/estimate; priority is an integer 0–4, and non-null defer is an explicit UTC
 timestamp normalized by the existing validator. Title is nonempty (maximum 256
 characters); description/acceptance permit empty strings with limits of
 16,384/8,192 UTF-8 bytes. Non-null hold reason is nonempty, at most 8,192 UTF-8 bytes.
@@ -435,6 +435,45 @@ finish before updating reopened work. Scope/current-session/version checks apply
 No `admitted`, goal/mode, execution settings or attempt tokens are accepted.
 Only the target version changes, not root/graph revisions. Confirm state/readiness
 before claim; removing a hold does not satisfy dependencies or remaining gates.
+
+## Estimates and advisory steering
+
+`estimate_seconds` is optional task content: an integer 60–604800 or null
+(default). Set it on each leaf during plan import and later `expand`, as the
+expected wall time of one attempt; revise it on open work with `update`. Tasks
+without an estimate get no steering view.
+
+`mptask_get` and each `mptask_snapshot` row derive a read-only `steering` object
+for a `preparing`/`running` attempt of an `in_progress` task with an estimate;
+otherwise it is null:
+
+```json
+{"code": "over_estimate", "level": "over", "estimate_seconds": 1800,
+ "elapsed_seconds": 2400, "ratio": 1.33, "attempt_id": "att_fixture",
+ "since": "2026-01-01T00:00:00Z"}
+```
+
+`level` is `within` below 1×, `over` from 1× and `far_over` from 2× the estimate
+(`code` is `within_estimate` or `over_estimate`). Over-estimate rows set
+`needs_attention`, and the snapshot summary counts them as `over_estimate`.
+Steering is computed at read time and never changes state: it is not a deadline,
+lease, cancellation or retry trigger. Managed `progress_deadline`/`hard_deadline`
+enforcement is separate and unchanged.
+
+On `over` or `far_over`, the parent reassesses; steering goes to the parent, not
+directly to workers, because subagent hook events share the parent's session.
+First ask the bound worker for a checkpoint with `write_agent`, then choose:
+
+- **continue**, stating why the remaining work justifies more time;
+- **decompose** with atomic expand/yield (new prerequisites plus `blocks(B,A)`);
+- **change approach**, delivering revised direction to the same binding;
+- **hold or escalate**: `request_changes` with `next_action="hold"`, or ask the user.
+
+Observe steering by polling scoped snapshots with `needs_attention:true`, through
+the optional `hooks/task_steering.py` parent hook, or with a recurring `/every`
+prompt. Closed tasks expose `execution_record` in `mptask_get`
+(`estimate_seconds`, `elapsed_seconds`, `attempt_id` of the completed attempt);
+compare it with estimates to calibrate future plans.
 
 ## Interrupted sessions and limits
 
@@ -499,7 +538,7 @@ receipt. Reclassify from current status, eligibility reasons and authorization:
 | Current authorized active work, open/terminal work, or another attention reason | Do not apply inherited-attempt release. Follow the observed state's supported action and blockers, or report the unresolved reason. |
 
 `needs_attention` is not an inherited-attempt-only filter: it also includes
-recovering, quarantined and escalated rows. An open task's `hold_reason` alone
+recovering, quarantined, escalated and over-estimate rows. An open task's `hold_reason` alone
 does not make it an attention row; inspect all statuses without that filter for
 complete scope/label discovery or goal acceptance.
 

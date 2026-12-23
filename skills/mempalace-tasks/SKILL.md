@@ -191,6 +191,7 @@ reference, not the full prose.
 
 - Define independent actionable tasks with stable intent, acceptance, execution
   requirements and plan-section references.
+- Give each leaf an `estimate_seconds` (60–604800) for one attempt's wall time.
 - Publish membership, definitions/reuse and initial blockers in **one expansion**;
   no runnable task before all its known initial blockers.
 - Default to parallel. Formatting/order are not dependencies; use real prerequisite
@@ -209,6 +210,19 @@ work, publish the graph, and complete that source only when the final
 required batch includes completion atomically. Managed bootstrap remains
 `mptask_bootstrap`; managed coordinator-only planning without a compatible host may
 publish authorized source-free batches but cannot fabricate import execution.
+
+## Estimates steer; they do not stop work
+
+`steering` on `mptask_get`/snapshot rows compares an active attempt's elapsed time
+with `estimate_seconds`: `within`, `over` (≥1×) or `far_over` (≥2×). Over rows
+set `needs_attention`. It is advisory and read-only, never a deadline, kill,
+lease or retry; managed progress/hard deadlines are separate. Only the parent
+reassesses (subagents share its session): `write_agent` the bound worker for a
+checkpoint, then continue with stated justification, decompose via expand/yield,
+change approach, or `request_changes` hold / escalate to the user. Poll attention
+rows, use the optional parent steering hook or `/every`. Calibrate estimates from
+closed tasks' `execution_record`. See the
+[steering reference](references/native.md#estimates-and-advisory-steering).
 
 ## Transport is not supervision
 
@@ -363,6 +377,7 @@ reassess; cancelled-only work is not accepted success.
 | Demand a separate actor/supervisor for native API work | Bootstrap the actual issuing session; keep managed requirements mode-specific. |
 | Treat remembered ownership or native acknowledgment as a claim | Verify current mode/session/attempt/generation and actual binding; managed work also requires live lease/preparation. |
 | Admit a rejected proposal to cancel it | Native cancel rejects it in place; preserve `admitted=false`. |
+| Kill, release or retry work because it passed its estimate | Steering is advisory: get a checkpoint, then choose continue/decompose/change approach/hold. |
 | Close because the ready queue is empty or the shell exited | Establish acceptance evidence and the appropriate goal/execution barrier. |
 
 See [pressure scenarios](references/scenarios.md) for expected behavior,

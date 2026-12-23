@@ -723,7 +723,8 @@ checked against the implementation; discover the deployed schema before calls.
 2. `claim` the import task; `start` parent work using the actual parent session
    UUID. Native `expand` publishes definitions, membership, provenance and initial
    blockers together. Native definitions omit managed execution-class/profile/
-   resource fields; the stored mode is `cooperative_native`.
+   resource fields; the stored mode is `cooperative_native`. Give each leaf an
+   optional `estimate_seconds` (60–604800) for one attempt's wall time.
    Use dependency-closed batches; final import completion
    includes the last required publication and acceptance evidence.
 3. Resolve exact task IDs using the discovery procedure above and read the goal's
@@ -758,6 +759,16 @@ checked against the implementation; discover the deployed schema before calls.
    visibility. If A needs new B, atomically expand/yield A with checkpoint, reason,
    observations, B, provenance and `blocks(B,A)`. A becomes recovering; explicitly
    reconcile before a new claim. Do not hold A's slot waiting for B.
+   Reads derive an advisory `steering` view (`within`, `over` at ≥1×,
+   `far_over` at ≥2× the estimate) for active attempts; over rows set
+   `needs_attention` and the snapshot summary counts `over_estimate`. It never
+   mutates state and is not a deadline or kill; managed progress/hard deadlines
+   are separate. The parent asks the bound worker for a checkpoint, then
+   continues with stated justification, decomposes via expand/yield, changes
+   approach, or holds/escalates. Poll attention rows, use the opt-in
+   [`hooks/task_steering.py`](../hooks/task_steering.py) parent hook, or `/every`.
+   Closed tasks expose `execution_record` (estimate, elapsed, attempt) for
+   calibration. See [steering](../skills/mempalace-tasks/references/native.md#estimates-and-advisory-steering).
 6. Assess returned results against acceptance and current binding; native
    `complete` requires durable evidence and explicit `parent_acceptance`.
    Expand/complete and goal_close require the same acceptance fields.

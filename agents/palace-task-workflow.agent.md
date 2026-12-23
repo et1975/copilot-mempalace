@@ -175,6 +175,7 @@ protocol as other tasks; bind its actual parent session UUID. Parse by meaning:
 
 - Independently actionable deliverables become tasks with acceptance, stable
   intent keys, concrete inputs, assigned file/effect scope and plan-section refs.
+  Give each leaf `estimate_seconds` (60–604800), one attempt's expected wall time.
   Native task definitions omit managed execution/resource fields; the service
   records `cooperative_native` mode.
 - Keep rationale in plan memory/descriptions; validation belongs in acceptance/
@@ -256,6 +257,17 @@ New work uses the newly confirmed graph. A later return from the yielded
 attempt cannot publish; A resumes with a new attempt/generation after prerequisites
 and reconciliation allow it. Freeing cooperative ownership does not attest that
 any external process stopped.
+
+Estimates steer, they do not stop work. When fresh `steering.level` is `over`
+or `far_over` (also flagged `needs_attention`), reassess as the parent: ask the
+bound worker for a checkpoint via `write_agent`, then continue with a stated
+justification, decompose via expand/yield, change approach, or `request_changes`
+hold / escalate to the user. Never release, cancel or retry solely for elapsed
+time; managed progress/hard deadlines are separate. Steering is not sent to
+workers directly: subagent hook events share the parent's session. Observe it
+through attention snapshots, the optional parent steering hook or `/every`, and
+calibrate later estimates from closed tasks' `execution_record`. See the
+[steering reference](../skills/mempalace-tasks/references/native.md#estimates-and-advisory-steering).
 
 ### 6. Accept results and close the goal
 
