@@ -591,6 +591,15 @@ def _verify_reharvest(task: str, worklist: dict[str, Any], path: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from dream_procedural_palace import ProtectionUnavailable
+    try:
+        return _main(argv)
+    except ProtectionUnavailable as exc:
+        print(f"protection_unavailable: adoption blocked ({exc})", file=sys.stderr)
+        return 3
+
+
+def _main(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--palace", default=None, help="Path to the mempalace palace directory")
     ap.add_argument("--decisions", required=True, help="Path to the adjudicated decisions.json")

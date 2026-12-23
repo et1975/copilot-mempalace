@@ -10,6 +10,7 @@ import sqlite3
 import sys
 
 import dream_palace
+from dream_procedural_store import original_drawer, store_for
 import dream_sessions
 from dream_metadata import (canonical_json, content_hash, decode_dream_metadata,
                             is_generated_observation, is_source_record_metadata,
@@ -86,7 +87,7 @@ def acquire_original(ref: EvidenceReference, *, palace: str, session_store: str)
     source_key(ref)
     repository = _session_repository(session_store, ref.session_id)
     if ref.source_kind == "drawer":
-        source = dream_palace.load_source_drawer(palace, ref.source_id)
+        source = original_drawer(palace, ref.source_id)
         if source is None:
             raise EvidenceUnavailable(f"source drawer unavailable: {ref.source_id}",
                                       code="original_drawer_missing")
@@ -166,7 +167,7 @@ class EvidenceReader:
             raise SourceInvalid(str(exc)) from exc
 
     def origin(self, source_id: str) -> None:
-        if dream_palace.load_source_drawer(self.palace, source_id) is None:
+        if original_drawer(self.palace, source_id) is None:
             raise EvidenceUnavailable(f"origin drawer unavailable: {source_id}")
 
     def source_text(self, ref: dict) -> str:
@@ -181,12 +182,12 @@ class EvidenceReader:
     def captured_turn_fields(self, session_id: str, *, max_records=64, max_bytes=8 * 1024 * 1024):
         """Bounded draft lookup; copies collapse to their verified original key.
 
-        Index discovery uses the existing collection API's header scan. The
+        Index discovery streams complete source records from the hub. The
         bounds here apply to full canonical body verification after discovery.
         """
         from dream_procedural_sources import _verified_key
         index = self.sources
-        collection = dream_palace.procedural_collection(self.palace)
+        store = store_for(self.palace)
         fields, count, size = [], 0, 0
         for key, locators in sorted(index.locators.items()):
             next_size = sum(loc.encoded_bytes for loc in locators)
@@ -196,7 +197,7 @@ class EvidenceReader:
             size += next_size
             data = None
             try:
-                for candidate, _ in _verified_key(key, index, collection):
+                for candidate, _ in _verified_key(key, index, store):
                     data = candidate
             except ValueError as exc:
                 raise SourceInvalid(str(exc)) from exc
@@ -257,7 +258,7 @@ class AdmissionReader(EvidenceReader):
             if exc.code != "uncaptured":
                 raise
         if ref.get("source_kind") == "drawer":
-            source = dream_palace.load_source_drawer(self.palace, ref["source_id"])
+            source = original_drawer(self.palace, ref["source_id"])
             if source is not None:
                 return source["text"]
         elif ref.get("source_kind") == "session_turn":
@@ -269,32 +270,19 @@ class AdmissionReader(EvidenceReader):
         raise EvidenceUnavailable(f"original source unavailable: {ref.get('source_id')}")
 
     def search(self, wing: str, query: str, limit: int, *, as_of: datetime):
-        from dream_procedural_palace import embed_texts
+        from dream_procedural_palace import ROOM_SOURCES, PROTECTED_ROOMS
         from dream_procedural_sources import captured_drawer_reference, _verified_key
         from dream_procedural_drafts import is_procedural_echo
         if wing != self.wing:
             raise ValueError("search wing differs from evidence reader")
         if type(limit) is not int or not 1 <= limit <= 10:
             raise ValueError("search limit must be between one and ten")
-        col = dream_palace.procedural_collection(self.palace)
-        vector = embed_texts(col, [query])[0]
-        def hits(where):
-            result = col.query(query_embeddings=[vector], n_results=limit, where=where,
-                               include=["documents", "metadatas"])
-            ids = result.get("ids")
-            if not isinstance(ids, list) or len(ids) != 1 or len(ids[0]) > limit:
-                raise RuntimeError("invalid bounded search response")
-            metas = result.get("metadatas")
-            if not isinstance(metas, list) or len(metas) != 1 or len(metas[0]) != len(ids[0]):
-                raise RuntimeError("invalid bounded search metadata")
-            return list(zip(ids[0], metas[0]))
-
-        original_hits = hits({"$and": [{"wing": wing}, {"room": {"$ne": "procedural"}},
-                                       {"room": {"$ne": "procedural-sources"}}]})
-        captured_hits = (hits({"$and": [{"wing": wing}, {"room": "procedural-sources"}]})
+        store = store_for(self.palace)
+        original_hits = store.search_evidence(wing, query, limit, exclude=PROTECTED_ROOMS)
+        captured_hits = (store.search_evidence(wing, query, limit, room=ROOM_SOURCES)
                          if self.sources.locators else [])
-        # Independent bounded channels prevent generated copies from consuming
-        # the ordinary-source budget. Expose at most limit verified originals.
+        # The server supports inclusion, not negated-room filters. Never
+        # admit generated hits from the wing-wide search as original support.
         combined = [hit for pair in zip_longest(original_hits, captured_hits)
                     for hit in pair if hit is not None]
         refs = []
@@ -313,7 +301,7 @@ class AdmissionReader(EvidenceReader):
                                    for loc in locators)]
                     if len(keys) != 1:
                         raise ValueError("search capture locator missing or ambiguous")
-                    for candidate, _ in _verified_key(keys[0], self.sources, col):
+                    for candidate, _ in _verified_key(keys[0], self.sources, store):
                         data = candidate
                 except ValueError as exc:
                     raise SourceInvalid(str(exc)) from exc
@@ -333,7 +321,7 @@ class AdmissionReader(EvidenceReader):
                     raise ValueError("future search evidence")
                 refs.append(ref)
                 continue
-            source = dream_palace.load_source_drawer(self.palace, source_id)
+            source = original_drawer(self.palace, source_id)
             if source is None:
                 raise EvidenceUnavailable(f"search source vanished: {source_id}")
             if is_generated_observation(source):
@@ -433,7 +421,7 @@ def build_validation_packet(rule, *, queries, source_reader, limits: ValidationL
 
 def preflight_event(event, *, projection, evidence_reader: EvidenceReader,
                     as_of: datetime) -> PreflightResult:
-    """Shared dry-run/locked-append gate. Invoke only after the exact retry gate."""
+    """Shared dry-run/append gate. Invoke only after the exact retry gate."""
     from dream_procedural_palace import record_data
     record_data(event)
     as_of = utc_datetime(as_of)
@@ -508,7 +496,7 @@ def preflight_event(event, *, projection, evidence_reader: EvidenceReader,
                 if prior.event_id in adverse or (isinstance(prior.payload, ReviewPayload) and
                         any(d.evidence_id in adverse for d in prior.payload.dispositions)):
                     grounded(event_evidence(prior), packet.validated_at)
-    else:
+    elif isinstance(payload, OutcomePayload):
         if payload.repository != repository:
             raise ValueError("outcome repository mismatch")
         resolved = grounded(payload.evidence, event.recorded_at)
@@ -583,28 +571,28 @@ def _capacity(report, pending, pending_bytes):
         "bytes_until_warning": max(0, bytes_warning - size)}
 
 
-def inspect_published_sources(palace: str, wing: str) -> dict:
+def inspect_published_sources(palace: str, wing: str, *, events=None) -> dict:
     """Strict read-only coverage/integrity report for backup staging and health.
 
     No host path, writer, acquisition or migration. Invalid storage envelopes
     raise; reference-level failures are explicit, never a successful empty scan.
     All retained source bodies (including orphans) are integrity-checked.
     """
-    from dream_procedural_palace import nonmutating_read, read_events
+    from dream_procedural_palace import _history
     from dream_procedural_sources import verify_source_records
-    with nonmutating_read(palace):
-        reader = EvidenceReader(palace, wing)
+    reader = EvidenceReader(palace, wing)
+    try:
+        verify_source_records(reader.sources)
+    except ValueError as exc:
+        raise SourceInvalid(str(exc)) from exc
+    if events is None:
         try:
-            verify_source_records(reader.sources)
-        except ValueError as exc:
-            raise SourceInvalid(str(exc)) from exc
-        try:
-            events = read_events(palace, wing)
+            events = _history(palace, wing).retained
         except ValueError as exc:
             raise RuntimeError(f"procedural storage integrity: {exc}") from exc
-        report = _source_report(events, reader)
-        _capacity(report, 0, 0)
-        return {"status": "blocked" if report["failed"] else "ok", **report}
+    report = _source_report(events, reader)
+    _capacity(report, 0, 0)
+    return {"status": "blocked" if report["failed"] else "ok", **report}
 
 
 def capture_retained_sources(palace: str, wing: str, *, session_store: str,
@@ -615,41 +603,40 @@ def capture_retained_sources(palace: str, wing: str, *, session_store: str,
     can leave protected source records; the next invocation resumes by key.
     Events and references are never rewritten.
     """
-    from contextlib import nullcontext
-    from dream_procedural_palace import read_events, revalidate_sources
+    from dream_procedural_palace import _history, revalidate_sources
     from dream_procedural_sources import source_record_data, read_source_records
-    with dream_palace.palace_mutation_lock(palace) if writer is not None else nullcontext():
-        events = read_events(palace, wing)
-        reader = AdmissionReader(palace, wing, session_store)
-        report = _source_report(events, reader)
-        pending_bytes = 0
-        for source in reader.originals.values():
-            try:
-                body, metadata = source_record_data(source, captured_at=as_of, captured_by="capture-sources")
-                pending_bytes += len(f"{body}\n\n<!--dreaming-meta: {canonical_json(metadata)}-->".encode("utf-8"))
-            except ValueError as exc:
-                report["failures"].append({"source_id": source.reference.source_id,
-                                           "code": "source_size", "error": str(exc)})
-        projection = project_rules(events, as_of=as_of, policy=Policy())
-        if projection.errors:
-            raise ValueError("invalid current projection")
-        if not report["failures"]:
-            _, diagnostics = revalidate_sources(projection, evidence_reader=reader, as_of=as_of)
-            report["failures"].extend(f for failures in diagnostics.values() for f in failures)
-        pending = len(reader.originals)
-        _capacity(report, pending, pending_bytes)
-        report.update(status="blocked" if report["failures"] else "dry_run",
-            already_captured=len(reader.verified_captured_keys), pending=pending, captured=0,
-            pending_encoded_bytes=pending_bytes, failed=len(report["failures"]))
-        if report["failed"] or writer is None:
-            return report
-        warnings = reader.persist(writer=writer, at=as_of, actor="capture-sources")
-        fresh = EvidenceReader(palace, wing)
-        verified = _source_report(events, fresh)
-        if verified["failed"]:
-            raise RuntimeError(f"capture readback failed: {verified['failures']}")
-        after = read_source_records(palace, wing)
-        report.update(status="complete", captured=pending, pending=0,
-                      record_count=after.record_count, encoded_bytes=after.encoded_bytes,
-                      warnings=sorted(set(report["warnings"]) | set(warnings)))
+    store = store_for(palace, writer)
+    history = _history(store, wing)
+    reader = AdmissionReader(store, wing, session_store)
+    report = _source_report(history.retained, reader)
+    pending_bytes = 0
+    for source in reader.originals.values():
+        try:
+            body, metadata = source_record_data(source, captured_at=as_of, captured_by="capture-sources")
+            pending_bytes += len(f"{body}\n\n<!--dreaming-meta: {canonical_json(metadata)}-->".encode("utf-8"))
+        except ValueError as exc:
+            report["failures"].append({"source_id": source.reference.source_id,
+                                       "code": "source_size", "error": str(exc)})
+    projection = project_rules(history.events, as_of=as_of, policy=Policy())
+    if projection.errors:
+        raise ValueError("invalid current projection")
+    if not report["failures"]:
+        _, diagnostics = revalidate_sources(projection, evidence_reader=reader, as_of=as_of)
+        report["failures"].extend(f for failures in diagnostics.values() for f in failures)
+    pending = len(reader.originals)
+    _capacity(report, pending, pending_bytes)
+    report.update(status="blocked" if report["failures"] else "dry_run",
+        already_captured=len(reader.verified_captured_keys), pending=pending, captured=0,
+        pending_encoded_bytes=pending_bytes, failed=len(report["failures"]))
+    if report["failed"] or writer is None:
         return report
+    warnings = reader.persist(writer=store, at=as_of, actor="capture-sources")
+    fresh = EvidenceReader(store, wing)
+    verified = _source_report(history.retained, fresh)
+    if verified["failed"]:
+        raise RuntimeError(f"capture readback failed: {verified['failures']}")
+    after = read_source_records(store, wing)
+    report.update(status="complete", captured=pending, pending=0,
+                  record_count=after.record_count, encoded_bytes=after.encoded_bytes,
+                  warnings=sorted(set(report["warnings"]) | set(warnings)))
+    return report

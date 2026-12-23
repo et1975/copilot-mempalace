@@ -1,5 +1,6 @@
 """Sanctioned-handler boundary, readback, evidence protection and POSIX races."""
 from copy import deepcopy
+from dataclasses import replace
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 import errno
@@ -19,12 +20,86 @@ from unittest.mock import patch
 import dream_adopt
 import dream_harvest
 import dream_palace
+import dream_hub
+import pytest
+from fake_hub import fake_hub, CollectionHub, installed_hub
 from dream_metadata import canonical_json, content_hash
 from dream_procedural import parse_event, project_rules, Policy
 from test_dream_procedural import NOW, event_data, evidence, resign, stamp
 
 SESSION = "11111111-1111-4111-8111-111111111111"
 SOURCE_TEXT = f"SESSION_ID: {SESSION}\nOBSERVED_AT: {stamp()}\nobserved result"
+
+
+def test_live_protected_ids_raise_without_hub(fake_hub):
+    from dream_procedural_palace import ProtectionUnavailable, live_protected_drawer_ids
+    from dream_procedural_store import HubStore
+    fake_hub.responses["mempalace_list_drawers"].append(dream_hub.HubResult(False, None, False))
+    with pytest.raises(ProtectionUnavailable):
+        live_protected_drawer_ids(HubStore(fake_hub))
+
+
+@pytest.mark.parametrize("room", ["procedural-drafts", "procedural-receipts", "procedural-sources"],
+                         ids=["drafts_room_protected_from_merge", "legacy_receipts_room_still_protected", "sources"])
+def test_protected_rooms_even_with_invalid_body(fake_hub, room):
+    from dream_procedural_palace import exclude_protected_drawers
+    from dream_procedural_store import HubStore
+    fake_hub.seed("held", "corrupt", wing="other", room=room)
+    assert exclude_protected_drawers(HubStore(fake_hub), [{"id": "held"}, {"id": "keep"}]) == [{"id": "keep"}]
+
+
+@pytest.mark.parametrize("command", ["status", "guidance"])
+def test_no_inprocess_collection_open_chroma_backend_via_hub(fake_hub, monkeypatch, tmp_path, capsys, command):
+    import dream_procedure
+    monkeypatch.setattr(dream_hub, "hub_call", lambda tool, args, **kw: fake_hub(tool, args))
+    monkeypatch.setattr("mempalace.palace.get_collection", lambda *a, **kw: pytest.fail("local collection"))
+    args = [command, "--palace", str(tmp_path), "--wing", "w", "--repository", "owner/repo"]
+    if command == "guidance":
+        args += ["--task", "check assumptions"]
+    assert dream_procedure.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == ("ok" if command == "status" else "no_rules")
+    assert any(tool == "mempalace_list_drawers" for tool, _ in fake_hub.calls)
+
+
+def test_injected_store_owns_original_capture_admission_and_status(fake_hub, tmp_path, monkeypatch):
+    from dream_procedural_store import HubStore
+    from dream_procedural_palace import append_event, procedural_status, live_protected_drawer_ids
+    from test_procedural_verdicts import verdict_data
+    store = HubStore(fake_hub)
+    monkeypatch.setattr(dream_hub, "hub_call", lambda *a, **kw: pytest.fail("wrong hub"))
+    for ref in source_refs():
+        fake_hub.seed(ref["source_id"], ref["quote"], wing="w", room="diary")
+    fake_hub.seed("original", "origin", wing="other", room="notes")
+    append_event(store, "w", proposal(), session_store=seed_sessions(tmp_path), clock=lambda: NOW)
+    append_event(store, "w", parse_event(verdict_data("needs_review")), clock=lambda: NOW)
+    status = procedural_status(store, "w", "owner/repo", as_of=NOW)
+    assert status["capture_coverage"]["resolved_reference_count"] == 3
+    assert status["needs_review"] == [proposal().rule_id]
+    assert {"original", "source", "source-1", "source-2"} <= live_protected_drawer_ids(store)
+
+
+def test_untrusted_event_author_cannot_replay_as_committed(fake_hub, tmp_path, monkeypatch, capsys):
+    from dream_procedural import event_to_data
+    from dream_procedure import main
+    data = canonical_json(event_to_data(proposal()))
+    fake_hub.seed("untrusted", data, wing="w", added_by="ordinary")
+    monkeypatch.setattr(dream_hub, "hub_call", lambda tool, args, **kw: fake_hub(tool, args))
+    artifact = tmp_path / "event.json"
+    artifact.write_text(data)
+    assert main(["propose", "--input", str(artifact), "--wing", "w", "--palace", str(tmp_path)]) == 1
+    assert "author" in json.loads(capsys.readouterr().out)["error"]
+    assert all(tool != "mempalace_add_drawer" for tool, _ in fake_hub.calls)
+
+
+def test_protection_detects_new_event_during_evidence_enumeration(fake_hub):
+    from dream_procedural import event_to_data
+    from dream_procedural_palace import ProtectionUnavailable, live_protected_drawer_ids
+    from dream_procedural_store import HubStore
+    fake_hub.seed("first", canonical_json(event_to_data(proposal())), added_by="dream-procedure")
+    fake_hub.responses["mempalace_get_drawers"].append(
+        lambda hub, _: hub.seed("late", canonical_json(event_to_data(proposal(2))), added_by="dream-procedure"))
+    with pytest.raises(ProtectionUnavailable):
+        live_protected_drawer_ids(HubStore(fake_hub))
 
 
 def source_refs():
@@ -54,21 +129,22 @@ def review_event(number=2, **changes):
 
 
 @contextmanager
-def installed_palace(path):
+def installed_palace(path, *, backend="sqlite_exact"):
     """Isolate installed MCP config, audit log and lease files, not storage I/O."""
     from chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2 import ONNXMiniLM_L6_V2
-    cache = Path(ONNXMiniLM_L6_V2.DOWNLOAD_PATH).resolve()
+    cache = Path(os.environ["DREAMING_TEST_MODEL_CACHE"]).resolve()
     required = ("config.json", "model.onnx", "special_tokens_map.json",
                 "tokenizer_config.json", "tokenizer.json", "vocab.txt")
     if not all((cache / "onnx" / name).is_file() for name in required):
         raise RuntimeError("integration requires the already installed MiniLM cache; no downloads")
     with tempfile.TemporaryDirectory(dir=os.environ["DREAMING_TEST_TMPDIR"]) as home, \
          patch.dict(os.environ, {"HOME": home, "MEMPALACE_PALACE_PATH": path,
-                    "MEMPALACE_BACKEND": "sqlite_exact", "MEMPALACE_BACKEND_EXPLICIT": "sqlite_exact",
+                    "MEMPALACE_BACKEND": backend, "MEMPALACE_BACKEND_EXPLICIT": backend,
                     "MEMPALACE_EMBEDDING_MODEL": "minilm", "MEMPALACE_MCP_READ_ONLY": "0",
                     "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
                     "ANONYMIZED_TELEMETRY": "False"}), \
          patch.object(sys, "argv", ["dreaming-integration"]), \
+         patch.object(ONNXMiniLM_L6_V2, "DOWNLOAD_PATH", cache), \
          patch.object(ONNXMiniLM_L6_V2, "_download", side_effect=AssertionError("model download")):
         child_cache = Path(home, ".cache/chroma/onnx_models/all-MiniLM-L6-v2")
         child_cache.parent.mkdir(parents=True)
@@ -86,7 +162,8 @@ def installed_palace(path):
              patch.object(mcp_server, "_READ_ONLY", False), \
              patch.object(wal, "_WAL_FILE", Path(home, ".mempalace/wal/write_log.jsonl")):
             try:
-                yield mcp_server
+                with installed_hub(path, mcp_server):
+                    yield mcp_server
             finally:
                 mcp_server._release_mcp_writer_lock()
                 mcp_server._discard_mcp_storage_handles()
@@ -105,7 +182,8 @@ def matches(meta, where):
         return all(matches(meta, clause) for clause in where["$and"])
     if "$or" in where:
         return any(matches(meta, clause) for clause in where["$or"])
-    return all(meta.get(key) == value for key, value in where.items())
+    return all(meta.get(key) in value["$in"] if isinstance(value, dict) else meta.get(key) == value
+               for key, value in where.items())
 
 
 class DrawerCollection:
@@ -113,10 +191,21 @@ class DrawerCollection:
     def __init__(self, rows=None):
         self.rows = rows if rows is not None else {}
 
+    def search(self, *, wing, query, limit, room=None):
+        if hasattr(self, "query"):
+            result = self.query(where={"$and": [{"wing": wing}, {"room": room}]},
+                                n_results=limit, query_texts=[query])
+            return {"results": [{"drawer_id": key, **meta}
+                                for key, meta in zip(result["ids"][0], result["metadatas"][0])
+                                if room is None or meta["room"] == room]}
+        return {"results": [{"drawer_id": key, **row["metadata"]} for key, row in self.rows.items()
+                            if row["metadata"].get("wing") == wing and (
+                                room is None or row["metadata"].get("room") == room)][:limit]}
+
     def get(self, *, ids=None, where=None, include=None, limit=None, offset=0):
-        rows = [deepcopy(row) for key, row in sorted(self.rows.items())
-                if (ids is None or key in ids) and matches(row["metadata"], where)]
-        rows = rows[offset:None if limit is None else offset + limit]
+        selected = self.rows.items() if ids is None else ((key, self.rows[key]) for key in ids if key in self.rows)
+        rows = [row for key, row in sorted(selected) if matches(row["metadata"], where)]
+        rows = deepcopy(rows[offset:None if limit is None else offset + limit])
         return {"ids": [r["id"] for r in rows], "documents": [r["text"] for r in rows],
                 "metadatas": [r["metadata"] for r in rows],
                 "embeddings": [r.get("embedding", [1.0, 0.0]) for r in rows]}
@@ -150,14 +239,20 @@ def sanctioned_writer(path, collection, *, native=False, chunk_size=100000):
     writer.palace_path = path
     writer.mutation = lambda *args: nullcontext()
     if native:
-        def add(wing, room, content, added_by, metadata):
+        def add(wing, room, content, added_by, metadata=None):
+            if metadata is None and "\n\n<!--dreaming-meta: " in content:
+                metadata = json.loads(content.rsplit("\n\n<!--dreaming-meta: ", 1)[1][:-3])
             return collection.add(wing, room, content, added_by, metadata, chunk_size)
     else:
         def add(wing, room, content, added_by):
             return collection.add(wing, room, content, added_by, chunk_size=chunk_size)
     writer._tools = {"mempalace_add_drawer": {"handler": add},
                      "mempalace_delete_drawer": {"handler": collection.delete}}
-    return writer
+    return CollectionHub(path, collection, writer)
+
+
+def hub_patch(path, collection):
+    return patch.object(dream_hub, "hub_call", sanctioned_writer(path, collection).dispatch)
 
 
 def seed_source(collection):
@@ -176,8 +271,7 @@ class StorageTests(unittest.TestCase):
         store_patch = patch.dict(os.environ, {"COPILOT_SESSION_STORE": seed_sessions(self.path)})
         store_patch.start()
         self.addCleanup(store_patch.stop)
-        self.reader_patch = patch.object(dream_palace, "procedural_collection",
-                                         return_value=self.collection, create=True)
+        self.reader_patch = hub_patch(self.path, self.collection)
         self.reader_patch.start()
         self.addCleanup(self.reader_patch.stop)
         legacy = patch.object(dream_palace, "protection_collection", return_value=self.collection)
@@ -198,7 +292,8 @@ class StorageTests(unittest.TestCase):
                 result = self.append(native=native, chunk_size=173)
                 self.assertEqual(result.status, "appended")
                 self.assertGreater(len(result.drawer_ids), 1)
-                self.assertEqual(read_events(self.path, "w"), [proposal()])
+                self.assertEqual(read_events(self.path, "w"), [
+                    replace(proposal(), drawer_id=self.collection.rows[result.drawer_ids[0]]["metadata"]["parent_drawer_id"])])
                 rows = [row for row in self.collection.rows.values()
                         if row["metadata"]["room"] == "procedural"]
                 self.assertTrue(all(r["metadata"]["added_by"] == "dream-procedure" for r in rows))
@@ -268,7 +363,7 @@ class StorageTests(unittest.TestCase):
         from dream_procedural_palace import append_event
         writer = sanctioned_writer(self.path, self.collection)
         writer._tools["mempalace_add_drawer"]["handler"] = lambda **kw: {"success": True}
-        with self.assertRaisesRegex(RuntimeError, "readback"):
+        with self.assertRaisesRegex(ValueError, "invalid append reply"):
             append_event(self.path, "w", proposal(), writer=writer)
 
     def test_drift_generated_source_or_missing_source_rejected_before_append(self):
@@ -310,11 +405,32 @@ class StorageTests(unittest.TestCase):
         before = deepcopy(self.collection.rows)
         with patch.object(dream_palace, "MempalaceWriter", side_effect=AssertionError("writer")), \
              patch.object(dream_palace, "ensure_firewall_schema", side_effect=AssertionError("schema")):
-            self.assertEqual(len(read_events(self.path, "w")), 2)
+            from dream_procedural_palace import _history
+            history = _history(self.path, "w")
+            self.assertEqual(len(history.retained), 2)
+            self.assertEqual(len(history.duplicate_create), 1)
+            self.assertEqual(len(read_events(self.path, "w")), 1)
         self.assertEqual(before, self.collection.rows)
         self.collection.add("w", "procedural", "unrecognized legacy record")
         with self.assertRaises(ValueError):
             read_events(self.path, "w")
+
+    def test_status_reports_retained_duplicate_and_scoped_dream_review(self):
+        from dream_procedural_palace import procedural_status, live_protected_drawer_ids, read_events
+        from test_procedural_verdicts import proposal_data, verdict_data
+        first = self.append()
+        second = self.append(proposal(2))
+        self.append(parse_event(verdict_data("needs_review", number=4)))
+        pending = self.append(parse_event(proposal_data()))
+        status = procedural_status(self.path, "w", "owner/repo", as_of=NOW)
+        self.assertEqual(status["needs_review"], [proposal().rule_id])
+        self.assertEqual(status["duplicate_create"], [max(first.drawer_ids[0], second.drawer_ids[0])])
+        self.assertEqual(status["capture_coverage"]["event_count"], 4)
+        self.assertEqual(status["rule_counts"]["total"], 1)
+        self.assertTrue(set(first.drawer_ids + second.drawer_ids) <= live_protected_drawer_ids(self.path))
+        self.assertEqual(procedural_status(self.path, "w", "else/repo", as_of=NOW)["needs_review"], [])
+        request, = [e for e in read_events(self.path, "w") if e.event_kind == "dream_proposal"]
+        self.assertEqual(request.drawer_id, pending.drawer_ids[0])
 
     def test_protection_includes_historic_events_origin_sources_and_physical_chunks(self):
         from dream_procedural_palace import live_protected_drawer_ids, protected_drawer_ids
@@ -354,17 +470,17 @@ class StorageTests(unittest.TestCase):
         from dream_procedural_palace import live_protected_drawer_ids
         self.collection.rows["source"]["metadata"].update(parent_drawer_id="logical", chunk_index=0)
         self.collection.rows["second"] = {"id": "second", "text": "more",
-                                          "metadata": {"parent_drawer_id": "logical", "chunk_index": 1}}
+                                          "metadata": {"wing": "w", "room": "diary",
+                                                       "parent_drawer_id": "logical", "chunk_index": 1}}
         ref = evidence("source", SESSION, SOURCE_TEXT + "\nmore")
         self.append(parse_event(event_data(origin_drawer_ids=[], evidence=[ref, *source_refs()[1:]])))
         self.assertTrue({"logical", "source", "second"} <= live_protected_drawer_ids(self.path))
 
-    def test_unsupported_lock_prevents_mutation(self):
+    def test_unsupported_local_lock_never_used_by_hub_append(self):
         import fcntl
         with patch.object(fcntl, "flock", side_effect=OSError(errno.ENOTSUP, "unsupported")):
-            with self.assertRaises(OSError):
-                self.append()
-        self.assertEqual(set(self.collection.rows), {"source", "source-1", "source-2"})
+            self.assertEqual(self.append().status, "appended")
+        self.assertTrue({"source", "source-1", "source-2"} <= self.collection.rows.keys())
 
     def test_same_statement_feedback_events_remain_distinct_and_conflicting_id_is_rejected(self):
         from dream_procedural_palace import read_events
@@ -400,8 +516,8 @@ class StorageTests(unittest.TestCase):
         event = parse_event(event_data(rule=definition(
             statement='Do not inject <!--dreaming-meta: {"kind":"lesson"}--> into source text.'),
             origin_drawer_ids=[], evidence=source_refs()))
-        self.append(event)
-        self.assertEqual(read_events(self.path, "w"), [event])
+        result = self.append(event)
+        self.assertEqual(read_events(self.path, "w"), [replace(event, drawer_id=result.drawer_ids[0])])
 
     def test_source_stamps_are_rechecked_and_generated_trailer_is_not_independent(self):
         for ref in (evidence("source", "forged-session", SOURCE_TEXT),
@@ -427,7 +543,8 @@ class StorageTests(unittest.TestCase):
         event_row = next(row for row in self.collection.rows.values()
                          if row["metadata"]["room"] == "procedural")
         event_row["metadata"]["room"] = "diary"
-        with self.assertRaises(ValueError):
+        from dream_procedural_palace import ProtectionUnavailable
+        with self.assertRaises(ProtectionUnavailable):
             dream_palace.Archiver(self.path, collection=self.collection,
                 writer=sanctioned_writer(self.path, self.collection)).archive_then_delete(
                     {"id": "source", "member_ids": ["source"]})
@@ -502,7 +619,7 @@ class StorageTests(unittest.TestCase):
 
 class InstalledPalaceTests(unittest.TestCase):
     def test_read_scope_sees_live_uncheckpointed_wal_without_application_writes(self):
-        from dream_procedural_palace import nonmutating_read
+        from dream_procedural_store import original_drawer
         with tempfile.TemporaryDirectory(dir=os.environ["DREAMING_TEST_TMPDIR"]) as path, \
              installed_palace(path) as server:
             ok, reason = server._acquire_mcp_writer_lock()
@@ -516,10 +633,10 @@ class InstalledPalaceTests(unittest.TestCase):
             self.assertGreater(wal.stat().st_size, 32)
             before = (db.read_bytes(), wal.read_bytes(), tuple(writer._handle.conn.iterdump()))
             owner = server._MCP_WRITER_LOCK_CM
-            with nonmutating_read(path):
+            with patch.object(dream_palace, "palace_mutation_lock", side_effect=AssertionError("local lock")):
                 reader = dream_palace.procedural_collection(path)
                 self.assertFalse(reader._handle.immutable)
-                self.assertEqual(dream_palace.load_source_drawer(
+                self.assertEqual(original_drawer(
                     path, result["drawer_id"])["text"], SOURCE_TEXT)
                 for sql in ("DELETE FROM documents", "CREATE TABLE forbidden(x)",
                             "CREATE TEMP TABLE forbidden_temp(x)"):
@@ -531,12 +648,10 @@ class InstalledPalaceTests(unittest.TestCase):
             self.assertFalse(writer._handle.closed)
             latest = server.tool_add_drawer("w", "diary", "committed after the first read")
             self.assertTrue(latest["success"], latest)
-            with nonmutating_read(path):
-                self.assertEqual(dream_palace.load_source_drawer(path, latest["drawer_id"])["text"],
-                                 "committed after the first read")
+            self.assertEqual(original_drawer(path, latest["drawer_id"])["text"],
+                             "committed after the first read")
 
     def test_read_scope_rejects_incomplete_wal_pair_even_after_clean_reader_cached(self):
-        from dream_procedural_palace import nonmutating_read
         from mempalace.palace import get_collection, get_backend_for_palace
         with tempfile.TemporaryDirectory(dir=os.environ["DREAMING_TEST_TMPDIR"]) as path, \
              installed_palace(path):
@@ -546,8 +661,7 @@ class InstalledPalaceTests(unittest.TestCase):
             wal = Path(path, "sqlite_exact.sqlite3-wal")
             wal.write_bytes(b"incomplete WAL fixture")
             with self.assertRaisesRegex(RuntimeError, "incomplete WAL"):
-                with nonmutating_read(path):
-                    dream_palace.procedural_collection(path)
+                dream_palace._check_read_sidecars(path)
             with self.assertRaisesRegex(RuntimeError, "incomplete WAL"):
                 dream_palace.procedural_collection(path)
             self.assertEqual(wal.read_bytes(), b"incomplete WAL fixture")
@@ -598,7 +712,7 @@ class InstalledPalaceTests(unittest.TestCase):
     def test_throwaway_palace_roundtrip_reopen_without_application_schema_growth(self):
         from dream_procedural_palace import append_event, read_events
         with tempfile.TemporaryDirectory(dir=os.environ["DREAMING_TEST_TMPDIR"]) as path, \
-             installed_palace(path):
+             installed_palace(path) as server:
             from mempalace.palace import get_collection, get_backend_for_palace
             get_collection(path, backend="sqlite_exact", create=True)
             def schema():
@@ -623,6 +737,7 @@ class InstalledPalaceTests(unittest.TestCase):
             self.assertEqual(len(events), 3)
             self.assertEqual(schema(), before_schema)
             backend = get_backend_for_palace(path)
+            server._discard_mcp_storage_handles()
             backend.close_palace(path)
             before_files = {p.name: p.read_bytes() for p in Path(path).iterdir()
                             if p.is_file() and not p.name.endswith("-shm")}
@@ -641,7 +756,7 @@ def _race_worker(path, rows, action, ready, release, queue, first):
     collection = DrawerCollection(rows)
     writer = sanctioned_writer(path, collection)
     try:
-        with patch.object(dream_palace, "procedural_collection", return_value=collection), \
+        with hub_patch(path, collection), \
              patch.object(dream_palace, "protection_collection", return_value=collection):
             if first:
                 with dream_palace.palace_mutation_lock(path):
@@ -725,7 +840,7 @@ class ProcessLockTests(unittest.TestCase):
                         results = dict([queue.get(timeout=2), queue.get(timeout=2)])
                         self.assertEqual(results[first], "committed")
                         self.assertNotEqual(results[other], "committed")
-                        with patch.object(dream_palace, "procedural_collection", return_value=collection):
+                        with hub_patch(path, collection):
                             events = read_events(path, "w")
                         self.assertEqual(len(events), 1 if first == "append" else 0)
                         self.assertEqual("source" in rows, first == "append")

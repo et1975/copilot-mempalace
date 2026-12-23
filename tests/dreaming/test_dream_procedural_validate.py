@@ -14,7 +14,7 @@ from uuid import UUID
 import dream_palace
 from dream_procedural import Policy, event_to_data, parse_event, project_rules
 from test_dream_procedural import NOW, definition, event_data, evidence, sha, stamp
-from test_dream_procedural_palace import DrawerCollection
+from test_dream_procedural_palace import DrawerCollection, hub_patch
 
 
 class GroundedFixture(unittest.TestCase):
@@ -42,9 +42,16 @@ class GroundedFixture(unittest.TestCase):
                 self.collection.rows[source] = {"id": source, "text": text,
                     "metadata": {"wing": "w", "room": "diary", "repository": "owner/repo"}}
                 self.refs.append(evidence(source, session, text))
-        self.storage_patch = patch.object(dream_palace, "procedural_collection", return_value=self.collection)
+        self.storage_patch = hub_patch(self.path, self.collection)
         self.storage_patch.start()
         self.addCleanup(self.storage_patch.stop)
+        from dream_procedural_palace import local_embedder
+        from types import SimpleNamespace
+        def embedder():
+            if hasattr(self.collection, "embedding_function"):
+                return SimpleNamespace(_forward=self.collection.embedding_function)
+            return local_embedder()
+        self.enterContext(patch("dream_procedural_palace.local_embedder", side_effect=embedder))
         p = patch.dict(os.environ, {"COPILOT_SESSION_STORE": self.store})
         p.start()
         self.addCleanup(p.stop)

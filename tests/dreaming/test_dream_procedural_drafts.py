@@ -132,7 +132,7 @@ class StatusTests(DraftFixture):
         self.assertEqual((code, result["kind"]), (1, "storage_integrity"))
 
     def test_unavailable_storage_never_returns_empty_health(self):
-        with patch.object(dream_palace, "procedural_collection", side_effect=sqlite3.DatabaseError("unavailable")):
+        with patch("dream_hub.hub_call", side_effect=OSError("unavailable")):
             code, result, _ = self.run_command("status")
         self.assertEqual((code, result["kind"]), (1, "storage_integrity"))
         self.assertNotIn("readiness", result)
@@ -352,7 +352,7 @@ class DraftTests(DraftFixture):
         self.assertIn("ambiguous_original_task_turn", result["missing_requirements"])
 
     def test_explicit_store_draft_still_refuses_unavailable_palace(self):
-        with patch.object(dream_palace, "procedural_collection", side_effect=RuntimeError("unavailable")):
+        with patch("dream_hub.hub_call", side_effect=RuntimeError("unavailable")):
             code, result, _ = self.draft()
         self.assertEqual((code, result["kind"]), (1, "storage_integrity"))
         self.assertFalse(Path(self.tmp.name, "draft.json").exists())
@@ -506,7 +506,8 @@ class InstalledDraftTests(DraftFixture):
                 text=True, capture_output=True, timeout=90)
             self.assertEqual(health.returncode, 0, health.stdout + health.stderr)
             self.assertEqual(json.loads(health.stdout)["readiness"], "ready")
-            self.assertEqual(set(read_events(self.path, "w")), set(events))
+            self.assertCountEqual([event_to_data(e) for e in read_events(self.path, "w")],
+                                  [event_to_data(e) for e in events])
             self.assertEqual(tuple(col._handle.conn.iterdump()), before_sql)
             self.assertEqual({p.name: p.read_bytes() for p in Path(self.path).iterdir()
                               if p.is_file() and not p.name.endswith("-shm")}, before_files)

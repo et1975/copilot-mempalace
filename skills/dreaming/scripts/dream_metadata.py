@@ -150,7 +150,7 @@ def is_generated_observation(drawer: dict) -> bool:
             or metadata.get("generated_from") in GENERATED_KINDS
             or metadata.get("added_by") in {"dream-procedure", "dream-reflect", "dream-procedure-source",
                                            "dream-procedure-receipt"}
-            or metadata.get("room") in {"procedural-sources", "procedural-receipts"}
+            or metadata.get("room") in {"procedural", "procedural-sources", "procedural-receipts", "procedural-drafts"}
             or bool(metadata.get("generated_summary"))
             or generated_transport_kind(drawer.get("text", "")) is not None)
 
@@ -158,7 +158,7 @@ def is_generated_observation(drawer: dict) -> bool:
 def is_procedural_record(drawer: dict) -> bool:
     metadata = decode_dream_metadata(drawer)
     return (metadata.get("kind") in {"procedural_event", "procedural_source"}
-            or metadata.get("room") in {"procedural", "procedural-sources"}
+            or metadata.get("room") in {"procedural", "procedural-sources", "procedural-drafts"}
             or is_receipt_record_metadata(metadata))
 
 

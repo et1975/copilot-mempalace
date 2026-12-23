@@ -1329,12 +1329,13 @@ class CoreCliTests(unittest.TestCase):
         events += [parse_event(event_data("outcome", 10 + i, at=now,
             source_session_id=ref["session_id"], evidence=[ref])) for i, ref in enumerate(fixture.refs)]
         cache = os.environ["DREAMING_TEST_MODEL_CACHE"]
-        with patch.object(ONNXMiniLM_L6_V2, "DOWNLOAD_PATH", cache), installed_palace(fixture.path):
+        self.enterContext(installed_palace(fixture.path))
+        with patch.object(ONNXMiniLM_L6_V2, "DOWNLOAD_PATH", cache):
             writer = dream_palace.MempalaceWriter()
             with writer.mutation():
                 writer.add_drawer("w", "diary", "Disposable palace initialization.")
                 for event in events:
-                    append_event(fixture.path, "w", event, writer=writer,
+                    append_event(fixture.path, "w", event,
                                  session_store=fixture.store, clock=lambda: now)
         before = {p.name: p.read_bytes() for p in adapter.palace.iterdir()
                   if p.is_file() and not p.name.endswith("-shm")}
@@ -1348,6 +1349,7 @@ class CoreCliTests(unittest.TestCase):
         adapter.settings["repositories"][0].update(wing="w", session_store=str(source))
         adapter.write_config()
         adapter.env.update(
+            HOME=os.environ["HOME"],
             MEMPALACE_BACKEND="sqlite_exact", MEMPALACE_BACKEND_EXPLICIT="sqlite_exact",
             MEMPALACE_PALACE_PATH=str(adapter.palace), MEMPALACE_MCP_READ_ONLY="1",
             HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", ANONYMIZED_TELEMETRY="False")

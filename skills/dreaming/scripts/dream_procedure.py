@@ -3,20 +3,20 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import redirect_stdout, nullcontext
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import sys
 
-import dream_palace
+from dream_procedural_store import StorageIntegrity, store_for
 from dream_metadata import canonical_json, content_hash, strict_json
 from dream_procedural import (
     Policy, ProposalPayload, canonical_rule_id, event_to_data, parse_definition, parse_event,
     project_rules, to_data,
 )
-from dream_procedural_palace import _scope_check, append_event, read_events
+from dream_procedural_palace import _history, _scope_check, append_event, read_events
 from dream_procedural_validate import (
     AdmissionReader, EvidenceReader, EvidenceUnavailable, SourceInvalid, ValidationLimits,
     build_validation_packet, capture_retained_sources, preflight_event,
@@ -217,7 +217,7 @@ def _execute(args):
         target = _artifact_path(args.out, palace)
         receipt = read_receipt(args.input, args.repository)
         # No host default, source capture, publication or lifecycle mutation.
-        dream_palace.procedural_collection(palace)
+        store_for(palace).list_room(args.wing, "procedural")
         result = build_draft(receipt, repository=args.repository,
                              session_store=args.session_store, as_of=as_of,
                              evidence_reader=EvidenceReader(palace, args.wing))
@@ -231,13 +231,8 @@ def _execute(args):
             return report
         if report["pending"] == 0:
             return {**report, "status": "complete"}
-        dream_palace.bind_palace(palace)
-        from dream_procedural_palace import local_embedder
-        local_embedder()
-        writer = dream_palace.MempalaceWriter()
-        with writer.mutation():
-            return capture_retained_sources(palace, args.wing, session_store=args.session_store,
-                                             as_of=now_utc(), writer=writer)
+        return capture_retained_sources(palace, args.wing, session_store=args.session_store,
+                                         as_of=now_utc(), writer=store_for(palace))
     event = None
     if args.command in {"propose", "review", "outcome"}:
         if bool(args.prepare) != bool(args.out):
@@ -251,20 +246,21 @@ def _execute(args):
         if event.event_kind != expected:
             raise RequestError("artifact event_kind does not match command")
     try:
-        events = read_events(palace, args.wing)
+        history = _history(palace, args.wing)
+        events = history.events
         projection = project_rules(events, as_of=as_of, policy=Policy())
     except ValueError as exc:
         raise RuntimeError(f"procedural storage integrity: {exc}") from exc
     if projection.errors:
         raise RuntimeError(f"procedural projection integrity: {to_data(projection.errors)}")
     if event is not None:
-        _scope_check(event, events)
-        prior = [e for e in events if e.event_id == event.event_id]
+        prior = [e for e in history.retained if e.event_id == event.event_id]
         if prior:
             if any(e.digest != event.digest for e in prior):
                 raise RuntimeError("event ID already has a different digest")
             return {"status": "already_exists", "event_id": event.event_id,
                     "projection": to_data(projection)}
+        _scope_check(event, events)
         if args.prepare or args.dry_run:
             preflight_event(event, projection=projection, evidence_reader=reader, as_of=as_of)
             reader.preflight_captures(at=as_of, actor=event.session_id)
@@ -273,13 +269,7 @@ def _execute(args):
             return {"status": "prepared", "event_id": event.event_id, "out": args.out}
         if args.dry_run:
             return {"status": "dry_run", "event_id": event.event_id, "projection": to_data(projection)}
-        dream_palace.bind_palace(palace)
-        from dream_procedural_palace import local_embedder
-        local_embedder()
-        writer = dream_palace.MempalaceWriter()
-        with writer.mutation():
-            result = append_event(palace, args.wing, event, writer=writer,
-                                  clock=now_utc, session_store=args.session_store)
+        result = append_event(palace, args.wing, event, clock=now_utc, session_store=args.session_store)
         return to_data(result)
     state = next((s for s in projection.rules if s.rule_id == getattr(args, "rule_id", None)), None)
     if args.command == "validate":
@@ -304,7 +294,7 @@ def _execute(args):
     if args.command == "explain":
         return explain_rule(projection, args.rule_id, as_of=as_of, source_diagnostics=diagnostics)
     result = get_task_guidance(projection, task=args.task, repository=repository,
-        embedder=lambda texts: embed_texts(dream_palace.procedural_collection(palace), texts),
+        embedder=lambda texts: embed_texts(None, texts),
         limits=GuidanceLimits(args.max_items, args.max_chars, max_bytes=args.max_bytes), as_of=as_of,
         include_candidates=args.include_candidates)
     return result.data
@@ -391,13 +381,8 @@ def _receipts(args, palace, as_of):
 def main(argv=None) -> int:
     try:
         args = _parser().parse_args(argv)
-        from dream_procedural_palace import nonmutating_read
-        read_only = args.command in {"validate", "guidance", "explain", "status", "impact", "draft", "feedback-prepare",
-                                     "feedback-adjudicate",
-                                     "task-guidance", "use-check", "receipt-get", "delivery-status"} or \
-            getattr(args, "dry_run", False) or getattr(args, "prepare", False)
         # Imported handlers/models may print; keep the command's stdout strictly JSON.
-        with redirect_stdout(sys.stderr), (nonmutating_read(args.palace) if read_only else nullcontext()):
+        with redirect_stdout(sys.stderr):
             result = _execute(args)
         for warning in result.get("warnings", ()):
             print(warning, file=sys.stderr)
@@ -407,6 +392,11 @@ def main(argv=None) -> int:
         print(canonical_json({"status": "error", "kind": "evidence_integrity",
                               "code": exc.code, "error": str(exc)}))
         print(f"evidence_integrity: {exc}", file=sys.stderr)
+        return 1
+    except StorageIntegrity as exc:
+        print(canonical_json({"status": "error", "kind": "storage_integrity",
+                              "code": "storage_integrity", "error": str(exc)}))
+        print(str(exc), file=sys.stderr)
         return 1
     except (ValueError, TypeError) as exc:
         print(canonical_json({"status": "error", "kind": "invalid_request",

@@ -17,7 +17,7 @@ from dream_metadata import canonical_json, content_hash, strict_json
 from dream_procedural import Policy, project_rules, repository_key, utc_datetime
 from dream_procedural_guidance import validate_guidance
 from dream_procedural_palace import (
-    GuidanceLimits, _wing, embed_texts, get_task_guidance, nonmutating_read,
+    GuidanceLimits, _wing, embed_texts, get_task_guidance,
     read_events, revalidate_sources,
 )
 
@@ -279,20 +279,18 @@ def preflight_use(packet, current, witness, selected, refresh, now, *,
 
 def refresh_guidance(palace, context, now):
     """Fresh projection and source index per invocation, including unchanged tasks."""
-    import dream_palace
     from dream_procedural_validate import EvidenceReader
     validate_context(context)
-    with nonmutating_read(palace):
-        projection = project_rules(read_events(palace, context["wing"]), as_of=now, policy=Policy())
-        if projection.errors:
-            raise RuntimeError("procedural projection integrity failed")
-        projection, _ = revalidate_sources(
-            projection, evidence_reader=EvidenceReader(palace, context["wing"]),
-            as_of=now, repository=context["repository"])
-        result = get_task_guidance(projection,
-            task=canonical_json({"task": context["task"], "constraints": context["constraints"]}),
-            repository=context["repository"], as_of=now,
-            include_candidates=context["mode"] == "approved_candidate_trial",
-            limits=GuidanceLimits(max_bytes=8192),
-            embedder=lambda texts: embed_texts(dream_palace.procedural_collection(palace), texts))
-        return _guidance(result.data, context, now)
+    projection = project_rules(read_events(palace, context["wing"]), as_of=now, policy=Policy())
+    if projection.errors:
+        raise RuntimeError("procedural projection integrity failed")
+    projection, _ = revalidate_sources(
+        projection, evidence_reader=EvidenceReader(palace, context["wing"]),
+        as_of=now, repository=context["repository"])
+    result = get_task_guidance(projection,
+        task=canonical_json({"task": context["task"], "constraints": context["constraints"]}),
+        repository=context["repository"], as_of=now,
+        include_candidates=context["mode"] == "approved_candidate_trial",
+        limits=GuidanceLimits(max_bytes=8192),
+        embedder=lambda texts: embed_texts(None, texts))
+    return _guidance(result.data, context, now)

@@ -13,6 +13,7 @@ from uuid import UUID
 import pytest
 
 import dream_palace
+from fake_hub import fake_hub
 from dream_procedural import parse_event
 from receipt_fixtures import receipts
 from test_dream_procedural import NOW, event_data
@@ -187,15 +188,20 @@ def chroma_disposal_guard(tmp_path):
 
 
 @pytest.fixture
-def chroma_palace(tmp_path, chroma_disposal_guard):
+def chroma_palace(tmp_path, chroma_disposal_guard, fake_hub, monkeypatch):
     import chromadb
     from chromadb.config import Settings
     with chromadb.PersistentClient(path=str(tmp_path), settings=Settings(anonymized_telemetry=False)) as client:
         col = client.create_collection("mempalace_drawers", embedding_function=None)
+        monkeypatch.setattr(fake_hub.server, "_get_collection", lambda **kw: col)
+        monkeypatch.setattr(fake_hub.server, "_palace_known_wings", lambda: {"w", "foreign"})
+        monkeypatch.setattr("dream_hub.hub_call", lambda tool, args, **kw: fake_hub(tool, args))
         yield tmp_path, col
 
 
-def test_real_chroma_inventory_is_exact_diagnostic_only_and_reads_live_wal(chroma_palace):
+def test_real_chroma_inventory_reads_live_wal_and_rejects_invalid_history(chroma_palace):
+    from dream_procedural_impact import _inventory
+    from dream_procedural_store import store_for
     path, col = chroma_palace
     col.add(ids=["one", "two", "foreign", "ordinary"], embeddings=[[1., 0.]] * 4,
             documents=["part1", "part2", "foreign", "ordinary"],
@@ -204,7 +210,7 @@ def test_real_chroma_inventory_is_exact_diagnostic_only_and_reads_live_wal(chrom
                  "chunk_index": 0, "total_chunks": 2},
                 {"wing": "w", "room": "procedural", "parent_drawer_id": "parent",
                  "chunk_index": 1, "total_chunks": 2},
-                {"wing": "wing_w", "room": "procedural"},
+                {"wing": "foreign", "room": "procedural"},
                 {"wing": "w", "room": "lessons"},
             ])
     db = path / "chroma.sqlite3"
@@ -217,13 +223,13 @@ def test_real_chroma_inventory_is_exact_diagnostic_only_and_reads_live_wal(chrom
              patch.object(dream_palace, "MempalaceWriter", side_effect=AssertionError("writer")), \
              patch("chromadb.PersistentClient", side_effect=AssertionError("persistent client")), \
              patch("dream_procedural_palace.local_embedder", side_effect=AssertionError("embedder")):
+            inventory = _inventory(store_for(path), "w")
             code, result, err = invoke(path)
-        assert code == 0, err
-        assert result["validated_history"] == "unsupported_backend"
-        assert result["evidence_status"] == "native_records_present"
-        assert result["native_inventory"]["events"] == {"physical": 2, "logical": 1}
-        assert result["native_inventory"]["scope"] == {"wing": "w", "repository_filter": "unavailable"}
-        assert result["rules"] is None
+        assert inventory["events"] == {"physical": 2, "logical": 1}
+        assert inventory["scope"] == {"wing": "w", "repository_filter": "unavailable"}
+        assert code != 0, err
+        assert result["kind"] == "storage_integrity"
+        assert "invalid procedural drawer" in result["error"]
         assert tuple(writer.iterdump()) == before
 
 
@@ -232,7 +238,8 @@ def test_chroma_absence_does_not_mean_no_actual_use(chroma_palace):
     code, report, err = invoke(path)
     assert code == 0, err
     assert report["evidence_status"] == "no_recorded_evidence"
-    assert report["validated_history"] == "unsupported_backend"
+    assert report["validated_history"] == "available"
+    assert report["rules"] == []
     assert "actual_usage" in report["unmeasured_stages"]
 
 
@@ -257,15 +264,18 @@ def test_chroma_incomplete_chunk_history_is_not_an_empty_report(chroma_palace):
     assert result["status"] == "error"
 
 
-def test_corrupt_chroma_wal_pair_cannot_be_ignored_as_an_empty_palace(chroma_palace):
+def test_corrupt_chroma_wal_pair_cannot_be_ignored_as_an_empty_palace(chroma_palace, fake_hub):
+    from dream_hub import HubResult
     path, _ = chroma_palace
     wal = path / "chroma.sqlite3-wal"
     shm = path / "chroma.sqlite3-shm"
     wal.write_bytes(b"not-a-valid-wal-header".ljust(32, b"\0"))
     shm.write_bytes(b"\0" * 32768)
+    fake_hub.responses["mempalace_list_drawers"].append(HubResult(True, {"sqlite_integrity_failed": True}, False))
     code, report, _ = invoke(path)
     assert code != 0
     assert report["status"] == "error"
+    assert "partial hub response" in report["error"]
     assert wal.read_bytes() == b"not-a-valid-wal-header".ljust(32, b"\0")
 
 

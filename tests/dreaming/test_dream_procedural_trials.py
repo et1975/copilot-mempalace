@@ -310,7 +310,7 @@ class InstalledTrialTests(GroundedFixture):
         self.assertEqual((code, result["status"]), (0, "withheld"), err)
         self.assertEqual(result["items"], [])
         events = read_events(self.path, "w")
-        self.assertIn(harm, events)
+        self.assertIn(event_to_data(harm), [event_to_data(e) for e in events])
         for at in (NOW, NOW + timedelta(days=900)):
             state = project_rules(events, as_of=at, policy=Policy()).rules[0]
             self.assertIn("unresolved_harm", state.suppression_reasons)
@@ -337,7 +337,7 @@ class InstalledTrialTests(GroundedFixture):
                                      "--input", str(artifact))
         self.assertEqual((code, result["status"]), (0, "appended"), err)
         events = read_events(self.path, "w")
-        self.assertIn(parse_event(event), events)
+        self.assertIn(event_to_data(parse_event(event)), [event_to_data(e) for e in events])
         state = project_rules(events, as_of=NOW, policy=Policy()).rules[0]
         self.assertEqual((state.score.helpful, state.score.harmful, state.score.effective_score),
                          (0, 0, 0))

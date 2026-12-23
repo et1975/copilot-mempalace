@@ -675,6 +675,10 @@ def build_contradiction_worklist(
     }
 
 
+class ProtectionUnavailable(RuntimeError):
+    """Missing retention information invalidates the whole destructive batch."""
+
+
 def apply_merge_decisions(decisions: list[dict[str, Any]], writer: Any, archiver: Any) -> dict[str, Any]:
     """Execute approved merge decisions against ``writer`` and ``archiver``.
 
@@ -719,6 +723,8 @@ def apply_merge_decisions(decisions: list[dict[str, Any]], writer: Any, archiver
         try:
             archive_result = archiver.archive_then_delete(record)
             report["deleted"].extend(_archive_deleted_ids(archive_result, supersedes))
+        except ProtectionUnavailable:
+            raise
         except Exception as exc:  # noqa: BLE001
             report["errors"].append({"stage": "archive", "error": str(exc), "decision": d})
             continue
@@ -850,6 +856,8 @@ def apply_prune_decisions(decisions: list[dict[str, Any]], archiver: Any) -> dic
             archiver.archive_then_delete(record)
             report["archived"].append(record)
             report["pruned"] += 1
+        except ProtectionUnavailable:
+            raise
         except Exception as exc:  # noqa: BLE001 - record and continue; archive failure deletes nothing
             report["errors"].append({"stage": "archive", "error": str(exc), "decision": d})
             continue

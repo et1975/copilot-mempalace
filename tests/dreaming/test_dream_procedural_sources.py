@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -128,10 +127,9 @@ class SourceTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = self.tmp.name
         self.collection = DrawerCollection()
-        for name in ("procedural_collection", "protection_collection"):
-            patched = patch.object(dream_palace, name, return_value=self.collection)
-            patched.start()
-            self.addCleanup(patched.stop)
+        from test_dream_procedural_palace import hub_patch
+        self.enterContext(hub_patch(self.path, self.collection))
+        self.enterContext(patch.object(dream_palace, "protection_collection", return_value=self.collection))
 
     def capture(self, source=None, *, native=False, chunk_size=83, **kwargs):
         from dream_procedural_sources import capture_source
@@ -384,7 +382,8 @@ class SourceTests(unittest.TestCase):
         for result in ({"success": False, "error": "refused"}, {"success": True}):
             writer = sanctioned_writer(self.path, self.collection)
             writer._tools["mempalace_add_drawer"]["handler"] = lambda **kw: result
-            with self.subTest(result=result), self.assertRaises(RuntimeError):
+            with self.subTest(result=result), self.assertRaisesRegex(
+                    (RuntimeError, ValueError), "refused|invalid append reply"):
                 capture_source(original(), palace=self.path, wing="w",
                     captured_at=NOW, captured_by="test", writer=writer)
 
@@ -406,15 +405,17 @@ class SourceTests(unittest.TestCase):
     def test_discovery_pages_metadata_and_never_batches_raw_bodies(self):
         from dream_procedural_sources import read_source_records
         self.capture(chunk_size=1)
-        get = self.collection.get
-        def bounded(**kw):
-            if "documents" in kw["include"]:
-                self.assertEqual(len(kw["ids"]), 1)
-            else:
-                self.assertLessEqual(kw["limit"], 256)
-            return get(**kw)
-        with patch.object(self.collection, "get", side_effect=bounded):
+        hub = sanctioned_writer(self.path, self.collection)
+        with patch("dream_hub.hub_call", hub.dispatch):
             index = read_source_records(self.path, "w")
+        for tool, args in hub.calls:
+            if tool == "mempalace_get_drawers":
+                ids = args["drawer_ids"]
+                self.assertLessEqual(len(ids), 500)
+                if len(ids) > 1:
+                    self.assertEqual(len({key.rsplit("_chunk_", 1)[0] for key in ids}), 1)
+            else:
+                self.assertLessEqual(args["limit"], 100)
         self.assertEqual(index.record_count, 1)
         self.assertGreater(sum(len(loc.member_ids) for locs in index.locators.values() for loc in locs), 256)
         self.assertEqual(self.resolve().repository, "owner/repo")
@@ -434,17 +435,12 @@ class SourceTests(unittest.TestCase):
         result = self.capture()
         self.collection.rows["malformed"] = {"id": "malformed", "text": "broken record",
             "metadata": {"wing": "w", "room": "procedural-sources"}}
-        self.collection.rows["ordinary"] = {"id": "ordinary", "text": "unrelated", "metadata": {}}
-        get = self.collection.get
-        def metadata_only(**kw):
-            self.assertNotIn("documents", kw.get("include", []))
-            return get(**kw)
-        # Event scan has no matches; no captured record should enter that selector.
+        self.collection.rows["ordinary"] = {"id": "ordinary", "text": "unrelated",
+                                            "metadata": {"wing": "w", "room": "diary"}}
         self.assertEqual(read_events(self.path, "w"), [])
-        with patch.object(self.collection, "get", side_effect=lambda **kw: (
-                get(**kw) if kw.get("where", {}).get("$or", [{}])[0] == {"room": "procedural"}
-                else metadata_only(**kw))):
-            protected = live_protected_drawer_ids(self.path)
+        hub = sanctioned_writer(self.path, self.collection)
+        protected = live_protected_drawer_ids(hub)
+        self.assertTrue(all(tool == "mempalace_list_drawers" for tool, _ in hub.calls))
         self.assertTrue(set(result.drawer_ids) | {"malformed"} <= protected)
         self.assertNotIn("ordinary", protected)
         writer = sanctioned_writer(self.path, self.collection)
@@ -453,11 +449,13 @@ class SourceTests(unittest.TestCase):
 
     def test_bad_reserved_chunk_metadata_blocks_even_unrelated_delete(self):
         self.capture()
-        self.collection.rows["ordinary"] = {"id": "ordinary", "text": "other", "metadata": {}}
+        self.collection.rows["ordinary"] = {"id": "ordinary", "text": "other",
+                                            "metadata": {"wing": "w", "room": "diary"}}
         source = next(row for row in self.collection.rows.values() if row["id"] != "ordinary")
         source["metadata"]["total_chunks"] = 0
         writer = sanctioned_writer(self.path, self.collection)
-        with self.assertRaises(ValueError):
+        from dream_procedural_palace import ProtectionUnavailable
+        with self.assertRaises(ProtectionUnavailable):
             writer.delete_drawer("ordinary")
         self.assertIn("ordinary", self.collection.rows)
 
@@ -521,30 +519,17 @@ class SourceTests(unittest.TestCase):
         generated = {"id": "captured", "text": "invalid source chunks", "metadata": {
             "wing": "w", "room": "procedural-sources", "added_by": "dream-procedure-source"}}
         ordinary = {"id": "original", "text": DRAWER, "metadata": {"wing": "w", "room": "diary"}}
-        def matches(meta, where):
-            if "$and" in where:
-                return all(matches(meta, part) for part in where["$and"])
-            return all(meta.get(k) != v["$ne"] if isinstance(v, dict) else meta.get(k) == v
-                       for k, v in where.items())
-        def query(**kw):
-            rows = [r for r in (generated, ordinary) if matches(r["metadata"], kw["where"])]
-            rows = rows[:kw["n_results"]]
-            return {"ids": [[r["id"] for r in rows]], "documents": [[r["text"] for r in rows]],
-                    "metadatas": [[r["metadata"] for r in rows]]}
-        def load(path, source_id):
-            if source_id == "captured":
-                self.fail("search loaded captured source text")
-            return ordinary
+        self.collection.rows = {row["id"]: row for row in (generated, ordinary)}
+        hub = sanctioned_writer(self.path, self.collection)
         reader = AdmissionReader(self.path, "w", str(Path(self.path, "nonexistent-host-store")))
         from dream_procedural_sources import SourceIndex
         reader._sources = SourceIndex(self.path, "w", {}, 0, 0, ())
-        with patch.object(dream_palace, "procedural_collection", return_value=SimpleNamespace(query=query)), \
-             patch("dream_procedural_palace.embed_texts", return_value=[[1., 0.]]), \
-             patch.object(dream_palace, "load_source_drawer", side_effect=load), \
+        with patch("dream_hub.hub_call", hub.dispatch), \
              patch.object(reader, "resolve", side_effect=lambda ref: ResolvedEvidence(
                  ref, SESSION, "owner/repo", NOW)):
             found = reader.search("w", "original", 1, as_of=NOW)
         self.assertEqual([r.source_id for r in found], ["original"])
+        self.assertFalse(any("captured" in args.get("drawer_ids", []) for _, args in hub.calls))
 
     def test_publication_requires_the_exact_record_not_just_same_substantive_witness(self):
         from dream_procedural_sources import capture_source, source_record_data
@@ -555,7 +540,7 @@ class SourceTests(unittest.TestCase):
                 body + "\n\n<!--dreaming-meta: " + canonical_json(meta) + "-->",
                 added_by="dream-procedure-source")
         writer._tools["mempalace_add_drawer"]["handler"] = substitute
-        with self.assertRaisesRegex(RuntimeError, "readback"):
+        with self.assertRaisesRegex(ValueError, "readback"):
             capture_source(original(), palace=self.path, wing="w", captured_at=NOW,
                            captured_by="requested", writer=writer)
 
@@ -654,7 +639,7 @@ class InstalledSourceTests(unittest.TestCase):
 
     def test_real_handler_exact_multichunk_roundtrip_harvest_retention_and_clean_reopen(self):
         from dream_procedural_sources import capture_source, read_source_records, resolve_captured
-        from dream_procedural_palace import live_protected_drawer_ids, nonmutating_read
+        from dream_procedural_palace import live_protected_drawer_ids
         from mempalace.palace import get_collection, get_backend_for_palace
         with tempfile.TemporaryDirectory(dir=os.environ["DREAMING_TEST_TMPDIR"]) as path, \
              installed_palace(path) as server:
@@ -686,17 +671,17 @@ class InstalledSourceTests(unittest.TestCase):
             self.assertEqual(dream_harvest.main(["--palace", path, "--wing", "w",
                 "--task", "merge", "--out", str(worklist)]), 0)
             self.assertEqual(json.loads(worklist.read_text())["items"], [])
-            with patch.object(col, "get", wraps=col.get) as get:
-                self.assertTrue(set(result.drawer_ids) <= live_protected_drawer_ids(path, collection=col))
-                source_calls = [c for c in get.call_args_list
-                                if c.kwargs.get("where", {}).get("$or", [{}])[0] != {"room": "procedural"}]
-                self.assertTrue(source_calls)
-                self.assertTrue(all("documents" not in c.kwargs.get("include", []) for c in source_calls))
+            import dream_hub
+            with patch.object(dream_hub, "hub_call", wraps=dream_hub.hub_call) as get:
+                self.assertTrue(set(result.drawer_ids) <= live_protected_drawer_ids(path))
+                self.assertTrue(get.call_args_list)
+                self.assertTrue(all(c.args[0] == "mempalace_list_drawers" for c in get.call_args_list))
             backend = get_backend_for_palace(path)
+            server._discard_mcp_storage_handles()
             backend.close_palace(path)
             before = {p.name: p.read_bytes() for p in Path(path).iterdir()
                       if p.is_file() and not p.name.endswith("-shm")}
-            with nonmutating_read(path):
+            with patch.object(dream_palace, "procedural_collection", side_effect=AssertionError("local read")):
                 index = read_source_records(path, "w")
                 self.assertEqual(resolve_captured(src.reference, palace=path, wing="w",
                                                    sources=index).repository, "owner/repo")

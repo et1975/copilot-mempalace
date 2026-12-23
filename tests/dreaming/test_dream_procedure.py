@@ -21,6 +21,55 @@ import sys
 import sqlite3
 import subprocess
 from types import SimpleNamespace
+import pytest
+
+
+@pytest.mark.skipif(os.environ.get("MPTASK_LIVE_HUB") != "1", reason="opt-in isolated Chroma hub")
+def test_chroma_end_to_end_propose_review_guidance(tmp_path):
+    from datetime import datetime, timezone
+    from test_dream_procedural_palace import proposal, review_event, seed_sessions, source_refs
+    from dream_metadata import canonical_json
+    path = tmp_path / "palace"
+    path.mkdir()
+    sessions = seed_sessions(tmp_path)
+    script = Path(__file__).resolve().parents[2] / "skills/dreaming/scripts/dream_procedure.py"
+    def cli(command, *extra):
+        completed = subprocess.run([sys.executable, str(script), command, "--palace", str(path),
+                                    "--wing", "w", *extra], text=True, capture_output=True, timeout=90)
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        return json.loads(completed.stdout)
+    with installed_palace(str(path), backend="chroma") as server:
+        ok, reason = server._acquire_mcp_writer_lock()
+        assert ok, reason
+        refs = source_refs()
+        for ref in refs:
+            result = server.tool_add_drawer("w", "diary", ref["quote"])
+            assert result["success"], result
+            ref["source_id"] = result["drawer_id"]
+        assert (path / "chroma.sqlite3").is_file()
+        review = event_to_data(review_event())
+        packet = review["payload"]["validation_packet"]
+        packet["validated_at"] = stamp(datetime.now(timezone.utc))
+        packet["evidence"] = refs
+        review["recorded_at"] = packet["validated_at"]
+        review["payload"]["validation_digest"] = sha(packet)
+        for disposition, ref in zip(review["payload"]["dispositions"], refs, strict=True):
+            disposition.update(evidence_id=ref["source_id"], evidence=[ref])
+        for command, data in (("propose", event_data(origin_drawer_ids=[], evidence=refs)),
+                              ("review", resign(review))):
+            artifact = tmp_path / (command + ".json")
+            artifact.write_text(canonical_json(data))
+            assert cli(command, "--input", str(artifact), "--session-store", sessions)["status"] == "appended"
+            if command == "propose":
+                packet = cli("validate", "--rule-id", proposal().rule_id, "--session-store", sessions,
+                             "--contrast-query", "When does this fail?", "--out", str(tmp_path / "packet.json"))
+                hits = packet["validation_packet"]["evidence"]
+                assert hits and {hit["source_id"] for hit in hits} <= {ref["source_id"] for ref in refs}
+        Path(sessions).unlink()
+        assert cli("status", "--repository", "owner/repo")["rule_counts"]["eligible"] == 1
+        result = cli("guidance", "--repository", "owner/repo", "--include-candidates",
+                     "--task", proposal().payload.definition.statement)
+        assert [rule["rule_id"] for rule in result["trials"]] == [proposal().rule_id]
 
 
 class CommandTests(GroundedFixture):
@@ -242,10 +291,12 @@ class CommandTests(GroundedFixture):
         self.assertIn("evidence_unavailable", result["rule"]["suppression_reasons"])
 
     def test_strict_read_refuses_incomplete_wal_sidecars_before_any_backend_open(self):
+        from dream_hub import HubResult
         wal = Path(self.path, "sqlite_exact.sqlite3-wal")
         wal.write_bytes(b"uncheckpointed state")
         before = wal.read_bytes()
-        code, result, err = self.invoke("guidance", None, "--task", "test", "--repository", "owner/repo")
+        with patch("dream_hub.hub_call", return_value=HubResult(True, {"error": "incomplete WAL"}, False)):
+            code, result, err = self.invoke("guidance", None, "--task", "test", "--repository", "owner/repo")
         self.assertEqual(code, 1, err)
         self.assertIn("WAL", result["error"])
         self.assertEqual(wal.read_bytes(), before)
@@ -302,7 +353,7 @@ class CommandTests(GroundedFixture):
         path.write_text(data)
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err), \
-             patch("dream_procedure.read_events", side_effect=sqlite3.DatabaseError("damaged backing store")):
+             patch("dream_hub.hub_call", side_effect=OSError("damaged backing store")):
             self.assertEqual(main(args), 1)
         self.assertEqual(json.loads(out.getvalue())["kind"], "storage_integrity")
 
@@ -489,7 +540,7 @@ class SelfContainedCommandTests(GroundedFixture):
             retry = append_event(self.path, "w", proposal, writer=writer,
                                  clock=lambda: NOW - timedelta(days=1))
         self.assertEqual(retry.status, "already_exists")
-        self.assertEqual(read_events(self.path, "w"), [proposal])
+        self.assertEqual([event_to_data(e) for e in read_events(self.path, "w")], [event_to_data(proposal)])
 
     def test_explicit_legacy_capture_is_read_only_when_dry_and_does_not_rewrite_events(self):
         from dream_procedural_palace import read_events
@@ -505,7 +556,8 @@ class SelfContainedCommandTests(GroundedFixture):
         self.assertEqual(self.collection.rows, before)
         code, result, err = self.invoke("capture-sources", None, "--session-store", self.store)
         self.assertEqual((code, result.get("captured")), (0, 3), err)
-        self.assertEqual(read_events(self.path, "w"), [proposal, review])
+        self.assertCountEqual([event_to_data(e) for e in read_events(self.path, "w")],
+                              [event_to_data(proposal), event_to_data(review)])
         os.unlink(self.store)
         code, result, err = self.invoke("explain", None, "--rule-id", proposal.rule_id)
         self.assertEqual((code, result["status"]), (0, "ok"), err)
@@ -679,7 +731,7 @@ class SelfContainedCommandTests(GroundedFixture):
                         raise RuntimeError("lost acknowledgment")
                     return result
                 writer._tools["mempalace_add_drawer"]["handler"] = interrupt
-                with self.assertRaisesRegex(RuntimeError, "readback|acknowledgment"):
+                with self.assertRaisesRegex((RuntimeError, ValueError), "invalid append reply|acknowledgment"):
                     append_event(self.path, "w", proposal, writer=writer, clock=lambda: NOW)
                 self.assertEqual(len(read_events(self.path, "w")), int(boundary == "event_after"))
                 self.assertEqual(read_source_records(self.path, "w").record_count,
@@ -693,7 +745,7 @@ class SelfContainedCommandTests(GroundedFixture):
                         result = append_event(self.path, "w", proposal,
                             writer=sanctioned_writer(self.path, self.collection), clock=lambda: NOW)
                 self.assertEqual(result.status, "already_exists" if boundary == "event_after" else "appended")
-                self.assertEqual(read_events(self.path, "w"), [proposal])
+                self.assertEqual([event_to_data(e) for e in read_events(self.path, "w")], [event_to_data(proposal)])
 
     def test_source_size_rejected_before_any_publication_or_migration_write(self):
         from dream_metadata import content_hash
@@ -779,7 +831,7 @@ class SelfContainedCommandTests(GroundedFixture):
         self.assertEqual(report["status"], "blocked")
         self.assertEqual((report["origin_count"], report["failed"]), (1, 1))
         self.assertEqual(report["failures"][0]["code"], "origin_drawer_invalid")
-        self.assertIn("incomplete source drawer chunks", report["failures"][0]["error"])
+        self.assertIn("inconsistent physical chunks", report["failures"][0]["error"])
         self.assertEqual(self.collection.rows, before)
 
     def test_preparation_and_validation_classify_corrupt_capture_as_integrity_not_request(self):
@@ -883,7 +935,8 @@ class InstalledCommandTests(GroundedFixture):
             readonly_commands("closed")
             self.assertEqual({p.name: p.read_bytes() for p in Path(self.path).iterdir()
                               if p.is_file() and not p.name.endswith("-shm")}, before)
-            self.assertEqual(set(read_events(self.path, "w")), set(events))
+            self.assertCountEqual([event_to_data(e) for e in read_events(self.path, "w")],
+                                  [event_to_data(e) for e in events])
 
     def test_fresh_cli_subprocess_propose_review_outcome_persist_without_opener_patch(self):
         from dream_procedural_palace import read_events
@@ -907,7 +960,8 @@ class InstalledCommandTests(GroundedFixture):
                 self.assertEqual(result["event_id"], event.event_id)
                 if command == "propose":
                     Path(self.store).unlink()
-            self.assertEqual(set(read_events(self.path, "w")), set(events))
+            self.assertCountEqual([event_to_data(e) for e in read_events(self.path, "w")],
+                                  [event_to_data(e) for e in events])
             state = project_rules(read_events(self.path, "w"), as_of=NOW, policy=Policy()).rules[0]
             self.assertEqual(state.review_heads, (events[1].event_id,))
             self.assertEqual(state.score.helpful, 1)
@@ -963,9 +1017,10 @@ class InstalledCommandTests(GroundedFixture):
                 ref["source_id"] = result["drawer_id"]
             owner = server._MCP_WRITER_LOCK_CM
             before = tuple(server._get_collection()._handle.conn.iterdump())
-            refused = self.run_cli("propose", self.proposal())
+            refused = self.run_cli("propose", self.proposal(),
+                                   env={**os.environ, "MEMPALACE_HUB_FORWARD": "0"})
             self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
-            self.assertIn("writer", json.loads(refused.stdout)["error"])
+            self.assertIn("hub_unavailable", json.loads(refused.stdout)["error"])
             self.assertEqual(read_events(self.path, "w"), [])
             self.assertEqual(tuple(server._get_collection()._handle.conn.iterdump()), before)
             self.assertIs(server._MCP_WRITER_LOCK_CM, owner)

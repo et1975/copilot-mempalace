@@ -2,12 +2,100 @@
 
 from collections import defaultdict, deque
 from copy import deepcopy
+from contextlib import contextmanager
 import os
 import sys
+from threading import RLock, Thread
+from unittest.mock import patch
 
 import pytest
 
 from dream_hub import HubResult
+from dream_procedural_store import HubStore
+
+
+def _server():
+    stdout, fd = sys.stdout, os.dup(1)
+    try:
+        with patch.object(sys, "argv", ["fake-hub"]):
+            from mempalace import mcp_server
+    finally:
+        os.dup2(fd, 1)
+        os.close(fd)
+        sys.stdout = stdout
+    return mcp_server
+
+
+_dispatch_lock = RLock()
+
+
+def empty_inventory(tool, args, *, palace):
+    assert tool == "mempalace_list_drawers" and palace
+    return HubResult(True, {"drawers": [], "total": 0, "count": 0, "offset": args["offset"],
+                            "limit": args["limit"]}, False)
+
+
+class CollectionHub(HubStore):
+    """Exercise the installed hub handlers over fault-injectable legacy rows."""
+
+    def __init__(self, path, collection, writer):
+        super().__init__(self.dispatch, palace_path=os.path.realpath(path))
+        self.collection = collection
+        self.writer = writer
+        self._tools = writer._tools
+        self.add_drawer = writer.add_drawer
+        self.delete_drawer = writer.delete_drawer
+        self.mutation = writer.mutation
+        self.server = _server()
+        self.calls = []
+
+    def dispatch(self, tool, args, *, palace=None):
+        assert palace is None or os.path.realpath(palace) == self.palace_path
+        self.calls.append((tool, args))
+        with _dispatch_lock:
+            if tool == "mempalace_add_drawer":
+                try:
+                    value = self.add_drawer(**args)
+                except RuntimeError as exc:
+                    value = {"success": False, "error": str(exc)}
+            elif tool == "mempalace_search":
+                value = self.collection.search(**args)
+            else:
+                with patch.object(self.server, "_get_collection", lambda **kw: self.collection), \
+                     patch.object(self.server, "_is_chroma_backend", lambda: False), \
+                     patch.object(self.server, "_palace_known_wings", lambda: {args.get("wing")}):
+                    value = {"mempalace_list_drawers": self.server.tool_list_drawers,
+                             "mempalace_get_drawers": self.server.tool_get_drawers}[tool](**args)
+            return HubResult(True, value, False)
+
+
+@contextmanager
+def installed_hub(path, server):
+    """Expose the isolated installed server to real child processes on loopback."""
+    import dream_hub
+    from mempalace import server_registry
+    def dispatch(tool, args, *, palace):
+        assert os.path.realpath(palace) == os.path.realpath(path)
+        if tool == "mempalace_add_drawer":
+            import dream_palace
+            try:
+                with dream_palace.MempalaceWriter().mutation():
+                    return HubResult(True, server.TOOLS[tool]["handler"](**args), False)
+            except RuntimeError as exc:
+                return HubResult(True, {"success": False, "error": str(exc)}, False)
+        return HubResult(True, server.TOOLS[tool]["handler"](**args), False)
+
+    with server._build_http_server("127.0.0.1", 0) as httpd, patch.object(dream_hub, "hub_call", dispatch):
+        server_registry.write_serverinfo(path, host="127.0.0.1", port=httpd.server_port,
+                                         scheme="http", read_only=False)
+        thread = Thread(target=httpd.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            httpd.shutdown()
+            thread.join(timeout=5)
+            server_registry.clear_serverinfo(path)
 
 
 def _matches(metadata, where):
@@ -76,13 +164,7 @@ def fake_hub(monkeypatch, tmp_path):
     monkeypatch.setenv("MEMPALACE_PALACE_PATH", str(tmp_path / "palace"))
     monkeypatch.setattr(sys, "argv", ["fake-hub"])
     # The server's import-time stdio protection is for a standalone MCP process.
-    stdout, fd = sys.stdout, os.dup(1)
-    try:
-        from mempalace import mcp_server
-    finally:
-        os.dup2(fd, 1)
-        os.close(fd)
-        sys.stdout = stdout
+    mcp_server = _server()
     hub = FakeHub(mcp_server)
     monkeypatch.setattr(mcp_server, "_get_collection", lambda create=False: hub)
     monkeypatch.setattr(mcp_server, "_wal_log", lambda *_: None)

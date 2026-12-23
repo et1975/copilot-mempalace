@@ -247,6 +247,11 @@ class TestKgSourceDegree(unittest.TestCase):
 
 
 class TestArchiver(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        from fake_hub import empty_inventory
+        self.enterContext(patch("dream_hub.hub_call", empty_inventory))
+
     def test_archive_then_delete_appends_jsonl_before_deleting_members(self):
         with _test_tmpdir() as td:
             archive_path = os.path.join(td, "cold", "archive.jsonl")

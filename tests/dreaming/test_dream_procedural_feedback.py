@@ -609,8 +609,7 @@ class InstalledFeedbackTests(FeedbackFixture):
                     self.assertFalse(self.artifact(f"generated-{number}.json").exists())
                 self.assertEqual(tuple(collection._handle.conn.iterdump()), before)
             # Present invalid storage is a nonzero read error, never empty feedback.
-            with patch.object(dream_palace, "procedural_collection",
-                              side_effect=sqlite3.DatabaseError("unreadable storage")):
+            with patch("dream_hub.hub_call", side_effect=OSError("unreadable storage")):
                 code, result, _ = self.feedback_cli("storage-error.json", store=False)
             self.assertEqual((code, result["kind"]), (1, "storage_integrity"))
             self.assertFalse(self.artifact("storage-error.json").exists())

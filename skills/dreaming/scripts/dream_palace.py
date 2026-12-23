@@ -239,7 +239,7 @@ def protection_collection(palace: str):
     """Reuse legacy storage semantics solely for existing destructive paths.
 
     These operations already open the backend for mutation. This is not a
-    read-only guarantee; new procedural commands must use procedural_collection.
+    read-only guarantee; procedural storage is accessed through HubStore.
     """
     from mempalace.palace import get_collection
     return get_collection(palace)
@@ -1020,12 +1020,12 @@ def load_logical_drawers(
         kwargs["where"] = where
     res = col.get(**kwargs)
     rows = _rows_from_collection_result(res)
-    from dream_metadata import decode_procedural_chunks, is_source_record_metadata, is_receipt_record_metadata
+    from dream_metadata import is_source_record_metadata, is_receipt_record_metadata
     rows = [r for r in rows if not is_source_record_metadata(r.get("metadata", {}))
             and not is_receipt_record_metadata(r.get("metadata", {}))]
-    procedural = [r for r in rows if (r.get("metadata") or {}).get("room") == "procedural"]
-    ordinary = [r for r in rows if (r.get("metadata") or {}).get("room") != "procedural"]
-    return _group_by_parent(ordinary, ("parent_drawer_id",)) + decode_procedural_chunks(procedural)
+    ordinary = [r for r in rows if (r.get("metadata") or {}).get("room")
+                not in {"procedural", "procedural-drafts"}]
+    return _group_by_parent(ordinary, ("parent_drawer_id",))
 
 
 def list_wings(palace_path: str) -> list[str]:
@@ -1801,9 +1801,9 @@ class MempalaceWriter:
         from dream_procedural_palace import live_protected_drawer_ids
 
         with self.mutation("mempalace_delete_drawer"), palace_mutation_lock(self.palace_path):
-            col = protection_collection(self.palace_path)
-            if drawer_id in live_protected_drawer_ids(self.palace_path, collection=col):
+            if drawer_id in live_protected_drawer_ids(self.palace_path):
                 raise ValueError("procedural evidence/event drawer is protected")
+            col = protection_collection(self.palace_path)
             result = self._tools["mempalace_delete_drawer"]["handler"](drawer_id=drawer_id)
             if isinstance(result, dict) and result.get("success") is False:
                 raise RuntimeError(f"delete_drawer failed: {result.get('error', result)}")
@@ -1871,7 +1871,7 @@ class Archiver:
         from dream_procedural_palace import live_protected_drawer_ids
 
         member_ids = list(record.get("member_ids") or [record["id"]])
-        protected = live_protected_drawer_ids(self.palace_path, collection=self._get_collection())
+        protected = live_protected_drawer_ids(self.palace_path)
         if protected.intersection(member_ids + [record["id"]]):
             raise ValueError("procedural evidence/event drawer is protected")
         rows = self._reload_rows(member_ids)

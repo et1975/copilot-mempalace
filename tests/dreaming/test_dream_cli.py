@@ -13,7 +13,7 @@ from unittest import mock
 
 import dream_adopt
 import dream_harvest
-from test_dream_procedural_palace import DrawerCollection
+from fake_hub import empty_inventory
 
 try:
     from mempalace.knowledge_graph import KnowledgeGraph as _RealKG
@@ -275,8 +275,7 @@ class TestHarvestPatternTask(unittest.TestCase):
 
 class TestHarvestPruneTask(unittest.TestCase):
     def setUp(self):
-        self.enterContext(mock.patch.object(dream_harvest.dream_palace, "protection_collection",
-                                           return_value=DrawerCollection()))
+        self.enterContext(mock.patch("dream_hub.hub_call", empty_inventory))
 
     def test_prune_task_writes_prune_worklist(self):
         drawers = [
@@ -756,8 +755,7 @@ class TestAdoptMergeArchiveAndVerify(unittest.TestCase):
 
 class TestAdoptMergeTask(unittest.TestCase):
     def setUp(self):
-        self.enterContext(mock.patch.object(dream_adopt.dream_palace, "protection_collection",
-                                           return_value=DrawerCollection()))
+        self.enterContext(mock.patch("dream_hub.hub_call", empty_inventory))
 
     def test_adopt_uses_mempalace_config_when_palace_is_omitted(self):
         with _test_tmpdir() as td:
@@ -842,8 +840,7 @@ class TestAdoptMergeTask(unittest.TestCase):
 
 class TestAdoptPruneTask(unittest.TestCase):
     def setUp(self):
-        self.enterContext(mock.patch.object(dream_adopt.dream_palace, "protection_collection",
-                                           return_value=DrawerCollection()))
+        self.enterContext(mock.patch("dream_hub.hub_call", empty_inventory))
 
     def test_resolve_prune_decisions_defaults_to_item_fields_and_keeps_by_default(self):
         salience = {"v": 0.12, "age_days": 400, "kg_degree": 0}

@@ -310,6 +310,15 @@ def test_append_content_collision_with_wrong_author_is_not_a_valid_receipt(fake_
         HubStore(fake_hub).append("project", "procedural-receipts", "receipt", {})
 
 
+def test_appending_a_source_never_batches_unrelated_raw_bodies(fake_hub):
+    fake_hub.seed("first", "one", room="procedural-sources")
+    fake_hub.seed("second", "two", room="procedural-sources")
+    result = HubStore(fake_hub).append("project", "procedural-sources", "three", {})
+    reads = [args["drawer_ids"] for tool, args in fake_hub.calls if tool == GET]
+    assert [result.drawer_id] in reads
+    assert all(len(keys) == 1 for keys in reads)
+
+
 def test_append_fast_fail_head_conflict(fake_hub):
     store = HubStore(fake_hub)
     _append(store, parsed())

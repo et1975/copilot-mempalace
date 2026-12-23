@@ -7,21 +7,18 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timezone
-import os
 import re
 
-import dream_palace
-from dream_metadata import (
-    assemble_exact_chunks, canonical_json, decode_dream_metadata, exact_chunk_groups, strict_json,
-)
+from dream_metadata import canonical_json, decode_dream_metadata, strict_json
 from dream_procedural import utc_datetime
 from dream_procedural_delivery import (
     _object, _require, _text, _uuid, consent, hash_data, validate_context, validate_packet,
 )
-from dream_procedural_palace import _wing, nonmutating_read
+from dream_procedural_palace import _wing, LEGACY_ROOM_RECEIPTS
+from dream_procedural_store import store_for
 from dream_procedural_sources import _check_chunk_identity
 
-ROOM = "procedural-receipts"
+ROOM = LEGACY_ROOM_RECEIPTS
 KIND = "procedural_receipt"
 AUTHOR = "dream-procedure-receipt"
 HEADER = "Procedural receipt; agent-reported history, not current eligibility or helpfulness.\n"
@@ -145,63 +142,22 @@ def prepare_receipt(record, now, *, parent=None, wing=None):
     return validate_receipt(result, now, parent=parent, wing=wing)
 
 
-def _groups(collection, wing=None):
-    markers = {"$or": [{"room": ROOM}, {"kind": KIND}, {"added_by": AUTHOR}]}
-    where = {"$and": [{"wing": _wing(wing)}, markers]} if wing is not None else markers
-    rows, seen, by_wing, offset = [], set(), {}, 0
-    while True:
-        page = collection.get(where=where, include=["metadatas"], limit=256, offset=offset)
-        ids, metadata = page.get("ids"), page.get("metadatas")
-        _require(isinstance(ids, list) and isinstance(metadata, list)
-                 and len(ids) == len(metadata) <= 256, "invalid receipt discovery page")
-        if not ids:
-            break
-        for pid, meta in zip(ids, metadata):
-            _require(isinstance(pid, str) and pid not in seen, "duplicate receipt physical row")
-            seen.add(pid)
-            _require(isinstance(meta, dict) and meta.get("room") == ROOM
-                     and (wing is None or meta.get("wing") == wing), "invalid receipt storage scope")
-            locus = _wing(meta.get("wing"))
-            parent = meta.get("parent_drawer_id") or pid
-            _require(isinstance(parent, str), "invalid receipt chunk parent")
-            parents = by_wing.setdefault(locus, set())
-            parents.add(parent)
-            _require(len(parents) <= MAX_RECEIPTS, "receipt limit exceeded; refusing partial history")
-            rows.append({"id": pid, "metadata": meta})
-        offset += len(ids)
-    groups = exact_chunk_groups(rows)
-    for parent, members, _ in groups:
-        _check_chunk_identity(parent, members)
+def _groups(store, wing):
+    groups = store.members(_wing(wing), ROOM)
+    _require(len(groups) <= MAX_RECEIPTS, "receipt limit exceeded; refusing partial history")
     return groups
 
 
-def receipt_record_ids(collection):
-    """Metadata-only retention: corrupt receipt bodies never become deletable."""
-    return {value for parent, members, _ in _groups(collection)
-            for value in (parent, *(row["id"] for row in members))}
-
-
 def _read_receipts(palace, wing, now, with_count=False):
-    col = dream_palace.procedural_collection(palace)
     records = {}
-    groups = _groups(col, wing)
-    for _, members, _ in groups:
-        rows, size = [], 0
-        for start in range(0, len(members), 256):
-            selected = members[start:start + 256]
-            page = col.get(ids=[m["id"] for m in selected], include=["documents", "metadatas"])
-            ids, texts, metas = page.get("ids"), page.get("documents"), page.get("metadatas")
-            _require(isinstance(ids, list) and isinstance(texts, list) and isinstance(metas, list)
-                     and len(ids) == len(texts) == len(metas) == len(selected),
-                     "missing receipt chunks")
-            expected = {m["id"]: m["metadata"] for m in selected}
-            _require(len(set(ids)) == len(ids) and set(ids) == set(expected), "receipt chunk IDs changed")
-            for pid, text, meta in zip(ids, texts, metas):
-                _require(isinstance(text, str) and meta == expected[pid], "receipt chunks changed")
-                size += len(text.encode("utf-8"))
-                _require(size <= MAX_RECORD_BYTES, "encoded receipt exceeds 64 KiB")
-                rows.append({"id": pid, "text": text, "metadata": meta})
-        drawer, = assemble_exact_chunks(rows)
+    store = store_for(palace)
+    groups = _groups(store, wing)
+    rows = store.list_room(wing, ROOM)
+    _require(groups == {row.id: row.member_ids for row in rows}, "receipt chunks changed")
+    for row in rows:
+        _check_chunk_identity(row)
+        _require(len(row.body.encode("utf-8")) <= MAX_RECORD_BYTES, "encoded receipt exceeds 64 KiB")
+        drawer = row.as_drawer()
         metadata = decode_dream_metadata(drawer)
         text = drawer["text"]
         _require(text.startswith(HEADER), "invalid receipt header")
@@ -227,8 +183,7 @@ def _read_receipts(palace, wing, now, with_count=False):
 
 
 def read_receipts(palace, wing, *, now=None):
-    with nonmutating_read(palace):
-        return _read_receipts(palace, _wing(wing), now or now_utc())
+    return _read_receipts(palace, _wing(wing), now or now_utc())
 
 
 def _prior(records, record):
@@ -254,42 +209,31 @@ def receipt_preflight(record, records, wing, permissions, now):
 def append_receipt(palace, wing, record, *, permissions, writer_factory=None, clock=now_utc):
     """Read-only historical retry first; only absent records acquire a writer.
 
-    The permission callable rereads current input under BOTH mutation scopes.
+    The permission callable rereads current input immediately before submission.
     Post-effect failures are unknown, never permission to invent a replacement ID.
     """
-    palace, wing, record = os.path.realpath(os.path.expanduser(palace)), _wing(wing), deepcopy(record)
+    wing, record = _wing(wing), deepcopy(record)
     _shape(record, clock())
     records = read_receipts(palace, wing, now=clock())
     if _prior(records, record):
         return _result("already_exists", record)
-    if writer_factory is None:
-        def writer_factory():
-            dream_palace.bind_palace(palace)
-            from dream_procedural_palace import local_embedder
-            local_embedder()
-            return dream_palace.MempalaceWriter()
-    writer = writer_factory()
-    _require(os.path.realpath(writer.palace_path) == palace, "writer is bound to a different palace")
-    with writer.mutation(), dream_palace.palace_mutation_lock(palace):
-        records, count = _read_receipts(palace, wing, clock(), True)
-        if _prior(records, record):
-            return _result("already_exists", record)
-        _require(count < MAX_RECEIPTS, "receipt limit exceeded")
-        body, metadata = record_data(record, wing)
-        witness = permissions()
-        receipt_preflight(record, records, wing, witness, clock())
-        try:
-            result = writer.add_drawer(wing, ROOM, body, added_by=AUTHOR, metadata=metadata)
-            if not isinstance(result, dict) or result.get("success") is False:
-                raise RuntimeError("receipt append not acknowledged")
-            readback = _read_receipts(palace, wing, clock())
-            if readback.get(record["receipt_id"]) != record or any(
-                    readback.get(key) != value for key, value in records.items()):
-                raise RuntimeError("receipt exact readback mismatch")
-        except Exception as exc:
-            raise ReceiptOutcomeUnknown(
-                "receipt outcome unknown; retry the identical artifact: " + str(exc)) from exc
-    return _result("appended", record)
+    store = store_for(palace, writer_factory() if writer_factory else None)
+    records, count = _read_receipts(store, wing, clock(), True)
+    if _prior(records, record):
+        return _result("already_exists", record)
+    _require(count < MAX_RECEIPTS, "receipt limit exceeded")
+    body, metadata = record_data(record, wing)
+    receipt_preflight(record, records, wing, permissions(), clock())
+    try:
+        result = store.append(wing, ROOM, body, metadata)
+        readback = _read_receipts(store, wing, clock())
+        if readback.get(record["receipt_id"]) != record or any(
+                readback.get(key) != value for key, value in records.items()):
+            raise RuntimeError("receipt exact readback mismatch")
+    except Exception as exc:
+        raise ReceiptOutcomeUnknown(
+            "receipt outcome unknown; retry the identical artifact: " + str(exc)) from exc
+    return _result("appended" if result.created else "already_exists", record)
 
 
 def delivery_status(palace, wing, context, *, now=None):

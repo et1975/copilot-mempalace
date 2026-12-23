@@ -1,11 +1,15 @@
 """Read and append complete logical drawers through a MemPalace hub only."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Iterable, Protocol
+from functools import partial
+import os
+from typing import ContextManager, Iterable, Protocol
 
 from mempalace.config import sanitize_name, wing_aliases
+from mempalace._env import env_bool
 
-from dream_hub import hub_call
+import dream_hub
 from dream_metadata import (assemble_exact_chunks, canonical_json, content_hash,
                             decode_dream_metadata, strict_json)
 from dream_procedural import ProceduralEvent, ReviewPayload, parse_event
@@ -21,6 +25,17 @@ class StoredDrawer:
     authored_at_source: str
     last_modified: str | None
     sha256: str
+    original_text: str | None = None
+
+    @property
+    def member_ids(self):
+        return tuple(self.metadata.get("chunk_ids", [self.id]))
+
+    def as_drawer(self, *, original=False):
+        text = self.original_text if original and self.original_text is not None else self.body
+        meta = {k: v for k, v in self.metadata.items() if k not in {"chunk_ids", "chunks"}}
+        return {"id": self.id, "text": text, "metadata": meta, "member_ids": list(self.member_ids),
+                "wing": meta["wing"], "room": meta["room"], "content_hash": content_hash(text)}
 
 
 @dataclass(frozen=True)
@@ -41,10 +56,15 @@ class AppendResult:
 class EventHistory:
     events: tuple[ProceduralEvent, ...]
     duplicate_create: tuple[str, ...]
+    retained: tuple[ProceduralEvent, ...]
 
 
 class ProceduralStore(Protocol):
     def list_room(self, wing: str, room: str, *, page_size: int = 200) -> list[StoredDrawer]: ...
+    def iter_room(self, wing: str, room: str) -> Iterable[StoredDrawer]: ...
+    def inventory(self, wing: str | None = None) -> ContextManager[dict]: ...
+    def members(self, wing: str, room: str) -> dict[str, tuple[str, ...]]: ...
+    def search_evidence(self, wing, query, limit, *, room=None, exclude=()) -> list[tuple[str, dict]]: ...
     def get(self, drawer_id: str) -> StoredDrawer: ...
     def health(self) -> StoreHealth: ...
     def append(self, wing: str, room: str, body: str, metadata: dict, *,
@@ -72,6 +92,10 @@ class StorageIntegrity(ValueError):
 
 class _ListingChanged(StorageIntegrity):
     pass
+
+
+class MissingDrawer(_ListingChanged):
+    """An explicit not-found, distinct from a failed or incomplete lookup."""
 
 
 def _text(value):
@@ -127,8 +151,9 @@ def _records(drawers):
 def event_history(drawers: Iterable[StoredDrawer]) -> EventHistory:
     """Fold logical event drawers, preserving losing creation IDs for status."""
     seen, created = set(), set()
-    events, duplicates = [], []
+    events, duplicates, retained = [], [], []
     for row, event in _records(drawers):
+        retained.append(event)
         if event.event_id in seen:
             continue
         seen.add(event.event_id)
@@ -138,7 +163,7 @@ def event_history(drawers: Iterable[StoredDrawer]) -> EventHistory:
                 continue
             created.add(event.rule_id)
         events.append(event)
-    return EventHistory(tuple(events), tuple(duplicates))
+    return EventHistory(tuple(events), tuple(duplicates), tuple(retained))
 
 
 def _preflight(drawers, event, expected, author):
@@ -190,6 +215,9 @@ def _chunk_ids(row):
     ids = row.get("chunk_ids")
     if (_parent(meta) != row["drawer_id"] or not isinstance(ids, list)
             or not ids or not all(map(_text, ids)) or ids != meta.get("chunk_ids")
+            or len(set(ids)) != len(ids)
+            or any(type(meta.get(k, len(ids))) is not int or meta.get(k, len(ids)) != len(ids)
+                   for k in ("total_chunks", "chunk_count"))
             or type(row.get("chunks")) is not int or row["chunks"] != len(ids)
             or meta.get("chunks") != len(ids)):
         raise StorageIntegrity("invalid logical chunk group")
@@ -219,20 +247,49 @@ def _verify_group(row, parts):
     try:
         group, = assemble_exact_chunks(members)
     except ValueError as exc:
-        raise StorageIntegrity("inconsistent physical chunks") from exc
+        raise StorageIntegrity(f"inconsistent physical chunks: {exc}") from exc
     if (group["id"] != row["drawer_id"] or group["member_ids"] != row["chunk_ids"]
             or group["text"] != row["content"]
             or any(row["metadata"].get(k) != v for k, v in group["metadata"].items()
                    if k != "parent_drawer_id")):
         raise StorageIntegrity("logical chunk content or provenance mismatch")
+    # Historical mined evidence hashes included a newline between physical
+    # records. Keep that convention separate from exact procedural bodies.
+    from dream_palace import _reassemble_chunk_text
+    return _reassemble_chunk_text(row["drawer_id"], members)
+
+
+def store_for(palace, writer=None):
+    """Bind every request to the explicit palace, never the process default."""
+    if isinstance(palace, HubStore):
+        if writer is not None and palace is not writer:
+            raise ValueError("writer is bound to a different palace")
+        return palace
+    path = os.path.realpath(os.path.expanduser(palace))
+    if writer is not None:
+        if not writer.palace_path or os.path.realpath(writer.palace_path) != path:
+            raise ValueError("writer is bound to a different palace")
+        if isinstance(writer, HubStore):
+            return writer
+    return HubStore(partial(dream_hub.hub_call, palace=path), palace_path=path)
+
+
+def original_drawer(palace, key):
+    try:
+        return store_for(palace).get(key).as_drawer(original=True)
+    except MissingDrawer:
+        return None
 
 
 class HubStore:
-    def __init__(self, call=hub_call):
+    def __init__(self, call=dream_hub.hub_call, *, palace_path=None):
         self.call = call
+        self.palace_path = palace_path
 
     def append(self, wing: str, room: str, body: str, metadata: dict, *,
                expected_heads: frozenset[str] | None = None) -> AppendResult:
+        if env_bool("MEMPALACE_MCP_READ_ONLY", False):
+            raise StoreUnavailable("procedural append refused: read-only")
         if not all(map(_text, (wing, room, body))) or not isinstance(metadata, dict):
             raise ValueError("explicit wing, room, body and metadata required")
         if room != sanitize_name(room, "room"):
@@ -258,8 +315,12 @@ class HubStore:
                 key = value.get("drawer_id")
                 if not _text(key) or value.get("partial") or value.get("sqlite_integrity_failed"):
                     raise StorageIntegrity("invalid append reply")
+                # Source bodies may each approach 4 MiB. Check full membership
+                # but hydrate only the just-acknowledged source for readback.
+                rows = (list(self.iter_room(wing, room, only=key)) if room == "procedural-sources"
+                        else self.list_room(wing, room))
                 if not any(row.id == key and row.body == content and row.metadata.get("added_by") == author
-                           for row in self.list_room(wing, room)):
+                           for row in rows):
                     raise StorageIntegrity("append readback missing or changed")
                 return AppendResult(key, value.get("reason") != "already_exists")
         raise UnknownOutcome("unknown_outcome")
@@ -289,7 +350,8 @@ class HubStore:
             raise StoreUnavailable("unknown_outcome")
         value = result.value
         if not isinstance(value, dict) or value.get("error") or value.get("success") is False:
-            raise StoreUnavailable("hub_refused")
+            message = value.get("error") if isinstance(value, dict) else None
+            raise StoreUnavailable(f"hub_refused: {message}" if message else "hub_refused")
         if value.get("partial") or value.get("sqlite_integrity_failed"):
             raise StorageIntegrity("partial hub response")
         return value
@@ -316,6 +378,10 @@ class HubStore:
                     or type(reply.get("errors")) is not int):
                 raise StorageIntegrity("incomplete bulk drawer read")
             if reply["errors"]:
+                if (len(batch) == 1 and reply["errors"] == 1 and isinstance(rows[0], dict)
+                        and rows[0].get("drawer_id") == batch[0]
+                        and rows[0].get("error") == f"Drawer not found: {batch[0]}"):
+                    raise MissingDrawer(f"missing or unreadable drawer: {batch[0]}")
                 raise _ListingChanged("missing or unreadable drawer")
             for key, row in zip(batch, rows):
                 if (not isinstance(row, dict) or "error" in row or row.get("drawer_id") != key
@@ -333,13 +399,12 @@ class HubStore:
         parts = self._fetch(members)
         for row in rows:
             key, body, meta = row["drawer_id"], row["content"], row["metadata"]
-            if "chunk_ids" in row:
-                _verify_group(row, parts)
+            original = _verify_group(row, parts) if "chunk_ids" in row else None
             digest = content_hash(body)
             _verify_hash(row, digest)
             yield StoredDrawer(key, body, meta, meta.get("filed_at"), meta.get("authored_at"),
                                meta.get("authored_at_source") or "unknown",
-                               meta.get("last_modified"), digest)
+                               meta.get("last_modified"), digest, original)
 
     def get(self, drawer_id: str) -> StoredDrawer:
         row, = self._fetch([drawer_id])
@@ -357,9 +422,13 @@ class HubStore:
         total = None
         while total is None or len(listing) < total:
             offset = len(listing)
-            page = self._read("mempalace_list_drawers", {
-                "wing": wing, "room": room, "limit": page_size, "offset": offset,
-            })
+            # JSON-RPC validates the limit before the handler's own clamp.
+            args = {"limit": min(page_size, 100), "offset": offset}
+            if wing is not None:
+                args["wing"] = wing
+            if room is not None:
+                args["room"] = room
+            page = self._read("mempalace_list_drawers", args)
             rows = page.get("drawers")
             if (not isinstance(rows, list)
                     or any(type(page.get(k)) is not int for k in ("count", "limit", "offset", "total"))
@@ -377,12 +446,81 @@ class HubStore:
                     raise StorageIntegrity("invalid listed drawer")
                 key = row["drawer_id"]
                 stored_wing, stored_room = _scope(row)
-                if stored_room != room or stored_wing not in wing_aliases(wing, known=[stored_wing]):
+                if ((room is not None and stored_room != room) or
+                        (wing is not None and stored_wing not in wing_aliases(wing, known=[stored_wing]))):
                     raise StorageIntegrity("drawer outside requested scope")
                 if key in listing:
                     raise _ListingChanged("duplicate listed drawer")
                 listing[key] = row
         return listing
+
+    @contextmanager
+    def inventory(self, wing=None):
+        """Check membership across rooms before and after the caller's reads."""
+        before = self._listing(wing, None, 100)
+        yield before
+        after = self._listing(wing, None, 100)
+
+        def identity(row):
+            return _membership(row), row["metadata"].get("kind"), row["metadata"].get("added_by")
+
+        if before.keys() != after.keys() or any(identity(before[k]) != identity(after[k]) for k in before):
+            raise StorageIntegrity("inventory changed")
+
+    def members(self, wing, room):
+        """Read only logical IDs and membership before applying capacity gates."""
+        if not _text(wing) or not _text(room):
+            raise ValueError("explicit wing and room required")
+        return {key: _chunk_ids(row) or (key,) for key, row in self._listing(wing, room, 100).items()}
+
+    def search_evidence(self, wing, query, limit, *, room=None, exclude=()):
+        args = {"wing": wing, "query": query, "limit": limit}
+        if room:
+            args["room"] = room
+        # The server has no negated-room filter. If generated hits consume
+        # the bounded window, widen it once before hydrating any evidence.
+        for size in (limit, 100):
+            args["limit"] = size
+            hits = self._read("mempalace_search", args.copy()).get("results")
+            if not isinstance(hits, list) or len(hits) > size:
+                raise StorageIntegrity("invalid bounded search response")
+            selected = []
+            for hit in hits:
+                if (not isinstance(hit, dict) or not _text(hit.get("drawer_id"))
+                        or not _text(hit.get("wing")) or not _text(hit.get("room"))
+                        or hit["wing"] not in wing_aliases(wing, known=[hit["wing"]])
+                        or (room and room != hit["room"])):
+                    raise StorageIntegrity("invalid bounded search metadata")
+                if hit["room"] not in exclude:
+                    selected.append(hit)
+            if len(hits) < size or len(selected) >= limit:
+                break
+        results = []
+        for hit in selected[:limit]:
+            row = self.get(hit["drawer_id"])
+            if any(hit[key] != row.metadata[key] for key in ("wing", "room")):
+                raise StorageIntegrity("search source changed scope")
+            results.append((hit["drawer_id"], row.metadata))
+        return results
+
+    def iter_room(self, wing, room, *, only=None):
+        """Stream large source bodies one logical record at a time."""
+        if not _text(wing) or not _text(room):
+            raise ValueError("explicit wing and room required")
+        listing = self._listing(wing, room, 100)
+        for key, row in listing.items():
+            if only is not None and key != only:
+                continue
+            current, = self._fetch([key])
+            if _membership(current) != _membership(row):
+                raise StorageIntegrity("listed drawer changed scope or membership")
+            drawer, = self._drawers([current])
+            _verify_hash(row, drawer.sha256)
+            yield drawer
+        after = self._listing(wing, room, 100)
+        if listing.keys() != after.keys() or any(
+                _membership(row) != _membership(after[key]) for key, row in listing.items()):
+            raise StorageIntegrity("room membership changed")
 
     def list_room(self, wing: str, room: str, *, page_size: int = 200) -> list[StoredDrawer]:
         if not _text(wing) or not _text(room) or type(page_size) is not int or page_size < 1:

@@ -622,7 +622,7 @@ class FeedbackFlowTests(AdjudicationFixture):
 
         writer._tools["mempalace_add_drawer"]["handler"] = fail_after_capture
         before_count = len(self.collection.rows)
-        with patch.object(dream_palace, "MempalaceWriter", return_value=writer):
+        with patch("dream_hub.hub_call", writer.dispatch):
             code, _, _ = self.cli("outcome", "--input", target, "--session-store", self.store, write=None)
         self.assertNotEqual(code, 0)
         self.assertGreater(len(self.collection.rows), before_count)
@@ -636,7 +636,7 @@ class FeedbackFlowTests(AdjudicationFixture):
 
         Path(self.store).unlink()
         writer._tools["mempalace_add_drawer"]["handler"] = unknown_after_write
-        with patch.object(dream_palace, "MempalaceWriter", return_value=writer), \
+        with patch("dream_hub.hub_call", writer.dispatch), \
              patch("dream_procedural_validate._session_repository", side_effect=AssertionError("host")):
             code, _, _ = self.cli("outcome", "--input", target, write=None)
         self.assertNotEqual(code, 0)
