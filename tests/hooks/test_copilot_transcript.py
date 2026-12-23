@@ -588,6 +588,10 @@ def test_lock_timeout_is_explicit_and_does_not_launch_another_writer(session, mo
     assert save.calls == 0
 
 
+def _test_embeddings(texts, *, query=False, metadatas=None, embedder=None):
+    return [[1.0, 0.0] for _ in texts]
+
+
 @pytest.fixture
 def installed_storage(session, monkeypatch):
     """Real stdio admission and opener; substitute only the embedding provider."""
@@ -618,7 +622,7 @@ def installed_storage(session, monkeypatch):
     mcp_server._discard_mcp_storage_handles()
     monkeypatch.setattr(mcp_server, "_config", MempalaceConfig())
     monkeypatch.setattr(mcp_server, "_READ_ONLY", False)
-    monkeypatch.setattr(embedding_wrapper, "_embed_texts", lambda texts: [[1.0, 0.0] for _ in texts])
+    monkeypatch.setattr(embedding_wrapper, "_embed_texts", _test_embeddings)
 
     class StorageReads:
         def count(self):
@@ -658,7 +662,13 @@ def run_capture_worker(args, **kwargs):
     return subprocess.CompletedProcess(args, 0, json.dumps(result), "")
 
 
-def wing_query(collection, wing="wing_repo"):
+def project_wing(receipt, slug="repo"):
+    # MemPalace 3.8 prefixed project wings; 3.12 uses the bare slug.
+    assert receipt["wing"] in {f"wing_{slug}", slug}
+    return receipt["wing"]
+
+
+def wing_query(collection, wing):
     return collection.query(
         query_texts=["original observation"], n_results=1000,
         where={"$and": [{"wing": wing}, {"room": "diary"}]},
@@ -673,8 +683,9 @@ def test_supported_capture_preserves_actual_project_wing_retrieval(session, inst
     request = worker_request(session, [("user", "original question"), ("assistant", "original answer")])
     result = worker.capture(request)
     assert result["outcome"] == "saved"
-    assert result["wing"] == "wing_repo" and result["room"] == "diary"
-    originals = [json.loads(document) for document in wing_query(collection).documents[0]]
+    assert result["room"] == "diary"
+    query = wing_query(collection, project_wing(result))
+    originals = [json.loads(document) for document in query.documents[0]]
     assert {item["content"] for item in originals} == {"original question", "original answer"}
     assert {item["event_id"] for item in originals} == {"event-0", "event-1"}
     assert {item["session_id"] for item in originals} == {"session-123"}
@@ -715,7 +726,8 @@ def test_actual_hook_routing_ignores_cli_policy_and_never_starts_daemon(
         assert result["write_started"] is False
         assert collection.count() == 0
     else:
-        assert json.loads(wing_query(collection).documents[0][0])["content"] == "retained tail"
+        query = wing_query(collection, project_wing(result))
+        assert json.loads(query.documents[0][0])["content"] == "retained tail"
 
 
 def test_selected_daemon_is_refused_without_unsafe_raw_dispatch(
@@ -745,7 +757,8 @@ def test_adapter_worker_and_supported_writer_end_to_end(session, installed_stora
     collection, server = installed_storage
     write_session(session, [("user", "q" * 700), ("assistant", "a" * 900)])
     assert invoke(exit_payload(), run_capture_worker)["outcome"] == "saved"
-    query = wing_query(collection)
+    wing = project_wing(status(session)["receipt"])
+    query = wing_query(collection, wing)
     logical_ids = {
         metadata.get("parent_drawer_id", identifier)
         for identifier, metadata in zip(query.ids[0], query.metadatas[0])
@@ -756,7 +769,7 @@ def test_adapter_worker_and_supported_writer_end_to_end(session, installed_stora
     assert invoke(exit_payload(), run_capture_worker)["outcome"] == "skipped"
     write_session(session, [("user", "q" * 700), ("assistant", "a" * 900), ("assistant", "tail")])
     assert invoke(exit_payload(), run_capture_worker)["outcome"] == "saved"
-    later = wing_query(collection)
+    later = wing_query(collection, wing)
     assert len({
         metadata.get("parent_drawer_id", identifier)
         for identifier, metadata in zip(later.ids[0], later.metadatas[0])
@@ -964,7 +977,7 @@ def test_real_writer_reconstructs_lossless_bounded_observation_parts(
     request = worker_request(session, [("assistant", original)])
     result = worker.capture(request)
     assert result["outcome"] == "saved"
-    query = wing_query(collection)
+    query = wing_query(collection, project_wing(result))
     logical_ids = {
         meta.get("parent_drawer_id", identifier)
         for identifier, meta in zip(query.ids[0], query.metadatas[0])
@@ -1021,24 +1034,35 @@ def _capture_in_fresh_process(request, connection):
     from mempalace.backends import embedding_wrapper
     import copilot_capture as worker
 
-    embedding_wrapper._embed_texts = lambda texts: [[1.0, 0.0] for _ in texts]
+    # 3.12 releases its writer lease when each tool call returns. Observe it
+    # during the write without importing mcp_server before worker.main().
+    admissions = []
+
+    def embed_during_capture(texts, **kwargs):
+        from mempalace import mcp_server
+
+        admissions.append(mcp_server._MCP_WRITER_LOCK_CM is not None)
+        return _test_embeddings(texts, **kwargs)
+
+    embedding_wrapper._embed_texts = embed_during_capture
     protocol_path = Path(request["snapshot"]).with_suffix(".receipt.json")
     sys.stdin = io.StringIO(json.dumps(request))
     with protocol_path.open("w") as output:
         os.dup2(output.fileno(), 1)
         assert worker.main() == 0
+    embedding_wrapper._embed_texts = _test_embeddings
     result = json.loads(protocol_path.read_text())
     from mempalace import mcp_server
 
     collection = mcp_server._get_collection()
     query = collection.query(
         query_texts=["fresh original"], n_results=10,
-        where={"$and": [{"wing": "wing_repo"}, {"room": "diary"}]},
+        where={"$and": [{"wing": project_wing(result)}, {"room": "diary"}]},
         include=["documents", "metadatas"],
     )
     connection.send({
         "receipt": result, "documents": query.documents[0],
-        "writer_admitted": mcp_server._MCP_WRITER_LOCK_CM is not None,
+        "writer_admitted": bool(admissions) and all(admissions),
     })
     connection.close()
 
@@ -1073,7 +1097,8 @@ def _hold_real_palace_lock(palace, ready, release):
 
     with mine_palace_lock(palace):
         ready.set()
-        assert release.wait(10)
+        # Keep the peer alive beyond the dispatcher's ten-second contention wait.
+        assert release.wait(ct.SAVE_TIMEOUT + 10)
 
 
 def test_real_peer_writer_is_not_bypassed_and_refusal_is_retryable(
@@ -1113,9 +1138,11 @@ def test_real_project_query_uses_header_when_callback_context_is_absent(
     collection, _ = installed_storage
     write_session(session, [("assistant", "actual project original")], project_cwd="/my-actual-repo")
     assert invoke(exit_payload(cwd=None), run_capture_worker)["outcome"] == "saved"
-    query = wing_query(collection, "wing_my_actual_repo")
+    wing = project_wing(status(session)["receipt"], "my_actual_repo")
+    query = wing_query(collection, wing)
     assert json.loads(query.documents[0][0])["content"] == "actual project original"
     assert wing_query(collection, "wing_repo").documents == [[]]
+    assert wing_query(collection, "repo").documents == [[]]
 
 
 def test_real_read_only_runtime_refusal_does_not_leave_unknown_intent(
@@ -1171,7 +1198,7 @@ class MempalaceParserIntegrationTests(unittest.TestCase):
         )
         path = self._write(lines)
         # mempalace slugifies the cwd leaf, replacing '-' with '_'.
-        self.assertEqual(_h._wing_from_jsonl_cwd(path), "wing_copilot_mempalace")
+        self.assertIn(_h._wing_from_jsonl_cwd(path), {"wing_copilot_mempalace", "copilot_mempalace"})
 
 
 if __name__ == "__main__":

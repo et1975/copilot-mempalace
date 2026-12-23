@@ -4,7 +4,7 @@
 -r requirements-test.txt
 -r sidecar/requirements.lock
 
-mempalace==3.8.0
+mempalace==3.12.0
 setuptools==80.9.0
 wheel==0.45.1
 uv==0.12.1
