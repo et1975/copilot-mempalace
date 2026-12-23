@@ -46,6 +46,7 @@ def test_test_directories_are_not_packages():
     ("module", "relative_path"),
     [
         ("copilot_transcript", "hooks/copilot_transcript.py"),
+        ("_hooklib", "hooks/_hooklib/__init__.py"),
         ("mempalace_tasks", "sidecar/src/mempalace_tasks/__init__.py"),
         ("dream_procedure", "skills/dreaming/scripts/dream_procedure.py"),
         ("dream_procedural_sources", "skills/dreaming/scripts/dream_procedural_sources.py"),

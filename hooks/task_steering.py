@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -33,22 +32,27 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Iterator
+from typing import Callable, Iterator
+
+if str(Path(__file__).parent) in sys.path and Path(__file__).with_name("_hooklib").is_dir():
+    from _hooklib import state as hook_state
+    from _hooklib.payload import MAX_INPUT
+else:
+    # A legacy installation may consist of this script alone.
+    hook_state = None
+    MAX_INPUT = 1024 * 1024
 
 LEVELS = frozenset({"over", "far_over"})
 EVENT_NAMES = {"prompt": "UserPromptSubmit", "after-tool": "PostToolUse",
                "after-tool-failure": "PostToolUseFailure"}
 AGENT_KEYS = ("agentId", "agent_id")
 SAFE = re.compile(r"[^A-Za-z0-9_.-]")
-MAX_INPUT = 1024 * 1024
 MAX_OUTPUT = 4 * 1024 * 1024
-MAX_STATE = 256 * 1024
 MAX_EMITTED = 200
 MAX_AGENTS = 50
 MAX_REPORTED = 5
 DEFAULT_THROTTLE = 120.0
 DEFAULT_TIMEOUT = 2.5
-LOCK_TIMEOUT = 0.3
 LIST_ARGS = ["list", "--needs-attention", "--json", "--limit", "500"]
 
 
@@ -79,32 +83,6 @@ def default_state_dir() -> Path:
     return base / "copilot-task-steering"
 
 
-def private_dir(directory: Path) -> Path:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = os.lstat(directory)
-    if not (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077):
-        raise Skip("state_dir must be a private directory owned by this user")
-    return directory
-
-
-def read_private(path: Path) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read(MAX_STATE)
-
-
-def write_private(path: Path, data: bytes) -> None:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
 def normalize(payload: object) -> dict:
     if not isinstance(payload, dict):
         raise Skip("payload must be an object")
@@ -117,13 +95,21 @@ def normalize(payload: object) -> dict:
 
 
 @contextmanager
-def locked_state(directory: Path, session: str) -> Iterator[tuple[dict, callable]]:
-    private_dir(directory)
-    path = directory / f"{SAFE.sub('_', session)[:96]}.json"
-    lock_fd = os.open(directory / f".{path.name}.lock",
-                      os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+def _single_file_ledger(directory: Path, name: str) -> Iterator[tuple[bytes, Callable[[bytes], None]]]:
+    """Compatibility for a copied script with no adjacent hook package."""
+    import fcntl
+
+    for path in (*reversed(directory.parents), directory):
+        if path.is_symlink():
+            raise Skip("symlinked state directory")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if not (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077):
+        raise Skip("state_dir must be a private directory owned by this user")
+    path = directory / name
+    lock_fd = os.open(directory / f".{name}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock_fd, "r+b") as lock:
-        deadline = time.monotonic() + LOCK_TIMEOUT
+        deadline = time.monotonic() + 0.3
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -133,8 +119,31 @@ def locked_state(directory: Path, session: str) -> Iterator[tuple[dict, callable
                     raise Skip("state busy")
                 time.sleep(0.01)
         try:
-            state = json.loads(read_private(path))
-        except (FileNotFoundError, ValueError):
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+                raw = f.read(256 * 1024)
+        except FileNotFoundError:
+            raw = b"{}"
+
+        def write(data: bytes) -> None:
+            tmp = directory / f".{name}.{os.urandom(8).hex()}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+
+        yield raw, write
+
+
+@contextmanager
+def locked_state(directory: Path, session: str) -> Iterator[tuple[dict, Callable[[], None]]]:
+    ledger = hook_state.locked_bytes if hook_state is not None else _single_file_ledger
+    with ledger(directory, f"{SAFE.sub('_', session)[:96]}.json") as (raw, write):
+        try:
+            state = json.loads(raw) if raw is not None else {}
+        except ValueError:
             state = {}
         if not isinstance(state, dict):
             state = {}
@@ -145,7 +154,7 @@ def locked_state(directory: Path, session: str) -> Iterator[tuple[dict, callable
         def save() -> None:
             state["agents"] = dict(list(state["agents"].items())[-MAX_AGENTS:])
             state["emitted"] = state["emitted"][-MAX_EMITTED:]
-            write_private(path, json.dumps(state, sort_keys=True).encode("utf-8"))
+            write(json.dumps(state, sort_keys=True).encode("utf-8"))
 
         yield state, save
 

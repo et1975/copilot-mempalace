@@ -13,7 +13,6 @@ import builtins
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import json
 import math
@@ -32,6 +31,21 @@ from types import ModuleType
 import unicodedata
 import uuid
 
+if str(Path(__file__).parent) in sys.path and Path(__file__).with_name("_hooklib").is_dir():
+    from _hooklib import state as hook_state
+    from _hooklib.payload import MAX_INPUT, Payload, parse_json
+    from _hooklib.state import MAX_STATE, file_lock, read_private
+else:
+    # Legacy installations can contain just procedural_context.py, with no
+    # import path back to the checkout. Keep that entry point self-contained.
+    hook_state = None
+    MAX_INPUT = 1024 * 1024
+    MAX_STATE = 256 * 1024
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+
 
 SEARCH_TOOLS = frozenset({"mempalace-mempalace_search", "mempalace_search"})
 DISPATCH_TOOLS = frozenset({
@@ -43,11 +57,8 @@ EVENT_NAMES = {
     "after-tool": "PostToolUse", "start": "SessionStart",
     "compact": "PreCompact", "stop": "Stop",
 }
-MAX_INPUT = 1024 * 1024
-MAX_STATE = 256 * 1024
 MAX_PACKET = 8192
 CHILD_TIMEOUT = 25.0
-LOCK_TIMEOUT = 0.3
 
 
 class Unavailable(ValueError):
@@ -80,22 +91,6 @@ def task_digest(task: str) -> str:
     return hashlib.sha256(task.encode("utf-8")).hexdigest()
 
 
-def parse_json(raw: bytes | str) -> dict:
-    def pairs(items: list[tuple[str, object]]) -> dict:
-        result = {}
-        for key, value in items:
-            require(key not in result, "duplicate JSON key")
-            result[key] = value
-        return result
-
-    def invalid_constant(_: str) -> None:
-        raise Unavailable("non-finite JSON number")
-
-    value = json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant)
-    require(isinstance(value, dict), "expected a JSON object")
-    return value
-
-
 def canonical_path(value: object) -> Path:
     require(text(value), "missing absolute path")
     require("\0" not in value, "path contains a null byte")
@@ -123,24 +118,52 @@ def trusted_path(value: object, *, directory: bool = False, private: bool = Fals
     return path
 
 
-def private_fd(fd: int) -> None:
-    info = os.fstat(fd)
-    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-            and not info.st_mode & 0o077 and info.st_nlink == 1,
-            "state file must be private, regular and singly linked")
+if hook_state is None:
+    def parse_json(raw: bytes | str) -> dict:
+        def pairs(items: list[tuple[str, object]]) -> dict:
+            result = dict(items)
+            require(len(result) == len(items), "duplicate JSON key")
+            return result
 
+        def invalid_constant(_: str) -> None:
+            raise Unavailable("non-finite JSON number")
 
-def read_private(path: Path, limit: int) -> bytes:
-    trusted_path(str(path), private=True)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        private_fd(fd)
-        with os.fdopen(fd, "rb", closefd=False) as stream:
+        value = json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant)
+        require(isinstance(value, dict), "expected a JSON object")
+        return value
+
+    def private_fd(fd: int) -> None:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077 and info.st_nlink == 1,
+                "state file must be private, regular and singly linked")
+
+    def read_private(path: Path, limit: int) -> bytes:
+        trusted_path(str(path), private=True)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            private_fd(fd)
             value = stream.read(limit + 1)
         require(len(value) <= limit, "private file exceeds budget")
         return value
-    finally:
-        os.close(fd)
+
+    @contextmanager
+    def file_lock(directory_fd: int, name: str) -> Iterator[None]:
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     0o600, dir_fd=directory_fd)
+        try:
+            private_fd(fd)
+            until = time.monotonic() + 0.3
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    require(time.monotonic() < until, "state lock busy")
+                    time.sleep(0.01)
+            yield
+        finally:
+            os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -232,22 +255,28 @@ class Event:
 
 
 def normalize(mode: str, payload: dict) -> Event:
-    snake = "session_id" in payload
-    require(not ("session_id" in payload and "sessionId" in payload), "mixed host identity dialect")
-    session = payload.get("session_id" if snake else "sessionId")
-    require(text(session) and len(session.encode("utf-8")) <= 512, "host session identity unavailable")
-    if "hook_event_name" in payload:
-        accepted = {EVENT_NAMES[mode]}
-        if mode == "after-tool":
-            accepted.add("PostToolUseFailure")
-        require(payload["hook_event_name"] in accepted, "host event mismatch")
-    other = ("toolName", "toolArgs", "toolResult") if snake else ("tool_name", "tool_input", "tool_result")
-    require(not any(key in payload for key in other), "mixed host tool dialect")
-    tool = payload.get("tool_name" if snake else "toolName", "")
-    args = payload.get("tool_input" if snake else "toolArgs", {})
-    if isinstance(args, str):
-        args = parse_json(args)
-    require(isinstance(tool, str) and isinstance(args, dict), "invalid host tool fields")
+    name = EVENT_NAMES[mode]
+    if mode == "after-tool" and payload.get("hook_event_name") == "PostToolUseFailure":
+        name = "PostToolUseFailure"
+    require(payload.get("hook_event_name", name) == name, "host event mismatch")
+    if hook_state is not None:
+        # Leave prompt validation inside the lock so a bad prompt poisons pairing.
+        parsed = Payload.from_dict(payload, name)
+        require(parsed.session_id is not None, "host session identity unavailable")
+        session, snake = parsed.session_id, parsed.dialect == "claude"
+        tool, args = parsed.tool_name, parsed.tool_args
+    else:
+        snake = "session_id" in payload
+        require(not (snake and "sessionId" in payload), "mixed host identity dialect")
+        session = payload.get("session_id" if snake else "sessionId")
+        require(text(session) and len(session.encode("utf-8")) <= 512, "host session identity unavailable")
+        other = ("toolName", "toolArgs", "toolResult") if snake else ("tool_name", "tool_input", "tool_result")
+        require(not any(key in payload for key in other), "mixed host tool dialect")
+        tool = payload.get("tool_name" if snake else "toolName", "")
+        args = payload.get("tool_input" if snake else "toolArgs", {})
+        if isinstance(args, str):
+            args = parse_json(args)
+        require(isinstance(tool, str) and isinstance(args, dict), "invalid host tool fields")
     shared = any(key in payload for key in (
         "agent_id", "agentId", "agent_type", "agentType", "agent_name", "agentName",
         "parent_session_id", "parentSessionId",
@@ -310,6 +339,8 @@ class State:
             return False
 
     def read(self, name: str) -> bytes:
+        if hook_state is not None:
+            return hook_state.read_at(self.fd, name)
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
         try:
             private_fd(fd)
@@ -321,6 +352,8 @@ class State:
             os.close(fd)
 
     def write(self, name: str, raw: bytes) -> None:
+        if hook_state is not None:
+            return hook_state.write_at(self.fd, name, raw)
         require("/" not in name and name not in (".", ".."), "invalid private artifact name")
         try:
             self.read(name)  # Reject a hostile destination rather than replacing it.
@@ -345,18 +378,7 @@ class State:
 
     @contextmanager
     def locked(self) -> Iterator[dict]:
-        fd = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                     0o600, dir_fd=self.fd)
-        try:
-            private_fd(fd)
-            until = time.monotonic() + LOCK_TIMEOUT
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    require(time.monotonic() < until, "state lock busy")
-                    time.sleep(0.01)
+        with file_lock(self.fd, "lock"):
             try:
                 value = parse_json(self.read("state.json"))
             except FileNotFoundError:
@@ -381,8 +403,6 @@ class State:
                 sys.stdout.buffer.write(self.publication)
                 sys.stdout.buffer.flush()
                 self.publication = None
-        finally:
-            os.close(fd)
 
 
 def run_child(argv: list[str], cwd: Path, limit: int, timeout: float = CHILD_TIMEOUT) -> bytes:
@@ -686,6 +706,8 @@ class Parser(argparse.ArgumentParser):
 
 
 def main() -> int:
+    if not (hook_state.HAVE_FCNTL if hook_state is not None else fcntl is not None):
+        return 0
     try:
         parser = Parser(description=__doc__)
         parser.add_argument("--config")
