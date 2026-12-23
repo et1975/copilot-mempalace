@@ -18,6 +18,12 @@ import uuid
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "hooks" / "procedural_context.py"
+DISPATCH = SCRIPT.with_name("dispatch.py")
+EVENTS = {
+    "start": "sessionStart", "prompt": "userPromptSubmitted", "before-tool": "preToolUse",
+    "after-tool": "postToolUse", "failure": "postToolUseFailure", "compact": "preCompact",
+    "stop": "agentStop",
+}
 
 
 def encode(value):
@@ -40,6 +46,8 @@ def packet():
 
 
 class AdapterTests(unittest.TestCase):
+    dispatched = False
+
     def setUp(self):
         # Fail closed rather than allowing tempfile's fallback to the user's HOME or /tmp.
         base = os.environ.get("DREAMING_TEST_TMPDIR")
@@ -135,11 +143,14 @@ class AdapterTests(unittest.TestCase):
             }[mode]
         return payload
 
-    def invoke(self, mode, payload=None, *, config=True, timeout=5):
+    def command(self, mode, config=True):
         command = [sys.executable, str(SCRIPT), "--event", mode]
         if config:
             command += ["--config", str(self.config)]
-        result = subprocess.run(command, input=encode(payload or self.event(mode)),
+        return command
+
+    def invoke(self, mode, payload=None, *, config=True, timeout=5):
+        result = subprocess.run(self.command(mode, config), input=encode(payload or self.event(mode)),
                                 text=True, capture_output=True, cwd=self.repo,
                                 env=self.env, timeout=timeout)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -149,6 +160,13 @@ class AdapterTests(unittest.TestCase):
             self.assertNotIn("permissionDecision", result.stdout)
             self.assertNotIn("modifiedResult", parsed)
             self.assertNotIn("decision", parsed)
+            if self.dispatched:
+                if not parsed:
+                    self.assertEqual(parsed, {})
+                    result.stdout = ""
+                else:
+                    self.assertEqual(set(parsed), {"additionalContext"})
+                    self.assertTrue(parsed["additionalContext"].startswith("[procedural] "))
         return result
 
     def recorded_calls(self):
@@ -170,6 +188,10 @@ class AdapterTests(unittest.TestCase):
         standalone.mkdir()
         hook = standalone / "procedural_context.py"
         shutil.copyfile(SCRIPT, hook)
+        if self.dispatched:
+            shutil.copyfile(DISPATCH, standalone / DISPATCH.name)
+            for package in ("handlers", "_hooklib"):
+                shutil.copytree(SCRIPT.parent / package, standalone / package)
         checkout = self.root / "configured-checkout"
         checkout.mkdir()
         for path in (self.backend, self.result, *[
@@ -212,8 +234,6 @@ class AdapterTests(unittest.TestCase):
 
     def test_foreign_import_cache_cannot_override_configured_validator_or_dependencies(self):
         from types import ModuleType
-        module = self.load_adapter()
-        cfg = module.load_config(str(self.config), str(self.repo))
         foreign = {}
         for name in ("dream_metadata", "dream_procedural", "dream_procedural_guidance"):
             foreign[name] = ModuleType(name)
@@ -221,12 +241,22 @@ class AdapterTests(unittest.TestCase):
         foreign["dream_procedural_guidance"].validate_guidance = lambda *args, **kwargs: packet()
         prior_path = list(sys.path)
         with patch.dict(sys.modules, foreign):
-            for mode in ("prompt", "before-tool"):
-                module.handle(cfg, module.normalize(mode, self.event(mode)))
             malformed = dict(packet(), item_count=True)
-            with self.assertRaisesRegex(module.Unavailable, "count"):
-                module.handle(cfg, module.normalize("after-tool", self.event("after-tool")),
-                              lambda *args: encode(malformed).encode())
+            if self.dispatched:
+                self.result.write_text(encode(malformed))
+                self.invoke("prompt")
+                self.invoke("before-tool")
+                self.assertEqual(self.dispatch_here("after-tool"), {})
+                self.assertEqual([call[0] for call in self.recorded_calls()], ["guidance"])
+                self.assertEqual(list(self.state.rglob("guidance-*.json")), [])
+            else:
+                module = self.load_adapter()
+                cfg = module.load_config(str(self.config), str(self.repo))
+                for mode in ("prompt", "before-tool"):
+                    module.handle(cfg, module.normalize(mode, self.event(mode)))
+                with self.assertRaisesRegex(module.Unavailable, "count"):
+                    module.handle(cfg, module.normalize("after-tool", self.event("after-tool")),
+                                  lambda *args: encode(malformed).encode())
             for name, cached in foreign.items():
                 self.assertIs(sys.modules[name], cached)
             self.assertEqual(sys.path, prior_path)
@@ -366,7 +396,10 @@ class AdapterTests(unittest.TestCase):
 
     def test_documented_snake_dialect_preserves_wrapper(self):
         result = self.deliver(dialect="snake")
-        self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["hookEventName"], "PostToolUse")
+        if self.dispatched:
+            self.assertIn("additionalContext", json.loads(result.stdout))
+        else:
+            self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["hookEventName"], "PostToolUse")
         self.assertEqual(json.loads(self.pointer(result).read_text()), packet())
 
     def test_transport_success_does_not_make_semantic_errors_successful(self):
@@ -500,6 +533,17 @@ class AdapterTests(unittest.TestCase):
         return module
 
     def test_injected_runner_has_exact_read_only_argv_and_no_pretool_backend(self):
+        if self.dispatched:
+            self.invoke("prompt")
+            self.invoke("before-tool")
+            self.assertEqual(self.recorded_calls(), [])
+            self.assertIn("packet:", self.invoke("after-tool").stdout)
+            self.assertEqual(self.recorded_calls(), [[
+                "guidance", "--palace", str(self.palace), "--wing", "wing_demo",
+                "--repository", "owner/repo", "--task", "Implement evidence adapter",
+                "--max-items", "5", "--max-chars", "6000", "--max-bytes", "8192",
+            ]])
+            return
         module = self.load_adapter()
         cfg = module.load_config(str(self.config), str(self.repo))
         calls = []
@@ -551,7 +595,12 @@ class AdapterTests(unittest.TestCase):
             self.event("prompt", tool_name="mempalace_search"),
         ]
         for payload in payloads:
-            self.assertIn("unavailable", self.invoke("prompt", payload).stderr)
+            result = self.invoke("prompt", payload)
+            if self.dispatched:
+                # Invalid payloads are rejected before dispatch loads any handler.
+                self.assertEqual(result.stdout, "")
+            else:
+                self.assertIn("unavailable", result.stderr)
         self.assertEqual(list(self.state.iterdir()), [])
 
     def test_shared_identity_and_parallel_dispatch_never_create_parent_receipts(self):
@@ -725,7 +774,7 @@ class AdapterTests(unittest.TestCase):
 
     def test_actual_hook_working_directory_must_match_declared_scope(self):
         result = subprocess.run(
-            [sys.executable, str(SCRIPT), "--config", str(self.config), "--event", "prompt"],
+            self.command("prompt"),
             input=encode(self.event("prompt")), text=True, capture_output=True,
             cwd=self.root, env=self.env, timeout=3)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -786,7 +835,7 @@ class AdapterTests(unittest.TestCase):
 
     def start_after(self):
         proc = subprocess.Popen(
-            [sys.executable, str(SCRIPT), "--config", str(self.config), "--event", "after-tool"],
+            self.command("after-tool"),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, cwd=self.repo, env=self.env)
         proc.stdin.write(encode(self.event("after-tool")))
@@ -818,7 +867,7 @@ class AdapterTests(unittest.TestCase):
         (self.root / "release").touch()
         stdout, stderr = process.communicate(timeout=5)
         self.assertEqual(process.returncode, 0, stderr)
-        self.assertEqual(stdout, "")
+        self.assertEqual(stdout, "{}\n" if self.dispatched else "")
         self.assertIn("generation changed", stderr)
         self.assertEqual(list(self.state.rglob("guidance-*.json")), [])
         self.invoke("stop")
@@ -833,7 +882,7 @@ class AdapterTests(unittest.TestCase):
         self.invoke("before-tool", self.event("before-tool", toolName="run_factory"))
         (self.root / "release").touch()
         stdout, stderr = process.communicate(timeout=5)
-        self.assertEqual(stdout, "")
+        self.assertEqual(stdout, "{}\n" if self.dispatched else "")
         self.assertIn("generation changed", stderr)
         self.invoke("stop")
         self.assertEqual([c[0] for c in self.recorded_calls()], ["guidance"])
@@ -847,7 +896,7 @@ class AdapterTests(unittest.TestCase):
         second = self.start_after()
         second_stdout, second_stderr = second.communicate(timeout=3)
         self.assertEqual(second.returncode, 0, second_stderr)
-        self.assertEqual(second_stdout, "")
+        self.assertEqual(second_stdout, "{}\n" if self.dispatched else "")
         (self.root / "release").touch()
         first_stdout, first_stderr = first.communicate(timeout=3)
         self.assertEqual(first.returncode, 0, first_stderr)
@@ -890,8 +939,17 @@ class AdapterTests(unittest.TestCase):
             self.assertIsNone(other.poll(), "timeout killed an unrelated process")
             pid = int((self.root / "leaf.pid").read_text())
             status = Path(f"/proc/{pid}/stat")
-            if status.exists():
-                self.assertEqual(status.read_text().split(") ", 1)[1][0], "Z")
+            # Reaping the leader doesn't imply its descendants have been
+            # scheduled to process the same group SIGKILL yet.
+            until = time.monotonic() + 0.5
+            while True:
+                try:
+                    if status.read_text().split(") ", 1)[1][0] == "Z":
+                        break
+                except FileNotFoundError:
+                    break
+                self.assertLess(time.monotonic(), until, "backend descendant still alive")
+                time.sleep(0.01)
         finally:
             other.terminate()
             other.wait(timeout=3)
@@ -922,7 +980,10 @@ class AdapterTests(unittest.TestCase):
     def test_failed_bookkeeping_commit_never_publishes_packet(self):
         self.invoke("prompt")
         self.invoke("before-tool")
-        module = self.load_adapter()
+        if self.dispatched:
+            from handlers.procedural import adapter as module
+        else:
+            module = self.load_adapter()
         cfg = module.load_config(str(self.config), str(self.repo))
         original = module.State.write
         commits = 0
@@ -934,6 +995,13 @@ class AdapterTests(unittest.TestCase):
                 if commits == 2:
                     raise OSError("injected final commit failure")
             return original(store, name, raw)
+
+        if self.dispatched:
+            with patch.object(module.State, "write", failing_write):
+                self.assertEqual(self.dispatch_here("after-tool"), {})
+            path, = self.state.rglob("guidance-*.json")
+            self.assertIsNone(json.loads((path.parent / "state.json").read_text())["receipt"])
+            return
 
         output = io.BytesIO()
         wrapped = io.TextIOWrapper(output, encoding="utf-8")
@@ -994,7 +1062,132 @@ class AdapterTests(unittest.TestCase):
         self.assertLessEqual(example["hooks"]["postToolUse"][0]["timeoutSec"], 30)
 
 
+class DispatchAdapterTests(AdapterTests):
+    dispatched = True
+
+    def dispatch_here(self, mode):
+        """Use the real forked dispatcher while inheriting in-process fault injection."""
+        from dispatch import dispatch
+        cwd = Path.cwd()
+        try:
+            os.chdir(self.repo)
+            with patch.dict(os.environ, self.env, clear=True):
+                settings = {"version": 1, "handlers": {
+                    "procedural": {"config": {"path": str(self.config)}},
+                }}
+                return json.loads(dispatch(EVENTS[mode], encode(self.event(mode)).encode(), settings))
+        finally:
+            os.chdir(cwd)
+
+    def command(self, mode, config=True):
+        command = [sys.executable, "-I", str(SCRIPT.with_name(DISPATCH.name)), "--event", EVENTS[mode]]
+        if config:
+            path = self.root / "hooks.json"
+            if not path.exists():
+                self.write_dispatch_config({"path": str(self.config)})
+            command += ["--config", str(path)]
+        return command
+
+    def write_dispatch_config(self, config, **options):
+        path = self.root / "hooks.json"
+        path.write_text(encode({"version": 1, "handlers": {
+            "procedural": {"config": config, **options},
+            "save": {"enabled": False}, "reflex": {"enabled": False},
+        }}))
+        path.chmod(0o600)
+
+    def test_hook_example_exec_argv_drives_full_synthetic_lifecycle(self):
+        registration = json.loads(DISPATCH.with_name("mempalace-hooks.json").read_text())
+        self.write_dispatch_config({"path": str(self.config)})
+        self.env.update(COPILOT_MEMPALACE_HOOKS_CONFIG=str(self.root / "hooks.json"),
+                        COPILOT_HOOK_DIR=str(DISPATCH.parent))
+        for mode in ("start", "prompt", "before-tool", "after-tool", "stop"):
+            entry, = registration["hooks"][EVENTS[mode]]
+            result = subprocess.run(["/bin/sh", "-c", entry["command"]], input=encode(self.event(mode)),
+                                    text=True, capture_output=True, cwd=self.repo,
+                                    env=self.env, timeout=entry["timeoutSec"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            if mode == "after-tool":
+                self.assertEqual(json.loads(self.pointer(result).read_text()), packet())
+            else:
+                self.assertEqual(json.loads(result.stdout), {})
+        self.assertEqual([call[0] for call in self.recorded_calls()], ["guidance", "draft"])
+
+    def test_dispatch_routes_procedural_events(self):
+        self.write_dispatch_config(self.settings)
+        self.config.unlink()
+        self.invoke("start")
+        self.invoke("prompt", self.event("prompt", hook_event_name="userPromptSubmitted"))
+        self.invoke("before-tool")
+        self.assertEqual(json.loads(self.pointer(self.invoke("after-tool")).read_text()), packet())
+        self.invoke("compact")
+        self.invoke("stop")
+        self.assertEqual([call[0] for call in self.recorded_calls()], ["guidance", "draft"])
+
+    def test_validator_runs_with_configured_interpreter_not_dispatch(self):
+        python = self.root / "configured-python"
+        python.symlink_to(sys.executable)
+        self.settings["python"] = str(python)
+        self.write_config()
+        validator = self.root / "dream_procedural_guidance.py"
+        with validator.open("a") as source:
+            source.write("\nimport sys\nif sys.executable != " + repr(str(python)) +
+                         ":\n    raise ValueError('wrong validator runtime')\n")
+        self.assertEqual(json.loads(self.pointer(self.deliver()).read_text()), packet())
+        self.invoke("stop")
+        self.assertEqual([call[0] for call in self.recorded_calls()], ["guidance", "draft"])
+
+    def test_dispatch_without_procedural_config_stays_silent(self):
+        self.write_dispatch_config({}, enabled=True)
+        self.assertEqual(self.deliver().stdout, "")
+        self.assertEqual(list(self.state.iterdir()), [])
+        self.assertEqual(self.recorded_calls(), [])
+
+    def test_failed_event_drains_start_even_with_success_shaped_payload(self):
+        for dialect in ("camel", "snake"):
+            with self.subTest(dialect=dialect):
+                self.invoke("prompt")
+                self.invoke("before-tool")
+                payload = self.event("after-tool", dialect=dialect)
+                if dialect == "snake":
+                    payload["hook_event_name"] = "PostToolUseFailure"
+                before = len(self.recorded_calls())
+                self.invoke("failure", payload)
+                self.assertEqual(len(self.recorded_calls()), before)
+                self.invoke("before-tool")
+                self.assertEqual(json.loads(self.pointer(self.invoke("after-tool")).read_text()), packet())
+
+    def test_timeout_kills_only_invocation_tree_including_term_ignoring_descendant(self):
+        self.write_dispatch_config(self.settings, budget_ms={"post_tool": 600})
+        self.backend.write_text(
+            "import os, pathlib, signal, time\n"
+            "base = pathlib.Path(__file__).parent\n"
+            "if not os.fork():\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "    (base/'ready').touch()\n"
+            "    time.sleep(1)\n"
+            "    (base/'escaped').touch()\n"
+            "time.sleep(2)\n")
+        self.invoke("prompt")
+        self.invoke("before-tool")
+        other = subprocess.Popen(["sleep", "10"], cwd=self.root, env=self.env)
+        try:
+            started = time.monotonic()
+            result = self.invoke("after-tool", timeout=2)
+            self.assertLess(time.monotonic() - started, 1.5)
+            self.assertTrue((self.root / "ready").exists())
+            self.assertEqual(result.stdout, "")
+            time.sleep(1.05)
+            self.assertFalse((self.root / "escaped").exists())
+            self.assertIsNone(other.poll(), "timeout killed an unrelated process")
+        finally:
+            other.terminate()
+            other.wait(timeout=3)
+
+
 class CoreCliTests(unittest.TestCase):
+    adapter_class = AdapterTests
+
     def check_store_lifetime(self, *, captured):
         from datetime import datetime, timedelta, timezone
         import sqlite3
@@ -1014,7 +1207,7 @@ class CoreCliTests(unittest.TestCase):
         from test_dream_procedural_palace import installed_palace
         from test_dream_procedural_validate import GroundedFixture
 
-        adapter = AdapterTests()
+        adapter = self.adapter_class()
         adapter.setUp()
         self.addCleanup(adapter.doCleanups)
         fixture = GroundedFixture()
@@ -1130,6 +1323,10 @@ class CoreCliTests(unittest.TestCase):
 
     def test_core_cli_keeps_missing_store_pending_without_captured_task(self):
         self.check_store_lifetime(captured=False)
+
+
+class DispatchCoreCliTests(CoreCliTests):
+    adapter_class = DispatchAdapterTests
 
 
 if __name__ == "__main__":

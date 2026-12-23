@@ -206,7 +206,10 @@ def load_config(path: str | None, cwd: object) -> Config | None:
     except FileNotFoundError:
         # A configured-but-missing file is distinct from an omitted opt-in.
         raise Unavailable("configured file is missing") from None
-    data = parse_json(raw)
+    return config_from_dict(parse_json(raw), cwd)
+
+
+def config_from_dict(data: dict, cwd: object) -> Config | None:
     require(data.get("schema_version") == 1 and type(data.get("schema_version")) is int,
             "config schema_version must be 1")
     require(data.get("mode") in ("off", "guidance_drafts"), "invalid config mode")
@@ -383,7 +386,7 @@ class State:
                 pass
 
     @contextmanager
-    def locked(self) -> Iterator[dict]:
+    def locked(self, publish: Callable[[bytes], None] | None = None) -> Iterator[dict]:
         with file_lock(self.fd, "lock"):
             try:
                 value = parse_json(self.read("state.json"))
@@ -406,30 +409,45 @@ class State:
             self.write("state.json", raw)
             if self.publication is not None:
                 require(not self.uncertain(), "pairing became uncertain during guidance")
-                sys.stdout.buffer.write(self.publication)
-                sys.stdout.buffer.flush()
+                if publish is None:
+                    sys.stdout.buffer.write(self.publication)
+                    sys.stdout.buffer.flush()
+                else:
+                    publish(self.publication)
                 self.publication = None
 
 
-def run_child(argv: list[str], cwd: Path, limit: int, timeout: float = CHILD_TIMEOUT) -> bytes:
+def run_child(argv: list[str], cwd: Path, limit: int, timeout: float = CHILD_TIMEOUT,
+              *, stdin: bytes = b"") -> bytes:
     """Bound pipes and lifetime; kill only the invocation's newly created group."""
+    require(timeout > 0, "backend timeout")
+    until = time.monotonic() + timeout
     environment = os.environ.copy()
     environment.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                        HF_HUB_DISABLE_TELEMETRY="1")
-    proc = subprocess.Popen(argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+    proc = subprocess.Popen(argv, cwd=cwd, env=environment,
+                            stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             start_new_session=True, umask=0o077)
     output = bytearray()
     stderr_size = 0
-    until = time.monotonic() + timeout
     try:
         with selectors.DefaultSelector() as selector:
             selector.register(proc.stdout, selectors.EVENT_READ, True)
             selector.register(proc.stderr, selectors.EVENT_READ, False)
+            if proc.stdin:
+                os.set_blocking(proc.stdin.fileno(), False)
+                selector.register(proc.stdin, selectors.EVENT_WRITE)
             while selector.get_map():
                 remaining = until - time.monotonic()
                 require(remaining > 0, "backend timeout")
                 for key, _ in selector.select(min(remaining, 0.1)):
+                    if key.fileobj is proc.stdin:
+                        stdin = stdin[os.write(key.fd, stdin):]
+                        if not stdin:
+                            selector.unregister(proc.stdin)
+                            proc.stdin.close()
+                        continue
                     chunk = os.read(key.fileobj.fileno(), 4096)
                     if not chunk:
                         selector.unregister(key.fileobj)
@@ -453,9 +471,14 @@ def run_child(argv: list[str], cwd: Path, limit: int, timeout: float = CHILD_TIM
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        proc.wait()
         proc.stdout.close()
         proc.stderr.close()
+        if proc.stdin:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=0.05)
+        except subprocess.TimeoutExpired:
+            raise Unavailable("backend cleanup timeout") from None
 
 
 Runner = Callable[[list[str], Path, int], bytes]
@@ -505,6 +528,9 @@ def validate_guidance(raw: bytes, repository: str, procedure: Path) -> dict:
     finally:
         for module in modules.values():
             sys.modules.pop(module.__name__, None)
+
+
+Validator = Callable[[bytes, str, Path], dict]
 
 
 def search_succeeded(event: Event) -> bool:
@@ -592,7 +618,7 @@ def draft(config: Config, store: State, receipt: dict, runner: Runner) -> None:
     print(f"[procedural-context] review-only draft: {store.path / output_name}", file=sys.stderr)
 
 
-def checked_receipt(config: Config, store: State, value: dict) -> dict:
+def checked_receipt(config: Config, store: State, value: dict, validator: Validator) -> dict:
     receipt = value["receipt"]
     require(isinstance(receipt, dict) and receipt.get("schema_version") == 1
             and receipt.get("repository") == config.scope.repository
@@ -605,8 +631,8 @@ def checked_receipt(config: Config, store: State, value: dict) -> dict:
     attempt = value["attempt"]
     require(isinstance(attempt, str) and re.fullmatch(r"[a-f0-9]{32}", attempt) is not None,
             "receipt has no delivery attempt")
-    packet = validate_guidance(store.read(f"guidance-{attempt}.json"),
-                               config.scope.repository, config.procedure)
+    packet = validator(store.read(f"guidance-{attempt}.json"),
+                       config.scope.repository, config.procedure)
     require(receipt.get("guidance_as_of") == packet["as_of"]
             and receipt.get("delivered_rule_ids") == [
                 item["rule_id"] for item in packet["rules"] + packet["anti_patterns"]],
@@ -614,7 +640,9 @@ def checked_receipt(config: Config, store: State, value: dict) -> dict:
     return receipt
 
 
-def handle(config: Config, event: Event, runner: Runner = run_child) -> bytes:
+def handle(config: Config, event: Event, runner: Runner = run_child, *,
+           validator: Validator = validate_guidance,
+           publish: Callable[[bytes], None] | None = None) -> bytes:
     store = State(config, event)
     snapshot = None
     receipt_to_draft = None
@@ -629,7 +657,7 @@ def handle(config: Config, event: Event, runner: Runner = run_child) -> bytes:
             elif event.mode in ("stop", "compact", "start"):
                 if (event.mode != "start" and value["receipt"] is not None
                         and not value["drafted"] and not value["disabled"]):
-                    receipt_to_draft = checked_receipt(config, store, value)
+                    receipt_to_draft = checked_receipt(config, store, value, validator)
                     value["drafted"] = True
                 if event.mode in ("compact", "start"):
                     invalidate(value)
@@ -677,12 +705,12 @@ def handle(config: Config, event: Event, runner: Runner = run_child) -> bytes:
             "--max-bytes", "8192",
         ]
         raw = runner(argv, config.scope.root, MAX_PACKET)
-        data = validate_guidance(raw, config.scope.repository, config.procedure)
+        data = validator(raw, config.scope.repository, config.procedure)
         name = f"guidance-{snapshot['attempt']}.json"
         output = context_output(
             event, f"[procedural-context] {data['status']}; offered; not read, intended, applied or helpful. "
             f"Read fully; use task-guidance/use-check before advised action. Complete packet: {store.path / name}")
-        with store.locked() as value:
+        with store.locked(publish) as value:
             if value["disabled"] or any(value[key] != snapshot[key] for key in (
                     "generation", "task_digest", "attempt")):
                 print("[procedural-context] unavailable: generation changed during guidance", file=sys.stderr)
@@ -743,4 +771,14 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--validate-packet":
+        # Private child protocol: only the configured interpreter may load
+        # checkout validators; packet contents stay off the command line.
+        try:
+            validate_guidance(sys.stdin.buffer.read(MAX_PACKET + 1), sys.argv[2], Path(sys.argv[3]))
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"error": str(exc)}))
+        else:
+            print('{"valid":true}')
+        raise SystemExit(0)
     raise SystemExit(main())
