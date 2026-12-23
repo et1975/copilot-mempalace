@@ -1,12 +1,14 @@
-"""Read complete logical drawers through a MemPalace hub, never local storage."""
+"""Read and append complete logical drawers through a MemPalace hub only."""
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Iterable, Protocol
 
 from mempalace.config import wing_aliases
 
 from dream_hub import hub_call
-from dream_metadata import assemble_exact_chunks, content_hash
+from dream_metadata import (assemble_exact_chunks, canonical_json, content_hash,
+                            decode_dream_metadata, strict_json)
+from dream_procedural import ProceduralEvent, ReviewPayload, parse_event
 
 
 @dataclass(frozen=True)
@@ -29,14 +31,36 @@ class StoreHealth:
     capabilities: frozenset[str]
 
 
+@dataclass(frozen=True)
+class AppendResult:
+    drawer_id: str
+    created: bool
+
+
+@dataclass(frozen=True)
+class EventHistory:
+    events: tuple[ProceduralEvent, ...]
+    duplicate_create: tuple[str, ...]
+
+
 class ProceduralStore(Protocol):
     def list_room(self, wing: str, room: str, *, page_size: int = 200) -> list[StoredDrawer]: ...
     def get(self, drawer_id: str) -> StoredDrawer: ...
     def health(self) -> StoreHealth: ...
+    def append(self, wing: str, room: str, body: str, metadata: dict, *,
+               expected_heads: frozenset[str] | None = None) -> AppendResult: ...
 
 
 class StoreUnavailable(RuntimeError):
-    """The hub could not service this read."""
+    """The hub could not service this request."""
+
+
+class UnknownOutcome(StoreUnavailable):
+    """An append may have committed but the hub did not confirm it."""
+
+
+class HeadConflict(ValueError):
+    """A review does not reference every current head of its rule."""
 
 
 class StorageIntegrity(ValueError):
@@ -52,6 +76,82 @@ class _ListingChanged(StorageIntegrity):
 
 def _text(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def _content(body, metadata):
+    # The hub has no metadata argument; retain the v1 canonical trailer.
+    return f"{body}\n\n<!--dreaming-meta: {canonical_json(metadata)}-->" if metadata else body
+
+
+def _event(body, metadata, *, writing=False):
+    if "kind" not in metadata and "event" not in metadata:
+        data = strict_json(body)
+        if body != canonical_json(data) or (writing and metadata):
+            raise ValueError("noncanonical procedural event")
+        return parse_event(data)
+
+    # Existing v1 drawers carry the canonical envelope natively or in a trailer.
+    from dream_procedural_palace import record_data
+
+    if (metadata.get("kind") != "procedural_event" or type(metadata.get("schema_version")) is not int
+            or metadata["schema_version"] != 1):
+        raise ValueError("invalid procedural metadata/schema version")
+    event = parse_event(metadata.get("event"))
+    text, meta = record_data(event)
+    if writing and (body != text or metadata != meta):
+        raise ValueError("noncanonical procedural event")
+    if not writing and body not in (text, _content(text, meta)):
+        raise ValueError("procedural body/chunk reconstruction mismatch")
+    return event
+
+
+def _records(drawers):
+    records = []
+    digests = {}
+    for row in drawers:
+        try:
+            meta = decode_dream_metadata({"text": row.body, "metadata": row.metadata})
+            event = _event(row.body, meta)
+        except ValueError as exc:
+            raise StorageIntegrity(f"invalid procedural drawer {row.id}: {exc}") from exc
+        if digests.setdefault(event.event_id, event.digest) != event.digest:
+            raise StorageIntegrity("conflicting procedural event ID")
+        records.append((row.id, event))
+    return sorted(records, key=lambda item: (item[1].recorded_at, item[0]))
+
+
+def event_history(drawers: Iterable[StoredDrawer]) -> EventHistory:
+    """Fold logical event drawers, preserving losing creation IDs for status."""
+    seen, created = set(), set()
+    events, duplicates = [], []
+    for key, event in _records(drawers):
+        if event.event_id in seen:
+            continue
+        seen.add(event.event_id)
+        if event.event_kind == "proposal":
+            if event.rule_id in created:
+                duplicates.append(key)
+                continue
+            created.add(event.rule_id)
+        events.append(event)
+    return EventHistory(tuple(events), tuple(duplicates))
+
+
+def _preflight(drawers, event, expected):
+    reviews, parents = set(), set()
+    for key, prior in _records(drawers):
+        if prior.event_id == event.event_id:
+            if prior.digest != event.digest:
+                raise StorageIntegrity("conflicting procedural event ID")
+            # Exact retries include native/legacy copies and superseded reviews.
+            return AppendResult(key, False)
+        if prior.rule_id == event.rule_id and isinstance(prior.payload, ReviewPayload):
+            reviews.add(prior.event_id)
+            parents.update(prior.payload.parent_review_ids)
+    heads = reviews - parents
+    if (expected is not None and expected != heads) or (
+            isinstance(event.payload, ReviewPayload) and set(event.payload.parent_review_ids) != heads):
+        raise HeadConflict("review must reference every current review head")
 
 
 def _scope(row):
@@ -125,13 +225,58 @@ class HubStore:
     def __init__(self, call=hub_call):
         self.call = call
 
-    def _read(self, tool, args):
+    def append(self, wing: str, room: str, body: str, metadata: dict, *,
+               expected_heads: frozenset[str] | None = None) -> AppendResult:
+        if not all(map(_text, (wing, room, body))) or not isinstance(metadata, dict):
+            raise ValueError("explicit wing, room, body and metadata required")
+        if room == "procedural" or expected_heads is not None:
+            event = _event(body, metadata, writing=True)
+            # Fast failure only, not CAS. Concurrent siblings remain separate heads.
+            prior = _preflight(self.list_room(wing, room), event, expected_heads)
+            if prior is not None:
+                return prior
+        author = {"procedural-sources": "dream-procedure-source",
+                  "procedural-receipts": "dream-procedure-receipt"}.get(room, "dream-procedure")
+        content = _content(body, metadata)
+        args = {"wing": wing, "room": room, "content": content, "added_by": author}
+        for attempt in range(3):
+            try:
+                value = self._add(args.copy())
+            except StoreUnavailable as exc:
+                if attempt:
+                    raise UnknownOutcome(f"unknown_outcome: {exc}") from exc
+                raise
+            if value is not None:
+                key = value.get("drawer_id")
+                if not _text(key) or value.get("partial") or value.get("sqlite_integrity_failed"):
+                    raise StorageIntegrity("invalid append reply")
+                if not any(row.id == key and row.body == content and row.metadata.get("added_by") == author
+                           for row in self.list_room(wing, room)):
+                    raise StorageIntegrity("append readback missing or changed")
+                return AppendResult(key, value.get("reason") != "already_exists")
+        raise UnknownOutcome("unknown_outcome")
+
+    def _call(self, tool, args):
         try:
             result = self.call(tool, args)
         except (OSError, ValueError, RuntimeError) as exc:
             raise StoreUnavailable("hub_unavailable") from exc
         if not result.handled:
             raise StoreUnavailable("hub_unavailable")
+        return result
+
+    def _add(self, args):
+        result = self._call("mempalace_add_drawer", args)
+        if result.unknown_outcome:
+            return None
+        value = result.value
+        if not isinstance(value, dict) or value.get("success") is not True or value.get("error"):
+            error = value.get("error") if isinstance(value, dict) else None
+            raise StoreUnavailable(f"hub_refused: {error or 'add_drawer'}")
+        return value
+
+    def _read(self, tool, args):
+        result = self._call(tool, args)
         if result.unknown_outcome:
             raise StoreUnavailable("unknown_outcome")
         value = result.value

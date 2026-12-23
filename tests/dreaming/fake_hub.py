@@ -1,4 +1,4 @@
-"""Scriptable hub boundary using the installed list/get tools over in-memory rows."""
+"""Scriptable hub boundary using the installed list/get/add tools over in-memory rows."""
 
 from collections import defaultdict, deque
 from copy import deepcopy
@@ -34,6 +34,14 @@ class FakeHub:
     def seed(self, drawer_id, body, *, wing="project", room="procedural", **metadata):
         self.rows[drawer_id] = (body, {"wing": wing, "room": room, **metadata})
 
+    def upsert(self, *, ids, documents, metadatas):
+        for key, body, meta in zip(ids, documents, metadatas, strict=True):
+            self.seed(key, body, **meta)
+
+    def interleave(self, write):
+        """Run a second writer after the next preflight, just before its add."""
+        self.responses["mempalace_add_drawer"].append(lambda *_: write())
+
     def get(self, *, ids=None, where=None, include=None, limit=None, offset=0):
         selected = [key for key, (_, meta) in self.rows.items()
                     if (ids is None or key in ids) and _matches(meta, where)]
@@ -55,6 +63,8 @@ class FakeHub:
             value = self.server.tool_list_drawers(**args)
         elif tool == "mempalace_get_drawers":
             value = self.server.tool_get_drawers(**args)
+        elif tool == "mempalace_add_drawer":
+            value = self.server.tool_add_drawer(**args)
         else:
             raise AssertionError(f"unexpected hub tool: {tool}")
         return HubResult(True, value, False)
@@ -74,7 +84,10 @@ def fake_hub(monkeypatch, tmp_path):
         os.close(fd)
         sys.stdout = stdout
     hub = FakeHub(mcp_server)
-    monkeypatch.setattr(mcp_server, "_get_collection", lambda: hub)
+    monkeypatch.setattr(mcp_server, "_get_collection", lambda create=False: hub)
+    monkeypatch.setattr(mcp_server, "_wal_log", lambda *_: None)
+    monkeypatch.setattr(mcp_server, "_wal_result", lambda *_: None)
+    monkeypatch.setattr(mcp_server, "_invalidate_overview_caches", lambda: None)
     monkeypatch.setattr(mcp_server, "_is_chroma_backend", lambda: False)
     monkeypatch.setattr(mcp_server, "_palace_known_wings",
                         lambda: {meta["wing"] for _, meta in hub.rows.values()})

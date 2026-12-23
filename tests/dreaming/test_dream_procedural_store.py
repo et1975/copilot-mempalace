@@ -1,15 +1,23 @@
-"""Read-only procedural storage over the public MemPalace hub tool contract."""
+"""Procedural storage over the public MemPalace hub tool contract."""
 
+from datetime import timedelta
 from hashlib import sha256
 
 import pytest
+from mempalace.ids import make_drawer_id_from_content
 
+import dream_procedural_store as storage
 from dream_hub import HubResult
+from dream_metadata import canonical_json
+from dream_procedural import Policy, project_rules
+from dream_procedural_palace import record_data
 from dream_procedural_store import HubStore, StorageIntegrity, StoreUnavailable
 from fake_hub import fake_hub
+from test_dream_procedural import NOW, definition, event_data, parsed
 
 LIST = "mempalace_list_drawers"
 GET = "mempalace_get_drawers"
+ADD = "mempalace_add_drawer"
 
 
 def test_health_unavailable_when_not_handled(fake_hub):
@@ -204,3 +212,202 @@ def test_room_scope_changed_before_hydration_is_not_returned(fake_hub):
     fake_hub.responses[GET].append(lambda hub, _: hub.seed("x", "other", wing="other"))
     with pytest.raises(StorageIntegrity):
         HubStore(fake_hub).list_room("project", "procedural")
+
+
+def _append(store, event, heads=None):
+    return store.append("project", "procedural", *record_data(event), expected_heads=heads)
+
+
+def test_identical_retry_returns_same_drawer_id(fake_hub, monkeypatch):
+    monkeypatch.setattr(type(fake_hub.server._config), "chunk_size", 400)
+    store = HubStore(fake_hub)
+    event = parsed()
+    first = _append(store, event)
+    second = _append(store, event)
+    assert first.created and not second.created
+    row, = store.list_room("project", "procedural")
+    body, metadata = record_data(event)
+    wire = f"{body}\n\n<!--dreaming-meta: {canonical_json(metadata)}-->"
+    assert row.body == wire and len(row.metadata["chunk_ids"]) > 1
+    assert row.metadata["added_by"] == "dream-procedure"
+    assert first.drawer_id == second.drawer_id == row.id == make_drawer_id_from_content(
+        "project", "procedural", wire)
+
+
+def test_unknown_outcome_retries_identical_body(fake_hub):
+    writes = []
+
+    def call(tool, args):
+        result = fake_hub(tool, args)
+        if tool == ADD:
+            writes.append(args.copy())
+            if len(writes) == 1:
+                assert result.value["success"]
+                return HubResult(True, None, True)
+        return result
+
+    result = _append(HubStore(call), parsed())
+    assert not result.created
+    assert len(writes) == 2 and writes[0] == writes[1]
+    assert len(HubStore(fake_hub).list_room("project", "procedural")) == 1
+
+
+def test_append_unknown_outcome_stops_after_two_retries(fake_hub):
+    fake_hub.responses[ADD].extend([HubResult(True, None, True)] * 3)
+    with pytest.raises(storage.UnknownOutcome):
+        _append(HubStore(fake_hub), parsed())
+    assert sum(tool == ADD for tool, _ in fake_hub.calls) == 3
+
+
+@pytest.mark.parametrize("last_reply", [
+    HubResult(False, None, False), HubResult(True, {"success": False, "error": "refused"}, False),
+])
+def test_append_refused_retry_does_not_disprove_first_write(fake_hub, last_reply):
+    fake_hub.responses[ADD].extend([HubResult(True, None, True), last_reply])
+    with pytest.raises(storage.UnknownOutcome):
+        _append(HubStore(fake_hub), parsed())
+    assert sum(tool == ADD for tool, _ in fake_hub.calls) == 2
+
+
+def test_refusal_surfaces_error(fake_hub):
+    fake_hub.responses[ADD].append(HubResult(True, {"success": False, "error": "read only"}, False))
+    with pytest.raises(StoreUnavailable, match="read only"):
+        _append(HubStore(fake_hub), parsed())
+    assert sum(tool == ADD for tool, _ in fake_hub.calls) == 1
+
+
+@pytest.mark.parametrize("existing", [None, "wrong content"])
+def test_append_requires_exact_readback(fake_hub, existing):
+    if existing:
+        fake_hub.seed("claimed", existing, room="procedural-sources", added_by="dream-procedure-source")
+    fake_hub.responses[ADD].append(HubResult(True, {"success": True, "drawer_id": "claimed"}, False))
+    with pytest.raises(StorageIntegrity):
+        HubStore(fake_hub).append("project", "procedural-sources", "expected", {})
+    assert [tool for tool, _ in fake_hub.calls].count(ADD) == 1
+
+
+@pytest.mark.parametrize("room,author", [
+    ("procedural-sources", "dream-procedure-source"),
+    ("procedural-receipts", "dream-procedure-receipt"),
+])
+def test_append_preserves_provenance_and_replays_through_the_hub(fake_hub, room, author):
+    store = HubStore(fake_hub)
+    first = store.append("project", room, "evidence", {"schema_version": 1, "key": "π"})
+    second = store.append("project", room, "evidence", {"key": "π", "schema_version": 1})
+    assert first.created and not second.created and first.drawer_id == second.drawer_id
+    row, = store.list_room("project", room)
+    assert row.metadata["added_by"] == author
+    assert row.body == 'evidence\n\n<!--dreaming-meta: {"key":"π","schema_version":1}-->'
+    assert [tool for tool, _ in fake_hub.calls].count(ADD) == 2
+
+
+def test_append_content_collision_with_wrong_author_is_not_a_valid_receipt(fake_hub):
+    key = make_drawer_id_from_content("project", "procedural-receipts", "receipt")
+    fake_hub.seed(key, "receipt", room="procedural-receipts", added_by="other")
+    with pytest.raises(StorageIntegrity):
+        HubStore(fake_hub).append("project", "procedural-receipts", "receipt", {})
+
+
+def test_append_fast_fail_head_conflict(fake_hub):
+    store = HubStore(fake_hub)
+    _append(store, parsed())
+    _append(store, parsed("review", 2), frozenset())
+    with pytest.raises(storage.HeadConflict):
+        _append(store, parsed("review", 3), frozenset())
+    assert [tool for tool, _ in fake_hub.calls].count(ADD) == 2
+
+
+def test_append_existing_native_record_does_not_duplicate_or_reuse_event_id(fake_hub):
+    store = HubStore(fake_hub)
+    event = parsed()
+    body, metadata = record_data(event)
+    fake_hub.seed("native", body, added_by="dream-procedure", **metadata)
+    prior = _append(store, event)
+    assert prior.drawer_id == "native" and not prior.created
+    with pytest.raises(StorageIntegrity, match="conflicting"):
+        _append(store, parsed(origin_drawer_ids=["other"]))
+    assert not any(tool == ADD for tool, _ in fake_hub.calls)
+
+
+def test_append_canonical_json_and_legacy_reviews_share_one_head_set(fake_hub):
+    store = HubStore(fake_hub)
+    _append(store, parsed())
+    review = parsed("review", 2)
+    wire = canonical_json(event_data("review", 2))
+    result = store.append("project", "procedural", wire, {}, expected_heads=frozenset())
+    assert store.get(result.drawer_id).body == wire
+    _append(store, parsed("review", 3, parent_review_ids=[review.event_id]),
+            frozenset({review.event_id}))
+    assert not _append(store, review, frozenset()).created
+    rows = store.list_room("project", "procedural")
+    assert len(rows) == 3
+    history = storage.event_history(rows)
+    assert review in history.events
+
+
+def test_append_rejects_noncanonical_event_metadata_before_write(fake_hub):
+    body, metadata = record_data(parsed())
+    with pytest.raises(ValueError):
+        HubStore(fake_hub).append("project", "procedural", body, dict(metadata, unexpected="extra"))
+    assert not fake_hub.rows
+
+
+def test_append_review_heads_are_scoped_to_the_rule(fake_hub):
+    store = HubStore(fake_hub)
+    _append(store, parsed())
+    _append(store, parsed("review", 2), frozenset())
+    rule = definition(statement="Different scope.")
+    _append(store, parsed(number=3, rule=rule))
+    _append(store, parsed("review", 4, rule=rule), frozenset())
+    assert len(store.list_room("project", "procedural")) == 4
+
+
+def test_concurrent_reviews_fork_heads_no_loss(fake_hub):
+    store = HubStore(fake_hub)
+    _append(store, parsed())
+    head = parsed("review", 2)
+    _append(store, head, frozenset())
+    prior = frozenset({head.event_id})
+    left = parsed("review", 3, parent_review_ids=[head.event_id])
+    right = parsed("review", 4, parent_review_ids=[head.event_id])
+    fake_hub.interleave(lambda: _append(HubStore(fake_hub), right, prior))
+    _append(store, left, prior)
+    history = storage.event_history(store.list_room("project", "procedural"))
+    state, = project_rules(history.events, as_of=NOW, policy=Policy()).rules
+    heads = frozenset({left.event_id, right.event_id})
+    assert frozenset(state.review_heads) == heads
+    stale = parsed("review", 5, parent_review_ids=[left.event_id])
+    with pytest.raises(ValueError, match="review must reference every current review head"):
+        _append(store, stale, heads)
+    _append(store, parsed("review", 6, parent_review_ids=sorted(heads)), heads)
+    assert not _append(store, left, prior).created
+
+
+def test_projection_independent_of_listing_order(fake_hub):
+    store = HubStore(fake_hub)
+    proposal, review = parsed(), parsed("review", 2)
+    body, metadata = record_data(proposal)
+    fake_hub.seed("legacy", body, added_by="dream-procedure", **metadata)
+    _append(store, review, frozenset())
+    _append(store, parsed("outcome", 3))
+    rows = store.list_room("project", "procedural")
+    history = storage.event_history(rows)
+    assert history == storage.event_history(reversed(rows))
+    assert set(history.events) == {proposal, review, parsed("outcome", 3)}
+    assert history.events[-1] == proposal  # Same timestamp; "legacy" follows drawer_*.
+
+
+@pytest.mark.parametrize("earlier", [True, False])
+def test_concurrent_rule_create_deterministic_winner(fake_hub, earlier):
+    store = HubStore(fake_hub)
+    first = parsed(number=7, at=NOW - timedelta(days=int(earlier)))
+    second = parsed(number=8)
+    fake_hub.interleave(lambda: _append(HubStore(fake_hub), second, frozenset()))
+    _append(store, first, frozenset())
+    rows = store.list_room("project", "procedural")
+    assert len(rows) == 2
+    history = storage.event_history(reversed(rows))
+    first_by_id = min(rows, key=lambda r: r.id)
+    winner = first if earlier or first.event_id in first_by_id.body else second
+    assert history.events == (winner,)
+    assert history.duplicate_create == tuple(r.id for r in rows if winner.event_id not in r.body)
