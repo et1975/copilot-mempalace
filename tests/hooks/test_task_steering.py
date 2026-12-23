@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -74,6 +76,21 @@ class Harness:
             [sys.executable, str(SCRIPT), "--config", str(self.config), "--event", event],
             input=json.dumps(payload), capture_output=True, text=True, timeout=30)
 
+    def dispatch(self, event, payload, **options):
+        path = self.root / "hooks.config.json"
+        path.write_text(json.dumps({"version": 1, "handlers": {
+            "steering": {"config": json.loads(self.config.read_text()), **options},
+            "procedural": {"enabled": False},
+        }}))
+        path.chmod(0o600)
+        result = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT.with_name("dispatch.py")),
+             "--config", str(path), "--event", event],
+            env={**os.environ, "COPILOT_HOME": str(self.root), "COPILOT_MEMPALACE_HOOKS_DISABLE": ""},
+            input=json.dumps(payload), capture_output=True, text=True, timeout=5)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
 
 def copilot(**extra):
     return {"sessionId": SESSION, "timestamp": 1, "cwd": "/w", "toolName": "bash",
@@ -98,6 +115,74 @@ def context(result: subprocess.CompletedProcess) -> str | None:
 @pytest.fixture
 def hook(tmp_path):
     return Harness(tmp_path)
+
+
+def test_steering_disabled_by_default(hook):
+    hook.respond(frame(row()))
+    assert hook.dispatch("postToolUse", copilot(agentId=AGENT)) == {}
+    assert hook.dispatch("userPromptSubmitted", copilot(prompt="go")) == {}
+    assert hook.calls() == 0 and not hook.state.exists()
+
+
+def test_parent_failure_does_not_consume_legacy_notification(hook):
+    hook.respond(frame(row()))
+    assert context(hook.run("after-tool-failure", copilot())) is None
+    assert hook.calls() == 0
+    assert "tsk_a" in context(hook.run("prompt", copilot(prompt="go")))
+
+
+def test_steering_enabled_legacy_equivalence(hook, tmp_path):
+    other = tmp_path / "dispatched"
+    other.mkdir()
+    routed = Harness(other)
+
+    def compare(legacy_event, event, payload):
+        text = context(hook.run(legacy_event, payload))
+        expected = {"additionalContext": f"[steering] {text}"} if text else {}
+        assert routed.dispatch(event, payload, enabled=True) == expected
+        assert routed.calls() == hook.calls()
+
+    for target in (hook, routed):
+        target.respond(frame(row(), row(task="ignored", session=OTHER)))
+    compare("after-tool", "postToolUse", copilot(agentId=AGENT))
+    compare("after-tool-failure", "postToolUseFailure", claude("PostToolUseFailure", agent_id=AGENT))
+    compare("after-tool-failure", "postToolUseFailure", copilot())
+    assert hook.calls() == 0
+    compare("prompt", "userPromptSubmitted", copilot(prompt="go"))
+    compare("after-tool", "postToolUse", copilot())
+    for target in (hook, routed):
+        target.respond(frame(row(level="far_over", ratio=2.4)))
+    compare("after-tool", "postToolUse", claude())
+    assert hook.calls() == 3
+
+
+def test_steering_caps_slow_cli_by_inline_budget(hook):
+    hook.respond("SLEEP")
+    start = time.monotonic()
+    assert hook.dispatch("postToolUse", copilot(), enabled=True, budget_ms={"postToolUse": 200}) == {}
+    assert time.monotonic() - start < 1.5
+    assert hook.calls() == 1
+    hook.respond(frame(row()))
+    assert "tsk_a" in hook.dispatch("postToolUse", copilot(), enabled=True)["additionalContext"]
+
+
+def test_steering_caps_ledger_wait_by_inline_budget(hook, monkeypatch):
+    from _hooklib.state import locked_bytes
+    from dispatch import dispatch
+
+    monkeypatch.setenv("COPILOT_HOME", str(hook.root))
+    monkeypatch.delenv("COPILOT_MEMPALACE_HOOKS_DISABLE", raising=False)
+    settings = {"handlers": {
+        "steering": {"enabled": True, "config": json.loads(hook.config.read_text()),
+                     "budget_ms": {"postToolUseFailure": 20}},
+        "procedural": {"enabled": False},
+    }}
+    with locked_bytes(hook.state, f"{SESSION}.json"):
+        start = time.monotonic()
+        assert dispatch("postToolUseFailure", json.dumps(copilot(agentId=AGENT)).encode(),
+                        settings) == "{}"
+        assert time.monotonic() - start < 0.2
+    assert not (hook.state / f"{SESSION}.json").exists()
 
 
 def test_subagent_events_only_count_and_never_emit(hook):

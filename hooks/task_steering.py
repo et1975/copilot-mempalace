@@ -7,7 +7,9 @@ never emit. Parent events read a throttled ``mempalace-tasks list
 --needs-attention --json`` snapshot and surface each over-estimate attempt of
 this session once per (task, attempt, level).
 
-Config: ``--config PATH`` or ``MPTASK_STEERING_CONFIG``; no config means off.
+Dispatcher: set ``handlers.steering.enabled`` to true and put the following
+object in ``handlers.steering.config``. Standalone: ``--config PATH`` or
+``MPTASK_STEERING_CONFIG``; no config means off.
 Shape (see ``task-steering.json.example`` for hook registration)::
 
     {"command": ["/abs/sidecar/.venv/bin/mempalace-tasks", "--config", "/abs/mptask.json"],
@@ -32,11 +34,14 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Callable, Iterator
+from typing import TYPE_CHECKING, Callable, Iterator
+
+if TYPE_CHECKING:
+    from _hooklib.budget import Deadline
 
 if str(Path(__file__).parent) in sys.path and Path(__file__).with_name("_hooklib").is_dir():
     try:
-        from _hooklib.state import locked_bytes
+        from _hooklib.state import LOCK_TIMEOUT, locked_bytes
         from _hooklib.payload import MAX_INPUT
     except BaseException:
         if __name__ == "__main__":
@@ -45,6 +50,7 @@ if str(Path(__file__).parent) in sys.path and Path(__file__).with_name("_hooklib
 else:
     # A legacy installation may consist of this script alone.
     locked_bytes = None
+    LOCK_TIMEOUT = 0.3
     MAX_INPUT = 1024 * 1024
 
 LEVELS = frozenset({"over", "far_over"})
@@ -65,11 +71,23 @@ class Skip(Exception):
     """Expected abstention."""
 
 
+def bounded_timeout(limit: float, deadline: Deadline | None) -> float:
+    if deadline is None:
+        return limit
+    remaining = deadline.remaining_ms()
+    if not remaining:
+        raise Skip("steering budget exhausted")
+    return min(limit, remaining / 1000)
+
+
 def load_config(path: str | None) -> dict:
     path = path or os.environ.get("MPTASK_STEERING_CONFIG")
     if not path:
         raise Skip("steering is off without a config")
-    config = json.loads(Path(path).read_text())
+    return parse_config(json.loads(Path(path).read_text()))
+
+
+def parse_config(config: dict) -> dict:
     command = config.get("command")
     if not (isinstance(command, list) and command and all(isinstance(a, str) and a for a in command)):
         raise Skip("config.command must be a non-empty argv list")
@@ -100,7 +118,8 @@ def normalize(payload: object) -> dict:
 
 
 @contextmanager
-def _single_file_ledger(directory: Path, name: str) -> Iterator[tuple[bytes, Callable[[bytes], None]]]:
+def _single_file_ledger(directory: Path, name: str, timeout: float
+                        ) -> Iterator[tuple[bytes, Callable[[bytes], None]]]:
     """Compatibility for a copied script with no adjacent hook package."""
     import fcntl
 
@@ -123,7 +142,7 @@ def _single_file_ledger(directory: Path, name: str) -> Iterator[tuple[bytes, Cal
                       os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(lock_fd, "r+b") as lock:
         check_private(os.fstat(lock_fd))
-        deadline = time.monotonic() + 0.3
+        deadline = time.monotonic() + timeout
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -165,9 +184,11 @@ def _single_file_ledger(directory: Path, name: str) -> Iterator[tuple[bytes, Cal
 
 
 @contextmanager
-def locked_state(directory: Path, session: str) -> Iterator[tuple[dict, Callable[[], None]]]:
+def locked_state(directory: Path, session: str, deadline: Deadline | None = None
+                 ) -> Iterator[tuple[dict, Callable[[], None]]]:
     ledger = locked_bytes or _single_file_ledger
-    with ledger(directory, f"{SAFE.sub('_', session)[:96]}.json") as (raw, write):
+    timeout = bounded_timeout(LOCK_TIMEOUT, deadline)
+    with ledger(directory, f"{SAFE.sub('_', session)[:96]}.json", timeout) as (raw, write):
         try:
             state = json.loads(raw) if raw is not None else {}
         except ValueError:
@@ -179,6 +200,8 @@ def locked_state(directory: Path, session: str) -> Iterator[tuple[dict, Callable
         state.setdefault("last_read", 0.0)
 
         def save() -> None:
+            if deadline is not None and not deadline.remaining_ms():
+                raise Skip("steering budget exhausted")
             state["agents"] = dict(list(state["agents"].items())[-MAX_AGENTS:])
             state["emitted"] = state["emitted"][-MAX_EMITTED:]
             write(json.dumps(state, sort_keys=True).encode("utf-8"))
@@ -193,9 +216,10 @@ def count(state: dict, agent: str, failure: bool) -> None:
     state["agents"][agent] = counters
 
 
-def read_rows(config: dict) -> list[dict]:
+def read_rows(config: dict, deadline: Deadline | None = None) -> list[dict]:
+    timeout = bounded_timeout(config["timeout"], deadline)
     result = subprocess.run(config["command"] + LIST_ARGS, stdin=subprocess.DEVNULL,
-                            capture_output=True, timeout=config["timeout"], check=True)
+                            capture_output=True, timeout=timeout, check=True)
     lines = [line for line in result.stdout[:MAX_OUTPUT].decode("utf-8").splitlines() if line.strip()]
     if not lines:
         raise Skip("empty CLI output")
@@ -255,27 +279,21 @@ def output(event: str, snake: bool, text: str) -> dict:
     return {"additionalContext": text}
 
 
-def run(argv: list[str]) -> dict | None:
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--config")
-    parser.add_argument("--event", choices=tuple(EVENT_NAMES), required=True)
-    args = parser.parse_args(argv)
-    config = load_config(args.config)
-    event = normalize(json.loads(sys.stdin.read(MAX_INPUT)))
-    with locked_state(config["state_dir"], event["session"]) as (state, save):
+def steer(event: dict, config: dict, *, failure: bool, deadline: Deadline | None = None) -> str | None:
+    with locked_state(config["state_dir"], event["session"], deadline) as (state, save):
         if event["agent"] is not None:
-            count(state, event["agent"], args.event == "after-tool-failure")
+            count(state, event["agent"], failure)
             save()
             return None
-        if args.event == "after-tool-failure":
+        if failure:
             return None
         now = time.time()
         if now - float(state["last_read"]) < config["throttle"]:
             return None
         state["last_read"] = now
         save()
-    rows = over_estimate(read_rows(config), event["session"])
-    with locked_state(config["state_dir"], event["session"]) as (state, save):
+    rows = over_estimate(read_rows(config, deadline), event["session"])
+    with locked_state(config["state_dir"], event["session"], deadline) as (state, save):
         emitted = set(state["emitted"])
         fresh = []
         for row in rows:
@@ -289,7 +307,18 @@ def run(argv: list[str]) -> dict | None:
             return None
         text = message(fresh, state["agents"])
         save()
-    return output(args.event, event["snake"], text)
+    return text
+
+
+def run(argv: list[str]) -> dict | None:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--config")
+    parser.add_argument("--event", choices=tuple(EVENT_NAMES), required=True)
+    args = parser.parse_args(argv)
+    config = load_config(args.config)
+    event = normalize(json.loads(sys.stdin.read(MAX_INPUT)))
+    text = steer(event, config, failure=args.event == "after-tool-failure")
+    return output(args.event, event["snake"], text) if text else None
 
 
 def main() -> int:
