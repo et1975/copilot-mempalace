@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {"type": "command", "command": "python3 \"$COPILOT_HOOK_DIR/dispatch.py\" --event sessionStart", "timeoutSec": 4}
+    ],
+    "userPromptSubmitted": [
+      {"type": "command", "command": "python3 \"$COPILOT_HOOK_DIR/dispatch.py\" --event userPromptSubmitted", "timeoutSec": 4}
+    ],
+    "preToolUse": [
+      {"type": "command", "command": "python3 \"$COPILOT_HOOK_DIR/dispatch.py\" --event preToolUse", "timeoutSec": 4}
+    ],
+    "postToolUse": [
+      {"type": "command", "command": "python3 \"$COPILOT_HOOK_DIR/dispatch.py\" --event postToolUse", "timeoutSec": 10}
+    ],
+    "postToolUseFailure": [
+      {"type": "command", "command": "python3 \"$COPILOT_HOOK_DIR/dispatch.py\" --event postToolUseFailure", "timeoutSec": 6}
+    ],
+    "preCompact": [
+      {"type": "command", "command": "python3 \"$COPILOT_HOOK_DIR/dispatch.py\" --event preCompact", "timeoutSec": 35}
+    ],
+    "agentStop": [
+      {"type": "command", "command": "python3 \"$COPILOT_HOOK_DIR/dispatch.py\" --event agentStop", "timeoutSec": 35}
+    ],
+    "sessionEnd": [
+      {"type": "command", "command": "python3 \"$COPILOT_HOOK_DIR/dispatch.py\" --event sessionEnd", "timeoutSec": 30}
+    ]
+  }
+}
