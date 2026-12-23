@@ -166,6 +166,7 @@ def _child(channel, handler: Handler, payload: Payload, config: dict, deadline: 
 
 def _subprocess(handler: Handler, payload: Payload, config: dict, budget: int) -> str:
     import multiprocessing
+    from multiprocessing.connection import wait
     import signal
     import socket
 
@@ -178,10 +179,12 @@ def _subprocess(handler: Handler, payload: Payload, config: dict, budget: int) -
         process.start()
         terminate_group = True
         try:
-            process.join(timeout=deadline.remaining_ms() / 1000)
-            terminate_group = process.is_alive()
-            if terminate_group:
+            # A timed join returns None on both success and timeout. A later
+            # liveness poll could miss the timeout if the leader just exited.
+            if not wait([process.sentinel], timeout=deadline.remaining_ms() / 1000):
                 raise TimeoutError
+            terminate_group = False
+            process.join()
             if process.exitcode:
                 raise ChildProcessError
             reader.setblocking(False)

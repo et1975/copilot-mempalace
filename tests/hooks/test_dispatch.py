@@ -1,6 +1,8 @@
 """Exercise the installed command boundary as well as routing in isolation."""
 import json
 import multiprocessing
+from multiprocessing import connection
+import os
 from pathlib import Path
 import re
 import shutil
@@ -225,7 +227,8 @@ def test_subprocess_handler_killed_at_budget(tmp_path):
     assert not late.exists()
 
 
-def test_timeout_kills_group_even_if_leader_exits_during_cleanup(tmp_path, monkeypatch):
+@pytest.mark.parametrize("exit_at", ["wait_timeout", "cleanup"])
+def test_timeout_kills_group_even_if_leader_exits_during_cleanup(tmp_path, monkeypatch, exit_at):
     fork = multiprocessing.get_context("fork")
     release = fork.Event()
     late = tmp_path / "late"
@@ -235,22 +238,36 @@ def test_timeout_kills_group_even_if_leader_exits_during_cleanup(tmp_path, monke
                           "pathlib.Path(sys.argv[1]).touch()", str(late)])
         release.wait(3)
 
-    # Let the real group leader exit between observing the timeout and cleanup.
-    alive = fork.Process.is_alive
+    # Force leader exit either before a possible liveness poll or just before SIGKILL.
+    wait, killpg = connection.wait, os.killpg
+    timed_out = []
+    exited = []
 
-    def exit_after_observation(process):
-        running = alive(process)
-        if running:
-            release.set()
-            process.join(timeout=1)
-        return running
+    def finish_leader():
+        release.set()
+        exited.extend(wait(timed_out, timeout=1))
 
-    monkeypatch.setattr(fork.Process, "is_alive", exit_after_observation)
+    def wait_for_leader(objects, timeout=None):
+        ready = wait(objects, timeout)
+        if not ready:
+            timed_out.extend(objects)
+            if exit_at == "wait_timeout":
+                finish_leader()
+        return ready
+
+    def kill_group(pid, sig):
+        if exit_at == "cleanup":
+            finish_leader()
+        killpg(pid, sig)
+
+    monkeypatch.setattr(connection, "wait", wait_for_leader)
+    monkeypatch.setattr(os, "killpg", kill_group)
     handlers = [handler("save", slow, kind="subprocess", event="agent_stop", budget=200)]
     assert json.loads(dispatch("agentStop", PRE, {}, handlers)) == {}
-    assert release.is_set() and records(tmp_path)[0]["kind"] == "timeout"
+    assert exited and exited == timed_out
     time.sleep(.65)
     assert not late.exists()
+    assert records(tmp_path)[0]["kind"] == "timeout"
 
 
 @pytest.mark.parametrize("stage", ["input", "config", "parse", "headroom"])
