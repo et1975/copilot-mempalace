@@ -4,7 +4,7 @@ from datetime import timedelta
 import pytest
 
 from dream_procedural import Policy, event_evidence, event_to_data, parse_event, project_rules, to_data
-from test_dream_procedural import NOW, definition, event_data, parsed, resign, stamp
+from test_dream_procedural import NOW, definition, event_data, evidence, parsed, resign, sha, stamp
 
 
 def project(*events):
@@ -208,3 +208,75 @@ def test_approval_locator_must_be_unambiguous_and_not_supplied_by_payload():
     observation = parse_event(verdict_data(number=5), drawer_id="drawer-request")
     with pytest.raises(ValueError, match="drawer_id"):
         project(proposal, observation, parse_event(adoption_data()))
+
+
+@pytest.mark.parametrize("dream", [verdict_data, proposal_data])
+@pytest.mark.parametrize("path", ["proposal", "packet", "disposition", "outcome"])
+def test_dream_drawer_cannot_be_reused_as_original_evidence(dream, path):
+    generated = parse_event(dream(), drawer_id="drawer-dream")
+    source = evidence("drawer-dream", session_id="session-5")
+    if path == "packet":
+        raw = event_data("review", 5)
+        packet = raw["payload"]["validation_packet"]
+        packet["evidence"] = [source]
+        raw["payload"]["validation_digest"] = sha(packet)
+        event = parse_event(resign(raw))
+    elif path == "disposition":
+        event = parsed("review", 5, dispositions=[{
+            "evidence_id": "source", "disposition": "supports",
+            "reason": "Apparent confirmation", "evidence": [source]}])
+    else:
+        event = parsed(path, 5, evidence=[source])
+    with pytest.raises(ValueError, match="dream drawer"):
+        project(event, generated)
+
+
+def test_dream_evidence_isolation_spans_rules_and_duplicate_verdict_drawers():
+    another = definition(statement="Different rule.")
+    outcome = parsed("outcome", 5, rule=another, evidence=[evidence("drawer-b", session_id="session-5")])
+    verdicts = [parse_event(verdict_data(), drawer_id=name) for name in ("drawer-a", "drawer-b")]
+    with pytest.raises(ValueError, match="dream drawer"):
+        project(*verdicts, outcome)
+
+
+@pytest.mark.parametrize("kind", ["proposal", "review", "outcome"])
+def test_legacy_duplicate_replay_across_drawers_is_digest_based(kind):
+    raw = event_data(kind, 2)
+    first = parse_event(raw, drawer_id="drawer-a")
+    second = parse_event(raw, drawer_id="drawer-b")
+    result = project(second, first)
+    assert result == project(first, second)
+    assert result.duplicate_count == 1
+    assert result.rules == project(first).rules
+
+
+def test_conflicting_legacy_review_digests_remain_deterministic():
+    first = parsed("review", 2)
+    second = parsed("review", 2, verdict="retire")
+    assert project(first, second).errors[0].code == "event_id_conflict"
+    assert project(first, second) == project(second, first)
+
+
+def test_future_human_retirement_does_not_consume_dream_proposal_or_review_head():
+    proposal = parse_event(proposal_data(), drawer_id="drawer-request")
+    approval = parsed("review", 2)
+    retirement = parse_event(adoption_data(at=NOW + timedelta(seconds=1),
+                                           parent_review_ids=[approval.event_id]))
+    result = project(retirement, approval, proposal)
+    state = result.rules[0]
+    assert result.errors[0].code == "future_event"
+    assert state.pending_proposals == project(proposal).rules[0].pending_proposals
+    assert state.review_heads == (approval.event_id,)
+    assert "retired" not in state.suppression_reasons
+
+
+def test_future_human_replacement_creates_no_replacement_edge():
+    target = "proc:" + "b" * 64
+    proposal = parse_event(proposal_data(action="replace", replacement_rule_id=target),
+                           drawer_id="drawer-request")
+    change = parse_event(adoption_data(at=NOW + timedelta(seconds=1), verdict="replace",
+                                       replacement_rule_id=target))
+    state = project(change, proposal).rules[0]
+    assert state.pending_proposals == project(proposal).rules[0].pending_proposals
+    assert "replaced" not in state.suppression_reasons
+    assert "missing_replacement" not in state.suppression_reasons

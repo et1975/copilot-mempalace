@@ -638,7 +638,8 @@ def adverse_evidence_ids(events: Iterable[ProceduralEvent]) -> set[str]:
     return adverse
 
 
-def _pending_proposals(group: list[ProceduralEvent], drawers: dict[str, ProceduralEvent]
+def _pending_proposals(group: list[ProceduralEvent], drawers: dict[str, ProceduralEvent],
+                       reviews: Iterable[ProceduralEvent]
                        ) -> tuple[PendingProposal, ...]:
     """Resolve adoptions by actual drawer, independently of listing order."""
     proposals = [e for e in group if isinstance(e.payload, DreamProposalPayload)]
@@ -647,9 +648,9 @@ def _pending_proposals(group: list[ProceduralEvent], drawers: dict[str, Procedur
         action = proposal.payload.action, proposal.payload.replacement_rule_id
         first_request.setdefault(action, proposal.recorded_at)
     adopted = set()
-    for review in group:
+    for review in reviews:
         payload = review.payload
-        if not isinstance(payload, ReviewPayload) or payload.verdict not in ("replace", "retire"):
+        if payload.verdict not in ("replace", "retire"):
             continue
         ref = payload.approval_ref
         if ref is None:
@@ -675,20 +676,34 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
     groups: dict[str, list[ProceduralEvent]] = {}
     by_event: dict[str, dict[str, ProceduralEvent]] = {}
     drawers: dict[str, ProceduralEvent] = {}
+    dream_drawers = set()
     duplicates = 0
     for index, event in enumerate(events):
         if index >= policy.max_events:
             return Projection((), (ProjectionError("event_limit", ()),))
         event = parse_event(event_to_data(event), drawer_id=event.drawer_id)
-        if event.drawer_id is not None and drawers.setdefault(event.drawer_id, event) != event:
-            raise ValueError("ambiguous event drawer_id")
+        if event.drawer_id is not None:
+            if isinstance(event.payload, (DreamVerdictPayload, DreamProposalPayload)):
+                dream_drawers.add(event.drawer_id)
+            prior = drawers.setdefault(event.drawer_id, event)
+            if prior != event and (isinstance(prior.payload, DreamProposalPayload)
+                                   or isinstance(event.payload, DreamProposalPayload)):
+                raise ValueError("ambiguous proposal drawer_id")
         copies = by_event.setdefault(event.event_id, {})
         if event.digest in copies:
-            if copies[event.digest].drawer_id != event.drawer_id:
-                raise ValueError("ambiguous event drawer_id")
+            locator = copies[event.digest].drawer_id
+            if isinstance(event.payload, DreamProposalPayload) and locator != event.drawer_id:
+                raise ValueError("ambiguous proposal drawer_id")
             duplicates += 1
-        else:
-            copies[event.digest] = event
+            # A historical copy can be filed in multiple drawers. Keep one deterministic locator.
+            if event.drawer_id is None or (locator is not None and locator <= event.drawer_id):
+                continue
+        copies[event.digest] = event
+    for copies in by_event.values():
+        for event in copies.values():
+            if dream_drawers and any(ref.source_kind == "drawer" and ref.source_id in dream_drawers
+                                     for ref in event_evidence(event)):
+                raise ValueError("dream drawer cannot supply original evidence")
             groups.setdefault(event.rule_id, []).append(event)
     if len(groups) > policy.max_rules:
         return Projection((), (ProjectionError("rule_limit", tuple(sorted(groups))),), duplicates)
@@ -700,15 +715,20 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
             errors.append(ProjectionError("event_id_conflict", affected, (event_id,)))
             for rid in affected:
                 reasons[rid].add("event_id_conflict")
-    replacement_edges = {rid: {e.payload.replacement_rule_id for e in group
-                              if isinstance(e.payload, ReviewPayload)
-                              and e.payload.replacement_rule_id is not None}
-                         for rid, group in groups.items()}
+    for group in groups.values():
+        group.sort(key=lambda e: (e.recorded_at, e.drawer_id or e.event_id, e.event_id, e.digest))
+    # Retain future adoptions for integrity diagnostics, not for heads or terminal effects.
+    reviews_by_rule = {
+        rid: [e for e in group if isinstance(e.payload, ReviewPayload)
+              and (e.payload.approval_ref is None or e.recorded_at <= as_of)]
+        for rid, group in groups.items()}
+    replacement_edges = {rid: {e.payload.replacement_rule_id for e in reviews
+                                if e.payload.replacement_rule_id is not None}
+                         for rid, reviews in reviews_by_rule.items()}
     for rid in _cyclic_nodes(replacement_edges):
         reasons[rid].add("replacement_cycle")
     states = []
     for rid, group in sorted(groups.items()):
-        group.sort(key=lambda e: (e.recorded_at, e.drawer_id or e.event_id, e.event_id, e.digest))
         suppressed = reasons[rid]
         future = [e for e in group if e.recorded_at > as_of]
         if future:
@@ -720,8 +740,8 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
             suppressed.add("missing_definition")
         elif any(d != definition for d in proposals):
             suppressed.add("definition_conflict")
-        pending = _pending_proposals(group, drawers)
-        reviews = {e.event_id: e for e in group if isinstance(e.payload, ReviewPayload)}
+        pending = _pending_proposals(group, drawers, reviews_by_rule[rid])
+        reviews = {e.event_id: e for e in reviews_by_rule[rid]}
         edges = {eid: set(e.payload.parent_review_ids) for eid, e in reviews.items()}
         referenced = set().union(*edges.values()) if edges else set()
         heads = tuple(sorted(set(reviews) - referenced))
