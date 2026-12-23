@@ -19,7 +19,8 @@ from fake_hub import fake_hub
 
 @pytest.mark.parametrize("task", ["merge", "prune"])
 @pytest.mark.parametrize("backend", ["sqlite_exact", "chroma"])
-def test_exclusive_adoption_uses_private_hub_without_losing_archive(tmp_path, task, backend, monkeypatch):
+@pytest.mark.parametrize("explicit", [False, True], ids=["original-cli", "offline"])
+def test_exclusive_adoption_uses_private_hub_without_losing_archive(tmp_path, task, backend, explicit, monkeypatch):
     from test_dream_procedural_palace import installed_palace
     from test_dream_procedural import event_data
     from dream_metadata import canonical_json, content_hash
@@ -69,6 +70,8 @@ def test_exclusive_adoption_uses_private_hub_without_losing_archive(tmp_path, ta
         assert not archive.exists()
         for member in members:
             assert server.tool_get_drawer(member["id"])["content"] == member["text"]
+    if not explicit:
+        command = command[:-1]
     guarded = {"id": original, "wing": "w", "room": "notes", "content_hash": content_hash("original lineage")}
     decisions.write_text(json.dumps({"task": task, "items": [
         {**guarded, "members": [guarded], "decision": {"action": task, "text": "not authorized"}}]}))
@@ -101,6 +104,7 @@ def test_exclusive_adoption_uses_private_hub_without_losing_archive(tmp_path, ta
 def test_verify_reharvest_propagates_blocked(tmp_path, monkeypatch, capsys, task):
     from fake_hub import empty_inventory
     monkeypatch.setattr(dream_hub, "hub_call", empty_inventory)
+    monkeypatch.setattr(dream_palace, "exclusive_adoption", lambda path: contextlib.nullcontext())
     def blocked(argv):
         Path(argv[argv.index("--out") + 1]).write_text(json.dumps(
             {"status": "blocked", "reason": "protection_unavailable", "items": []}))
@@ -115,8 +119,10 @@ def test_verify_reharvest_propagates_blocked(tmp_path, monkeypatch, capsys, task
     assert "protection_unavailable" in err and "0 residual" not in err
 
 
-def test_offline_adoption_refuses_damaged_chroma_snapshot_before_archive(tmp_path):
+@pytest.mark.parametrize("damage", ["header", "frame"])
+def test_offline_adoption_refuses_damaged_chroma_snapshot_before_archive(tmp_path, damage):
     import chromadb
+    import sqlite3
     from chromadb.config import Settings
     from test_dream_procedural_palace import installed_palace
     path = tmp_path / "palace"
@@ -125,6 +131,15 @@ def test_offline_adoption_refuses_damaged_chroma_snapshot_before_archive(tmp_pat
             client.create_collection("mempalace_drawers", embedding_function=None)
         wal = path / "chroma.sqlite3-wal"
         corrupt = b"not-a-valid-wal-header".ljust(32, b"\0")
+        if damage == "frame":
+            fixture = tmp_path / "fixture.sqlite3"
+            with contextlib.closing(sqlite3.connect(fixture)) as connection:
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("CREATE TABLE fixture(value)")
+                connection.commit()
+                frames = Path(str(fixture) + "-wal").read_bytes()
+            assert len(frames) > 32 + 24
+            corrupt = frames[:-1] + bytes([frames[-1] ^ 1])
         wal.write_bytes(corrupt)
         (path / "chroma.sqlite3-shm").write_bytes(b"\0" * 32768)
         decisions = tmp_path / "decisions.json"
@@ -167,6 +182,7 @@ def test_harvest_blocked_when_protection_unavailable(tmp_path, monkeypatch, task
 @pytest.mark.parametrize("task", ["merge", "prune"])
 def test_adopt_refuses_whole_batch_when_protection_unavailable(tmp_path, fake_hub, monkeypatch, capsys, task):
     monkeypatch.setattr(dream_hub, "hub_call", lambda tool, args, **kw: fake_hub(tool, args))
+    monkeypatch.setattr(dream_palace, "exclusive_adoption", lambda path: contextlib.nullcontext())
     fake_hub.responses["mempalace_list_drawers"].append(dream_hub.HubResult(False, None, False))
     monkeypatch.setattr(dream_palace, "MempalaceWriter", lambda: pytest.fail("opened writer"))
     decisions = tmp_path / "decisions.json"
@@ -174,7 +190,7 @@ def test_adopt_refuses_whole_batch_when_protection_unavailable(tmp_path, fake_hu
                                                for key in ("one", "two")]}))
     assert dream_adopt.main(["--palace", str(tmp_path), "--task", task, "--decisions", str(decisions)]) == 3
     assert "protection_unavailable" in capsys.readouterr().err
-    assert not fake_hub.rows and all(name != "mempalace_add_drawer" for name, _ in fake_hub.calls)
+    assert not fake_hub.rows and [name for name, _ in fake_hub.calls] == ["mempalace_list_drawers"]
 
 
 def test_palace_delete_refused_when_protection_unavailable(tmp_path, monkeypatch):

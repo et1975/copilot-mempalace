@@ -683,6 +683,10 @@ class TestAdoptPatternTask(unittest.TestCase):
 class TestAdoptMergeArchiveAndVerify(unittest.TestCase):
     """Regression: --archive-file must reach the live merge Archiver; --verify re-harvests."""
 
+    def setUp(self):
+        self.enterContext(mock.patch.object(dream_adopt.dream_palace, "exclusive_adoption",
+                                            return_value=contextlib.nullcontext()))
+
     def _merge_decisions(self):
         return {
             "task": "merge",

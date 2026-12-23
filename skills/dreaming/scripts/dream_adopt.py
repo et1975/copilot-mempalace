@@ -19,10 +19,11 @@ Usage:
     "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --decisions decisions.json --offline
     "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --decisions decisions.json  # palace_path from config
 
-For destructive merge/prune, stop the hub, raw writers and sync first, then
-use --offline. The exclusive writer inspects procedural protection through
-a private read-only MCP server on a disposable copy. A shared HTTP hub has
-no conditional delete and cannot safely serialize an entire adoption batch.
+For destructive merge/prune, stop the hub, raw writers and sync first and
+use a verified checkpointed database. The default invocation and --offline
+both require exclusive ownership. A private read-only MCP server inspects
+procedural protection on a disposable copy. A shared HTTP hub has no
+conditional delete and cannot safely serialize an entire adoption batch.
 
 Select absolute MPY (the provisioned MemPalace interpreter) and DREAM_SCRIPTS
 paths. Run from an external session workspace for relative artifact paths.
@@ -655,16 +656,17 @@ def _main(argv):
     with open(args.decisions, encoding="utf-8") as fh:
         worklist = json.load(fh)
     task = args.task or _task_from_worklist(worklist)
-    if args.offline:
-        if args.dry_run or task not in {"merge", "prune"}:
-            ap.error("--offline is only for applying merge/prune decisions")
+    destructive = task in {"merge", "prune"} and not args.dry_run
+    if args.offline and not destructive:
+        ap.error("--offline is only for applying merge/prune decisions")
+    if destructive:
+        from mempalace.hub_client import HubClient
+        if not args.offline and HubClient.discover(path) is not None:
+            raise _dream_lib.ProtectionUnavailable(
+                "shared hub cannot conditionally delete; stop the hub, raw writers and sync before retrying "
+                "with or without --offline")
         with dream_palace.exclusive_adoption(path):
             return _apply(args, path, worklist, task)
-    if task in {"merge", "prune"} and not args.dry_run:
-        from mempalace.hub_client import HubClient
-        if HubClient.discover(path) is not None:
-            raise _dream_lib.ProtectionUnavailable(
-                "shared hub cannot conditionally delete; stop the hub, raw writers and sync and use --offline")
     return _apply(args, path, worklist, task)
 
 

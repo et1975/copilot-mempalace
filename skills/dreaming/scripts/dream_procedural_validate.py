@@ -377,6 +377,12 @@ def evidence_identity(ref: EvidenceReference) -> tuple:
     return (ref.source_kind, ref.source_id, ref.session_id, ref.turn_index, ref.field, ref.source_hash)
 
 
+def valid_support_contrast(queries, statement):
+    """Accept historic full statements but require distinct effective hub searches."""
+    return (len(queries) == 2 and queries[0] in (statement, hub_query(statement))
+            and hub_query(queries[0]) != hub_query(queries[1]))
+
+
 def build_validation_packet(rule, *, queries, source_reader, limits: ValidationLimits,
                             as_of: datetime) -> ValidationPacket:
     queries = tuple(queries)
@@ -384,7 +390,7 @@ def build_validation_packet(rule, *, queries, source_reader, limits: ValidationL
             any(not isinstance(q, str) or not q.strip() for q in queries) or queries[0] == queries[1]:
         raise ValueError("validation requires the statement and one explicit distinct contrast query")
     queries = tuple(map(hub_query, queries))
-    if queries[0] == queries[1]:
+    if not valid_support_contrast(queries, rule.statement):
         raise ValueError("validation requires distinct support and contrast queries within 250 characters")
     results = []
     for query in queries:
@@ -470,8 +476,7 @@ def preflight_event(event, *, projection, evidence_reader: EvidenceReader,
             raise ValueError("review repository mismatch")
         if (as_of - packet.validated_at).total_seconds() >= Policy().stale_days * 86400:
             raise ValueError("stale validation packet")
-        if len(packet.queries) != 2 or packet.queries[0] not in (definition.statement, hub_query(definition.statement)) \
-                or packet.queries[0] == packet.queries[1] or len(packet.evidence) > 20:
+        if not valid_support_contrast(packet.queries, definition.statement) or len(packet.evidence) > 20:
             raise ValueError("invalid bounded support/contrast packet")
         for prior in state.events:
             if isinstance(prior.payload, ProposalPayload):

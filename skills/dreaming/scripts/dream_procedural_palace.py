@@ -19,7 +19,7 @@ from typing import Callable, Iterable, Literal
 import dream_palace
 from dream_lib import ProtectionUnavailable
 from dream_metadata import canonical_json, is_procedural_record
-from dream_procedural_store import event_history, hub_query, HubStore, original_drawer, store_for, StorageIntegrity
+from dream_procedural_store import event_history, HubStore, original_drawer, store_for, StorageIntegrity
 from dream_procedural import (ProceduralEvent, Projection, Policy, ProposalPayload, ReviewPayload,
                               DreamVerdictPayload, OutcomePayload, event_evidence, event_to_data, parse_event, project_rules,
                               repository_key, to_data, utc_datetime)
@@ -123,6 +123,7 @@ class GuidanceResult:
 def revalidate_sources(projection: Projection, *, evidence_reader, as_of: datetime,
                        repository: str | None = None):
     """Re-read immutable lineage without writers, reconciliation or write locks."""
+    from dream_procedural_validate import valid_support_contrast
     states, diagnostics = [], {}
     for state in projection.rules:
         if repository is not None and state.definition and state.definition.scope.key != repository:
@@ -151,9 +152,8 @@ def revalidate_sources(projection: Projection, *, evidence_reader, as_of: dateti
                 elif isinstance(event.payload, ReviewPayload):
                     packet = event.payload.validation_packet
                     dispositions = {d.evidence_id: d for d in event.payload.dispositions}
-                    if state.definition is None or len(packet.queries) != 2 \
-                            or packet.queries[0] not in (state.definition.statement, hub_query(state.definition.statement)) \
-                            or packet.queries[0] == packet.queries[1] or len(packet.evidence) > 20:
+                    if (state.definition is None or not valid_support_contrast(packet.queries, state.definition.statement)
+                            or len(packet.evidence) > 20):
                         raise ValueError("invalid support/contrast packet")
                     support = []
                     for ref in packet.evidence:

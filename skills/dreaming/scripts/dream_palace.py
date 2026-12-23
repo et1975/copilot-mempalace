@@ -1736,7 +1736,7 @@ def kg_protection_degree(palace_path: str) -> dict[str, int]:
 
 
 def _maintenance_files(db):
-    """Validate the physical copy boundary before SQLite can ignore an invalid WAL."""
+    """Require a checkpointed database before taking the maintenance copy."""
     wal, shm = Path(str(db) + "-wal"), Path(str(db) + "-shm")
     if any(p.is_symlink() for p in (db, wal, shm)) or not db.is_file():
         raise RuntimeError("invalid maintenance database or WAL files")
@@ -1744,17 +1744,10 @@ def _maintenance_files(db):
     if wal.exists() or shm.exists():
         if not wal.is_file() or not shm.is_file():
             raise RuntimeError("incomplete maintenance WAL pair")
-        size = wal.stat().st_size
-        if size:
-            with wal.open("rb") as source:
-                header = source.read(32)
-            if len(header) != 32 or header[:4] not in (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83"):
-                raise RuntimeError("invalid maintenance WAL header")
-            version = int.from_bytes(header[4:8], "big")
-            page = int.from_bytes(header[8:12], "big")
-            if (version != 3007000 or not 512 <= page <= 65536 or page & (page - 1)
-                    or (size - 32) % (page + 24)):
-                raise RuntimeError("invalid maintenance WAL format or incomplete frame")
+        # Correct length and magic do not establish frame integrity. Never
+        # checkpoint or repair a journal as a side effect of admission.
+        if wal.stat().st_size:
+            raise RuntimeError("nonempty maintenance WAL; verify and checkpoint the database before adoption")
         files.append(wal)
     stamps = {}
     for file in files:

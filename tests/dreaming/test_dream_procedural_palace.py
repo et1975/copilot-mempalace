@@ -565,7 +565,8 @@ class StorageTests(unittest.TestCase):
         worklist.write_text(json.dumps(old))
         before = deepcopy(self.collection.rows)
         writer = sanctioned_writer(self.path, self.collection)
-        with patch.object(dream_palace, "MempalaceWriter", return_value=writer):
+        with patch.object(dream_palace, "MempalaceWriter", return_value=writer), \
+             patch.object(dream_palace, "exclusive_adoption", return_value=nullcontext()):
             self.assertEqual(dream_adopt.main(["--palace", self.path,
                                                "--decisions", str(worklist)]), 1)
         self.assertEqual(self.collection.rows, before)

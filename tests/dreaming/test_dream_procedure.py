@@ -257,6 +257,38 @@ class CommandTests(GroundedFixture):
         self.assertEqual(len(packet["validation_packet"]["evidence"]), 3)
         self.assertEqual(packet["validation_digest"], sha(packet["validation_packet"]))
 
+    def colliding_review(self):
+        support = "界" * 250
+        proposal = self.proposal(rule=definition(statement=support + " full statement"))
+        self.publish(proposal)
+        review = event_to_data(self.review())
+        packet = review["payload"]["validation_packet"]
+        review["rule_id"] = packet["rule_id"] = proposal.rule_id
+        packet["queries"] = [support, support + " contrast"]
+        review["payload"]["validation_digest"] = sha(packet)
+        return parse_event(resign(review))
+
+    def test_review_admission_rejects_identical_wire_queries(self):
+        review = self.colliding_review()
+        before = deepcopy(self.collection.rows)
+        code, report, err = self.invoke("review", review)
+        self.assertEqual(code, 2, err)
+        self.assertIn("support/contrast", report["error"])
+        self.assertEqual(self.collection.rows, before)
+
+    def test_review_revalidation_withholds_collision_without_rewriting_history(self):
+        from dream_procedural_palace import record_data, read_events
+        review = self.colliding_review()
+        body, metadata = record_data(review)
+        self.collection.add("w", "procedural", body, "dream-procedure", metadata)
+        before = deepcopy(self.collection.rows)
+        code, report, err = self.invoke("explain", None, "--rule-id", review.rule_id)
+        self.assertEqual(code, 1, err)
+        self.assertEqual(report["status"], "evidence_unavailable")
+        self.assertIn("support/contrast", report["source_diagnostics"][0]["error"])
+        self.assertIn(event_to_data(review), [event_to_data(event) for event in read_events(self.path, "w")])
+        self.assertEqual(self.collection.rows, before)
+
     def test_long_validation_statement_preserved_with_exact_wire_queries(self):
         statement = "界" * 250 + "x" * 550
         contrast = "f" * 251
