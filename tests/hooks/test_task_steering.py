@@ -193,3 +193,47 @@ def test_cli_invoked_with_needs_attention_json(hook):
     hook.run("after-tool", copilot())
     call = hook.log.read_text()
     assert "list" in call and "--needs-attention" in call and "--json" in call
+
+
+def test_permissive_state_dir_is_skipped(hook):
+    hook.state.mkdir(mode=0o700)
+    hook.state.chmod(0o755)
+    hook.respond(frame(row()))
+    result = hook.run("after-tool", copilot())
+    assert result.returncode == 0 and result.stdout == "" and hook.calls() == 0
+
+
+def test_symlinked_state_dir_is_skipped(hook, tmp_path):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    hook.state.symlink_to(real)
+    hook.respond(frame(row()))
+    result = hook.run("after-tool", copilot())
+    assert result.returncode == 0 and result.stdout == "" and hook.calls() == 0
+    assert list(real.iterdir()) == []
+
+
+def test_symlink_at_lock_or_state_path_is_not_followed(hook, tmp_path):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep")
+    hook.state.mkdir(mode=0o700)
+    hook.run("after-tool", copilot(agentId=AGENT))
+    for path in hook.state.iterdir():
+        path.unlink()
+        path.symlink_to(victim)
+    hook.respond(frame(row()))
+    result = hook.run("after-tool", copilot())
+    assert result.returncode == 0 and result.stdout == ""
+    assert victim.read_text() == "keep"
+
+
+def test_default_state_dir_is_per_user(tmp_path, monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("task_steering", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    assert module.default_state_dir() == tmp_path / "run" / "copilot-task-steering"
+    monkeypatch.delenv("XDG_RUNTIME_DIR")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    assert module.default_state_dir() == tmp_path / "home" / ".cache" / "copilot-task-steering"

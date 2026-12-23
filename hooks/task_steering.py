@@ -29,9 +29,9 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Iterator
 
@@ -42,6 +42,7 @@ AGENT_KEYS = ("agentId", "agent_id")
 SAFE = re.compile(r"[^A-Za-z0-9_.-]")
 MAX_INPUT = 1024 * 1024
 MAX_OUTPUT = 4 * 1024 * 1024
+MAX_STATE = 256 * 1024
 MAX_EMITTED = 200
 MAX_AGENTS = 50
 MAX_REPORTED = 5
@@ -67,9 +68,41 @@ def load_config(path: str | None) -> dict:
     timeout = config.get("timeout_seconds", DEFAULT_TIMEOUT)
     if not all(type(v) in (int, float) and v >= 0 for v in (throttle, timeout)) or timeout == 0:
         raise Skip("invalid throttle/timeout")
-    state_dir = config.get("state_dir") or str(Path(tempfile.gettempdir()) / f"copilot-task-steering-{os.getuid()}")
+    state_dir = Path(config["state_dir"]) if config.get("state_dir") else default_state_dir()
     return {"command": command, "throttle": float(throttle), "timeout": float(timeout),
-            "state_dir": Path(state_dir)}
+            "state_dir": state_dir}
+
+
+def default_state_dir() -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    base = Path(runtime) if runtime and Path(runtime).is_absolute() else Path.home() / ".cache"
+    return base / "copilot-task-steering"
+
+
+def private_dir(directory: Path) -> Path:
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = os.lstat(directory)
+    if not (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077):
+        raise Skip("state_dir must be a private directory owned by this user")
+    return directory
+
+
+def read_private(path: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read(MAX_STATE)
+
+
+def write_private(path: Path, data: bytes) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def normalize(payload: object) -> dict:
@@ -85,9 +118,11 @@ def normalize(payload: object) -> dict:
 
 @contextmanager
 def locked_state(directory: Path, session: str) -> Iterator[tuple[dict, callable]]:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_dir(directory)
     path = directory / f"{SAFE.sub('_', session)[:96]}.json"
-    with open(directory / f".{path.name}.lock", "a") as lock:
+    lock_fd = os.open(directory / f".{path.name}.lock",
+                      os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lock_fd, "r+b") as lock:
         deadline = time.monotonic() + LOCK_TIMEOUT
         while True:
             try:
@@ -98,7 +133,7 @@ def locked_state(directory: Path, session: str) -> Iterator[tuple[dict, callable
                     raise Skip("state busy")
                 time.sleep(0.01)
         try:
-            state = json.loads(path.read_text())
+            state = json.loads(read_private(path))
         except (FileNotFoundError, ValueError):
             state = {}
         if not isinstance(state, dict):
@@ -110,9 +145,7 @@ def locked_state(directory: Path, session: str) -> Iterator[tuple[dict, callable
         def save() -> None:
             state["agents"] = dict(list(state["agents"].items())[-MAX_AGENTS:])
             state["emitted"] = state["emitted"][-MAX_EMITTED:]
-            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(state, sort_keys=True))
-            os.replace(tmp, path)
+            write_private(path, json.dumps(state, sort_keys=True).encode("utf-8"))
 
         yield state, save
 
