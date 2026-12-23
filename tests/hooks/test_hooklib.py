@@ -140,9 +140,57 @@ def test_malformed_prompt_still_invalidates_legacy_pairing(tmp_path):
 
 @pytest.mark.parametrize("hook", [procedural_context, task_steering])
 def test_isolated_python_legacy_entrypoints_do_not_require_pythonpath(hook):
+    env = {"PATH": os.defpath}
+    if "LD_LIBRARY_PATH" in os.environ:
+        env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
     result = subprocess.run([sys.executable, "-I", hook.__file__, "--event", "prompt"],
-                            env={"PATH": os.defpath}, input=b"{}", capture_output=True, timeout=5)
+                            env=env, input=b"{}", capture_output=True, timeout=5)
     assert result.returncode == 0 and not result.stdout and not result.stderr
+
+
+@pytest.mark.parametrize("hook", [procedural_context, task_steering])
+@pytest.mark.parametrize("init", ["", "raise RuntimeError('broken installation')"])
+def test_broken_or_partial_hooklib_never_denies_or_uses_fallback(tmp_path, hook, init):
+    script = tmp_path / Path(hook.__file__).name
+    shutil.copyfile(hook.__file__, script)
+    package = tmp_path / "_hooklib"
+    package.mkdir()
+    (package / "__init__.py").write_text(init)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"command": ["unused"], "state_dir": str(tmp_path / "state")}))
+    result = subprocess.run([sys.executable, str(script), "--event", "prompt", "--config", str(config)],
+                            input=b'{"sessionId":"s","agentId":"worker"}', capture_output=True, timeout=5)
+    assert result.returncode == 0 and not result.stdout and not result.stderr
+    assert not (tmp_path / "state").exists()
+
+
+@pytest.mark.parametrize("defect", [
+    "oversized-read", "oversized-write", "public-data", "public-lock", "hardlink-data", "hardlink-lock",
+])
+def test_standalone_steering_rejects_unsafe_ledger_without_replacing_it(tmp_path, defect):
+    script = tmp_path / "task_steering.py"
+    shutil.copyfile(task_steering.__file__, script)
+    root = tmp_path / "state"
+    root.mkdir(mode=0o700)
+    config = tmp_path / "steering.json"
+    config.write_text(json.dumps({"command": ["unused"], "state_dir": str(root)}))
+    path = root / "s.json"
+    original = b"{}" + (b" " * (256 * 1024) if defect == "oversized-read" else b"")
+    path.write_bytes(original)
+    path.chmod(0o600)
+    target = root / ".s.json.lock" if defect.endswith("-lock") else path
+    target.touch(mode=0o600, exist_ok=True)
+    if defect.startswith("public-"):
+        target.chmod(0o644)
+    elif defect.startswith("hardlink-"):
+        os.link(target, tmp_path / "other")
+    agent = "x" * (256 * 1024) if defect == "oversized-write" else "worker"
+    before = path.stat().st_ino
+    result = subprocess.run([sys.executable, str(script), "--event", "after-tool", "--config", str(config)],
+                            input=json.dumps({"sessionId": "s", "agentId": agent}).encode(),
+                            capture_output=True, timeout=5)
+    assert result.returncode == 0 and not result.stdout and not result.stderr
+    assert path.stat().st_ino == before and path.read_bytes() == original
 
 
 def test_steering_does_not_create_state_through_a_symlink(tmp_path):

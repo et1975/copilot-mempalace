@@ -32,9 +32,15 @@ import unicodedata
 import uuid
 
 if str(Path(__file__).parent) in sys.path and Path(__file__).with_name("_hooklib").is_dir():
-    from _hooklib import state as hook_state
-    from _hooklib.payload import MAX_INPUT, Payload, parse_json
-    from _hooklib.state import MAX_STATE, file_lock, read_private
+    try:
+        from _hooklib import state as hook_state
+        from _hooklib.payload import MAX_INPUT, Payload, parse_json
+        from _hooklib.state import MAX_STATE, file_lock, read_at, read_private, write_at
+    except BaseException:
+        # A partial installation must never deny a host tool or run unlocked.
+        if __name__ == "__main__":
+            raise SystemExit(0) from None
+        raise
 else:
     # Legacy installations can contain just procedural_context.py, with no
     # import path back to the checkout. Keep that entry point self-contained.
@@ -340,7 +346,7 @@ class State:
 
     def read(self, name: str) -> bytes:
         if hook_state is not None:
-            return hook_state.read_at(self.fd, name)
+            return read_at(self.fd, name)
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
         try:
             private_fd(fd)
@@ -353,7 +359,7 @@ class State:
 
     def write(self, name: str, raw: bytes) -> None:
         if hook_state is not None:
-            return hook_state.write_at(self.fd, name, raw)
+            return write_at(self.fd, name, raw)
         require("/" not in name and name not in (".", ".."), "invalid private artifact name")
         try:
             self.read(name)  # Reject a hostile destination rather than replacing it.
@@ -706,7 +712,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def main() -> int:
-    if not (hook_state.HAVE_FCNTL if hook_state is not None else fcntl is not None):
+    if not (getattr(hook_state, "HAVE_FCNTL", False) if hook_state is not None else fcntl is not None):
         return 0
     try:
         parser = Parser(description=__doc__)

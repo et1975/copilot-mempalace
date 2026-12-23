@@ -35,11 +35,16 @@ import time
 from typing import Callable, Iterator
 
 if str(Path(__file__).parent) in sys.path and Path(__file__).with_name("_hooklib").is_dir():
-    from _hooklib import state as hook_state
-    from _hooklib.payload import MAX_INPUT
+    try:
+        from _hooklib.state import locked_bytes
+        from _hooklib.payload import MAX_INPUT
+    except BaseException:
+        if __name__ == "__main__":
+            raise SystemExit(0) from None
+        raise
 else:
     # A legacy installation may consist of this script alone.
-    hook_state = None
+    locked_bytes = None
     MAX_INPUT = 1024 * 1024
 
 LEVELS = frozenset({"over", "far_over"})
@@ -99,6 +104,13 @@ def _single_file_ledger(directory: Path, name: str) -> Iterator[tuple[bytes, Cal
     """Compatibility for a copied script with no adjacent hook package."""
     import fcntl
 
+    limit = 256 * 1024
+
+    def check_private(info: os.stat_result) -> None:
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1):
+            raise Skip("untrusted state file")
+
     for path in (*reversed(directory.parents), directory):
         if path.is_symlink():
             raise Skip("symlinked state directory")
@@ -107,8 +119,10 @@ def _single_file_ledger(directory: Path, name: str) -> Iterator[tuple[bytes, Cal
     if not (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077):
         raise Skip("state_dir must be a private directory owned by this user")
     path = directory / name
-    lock_fd = os.open(directory / f".{name}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    lock_fd = os.open(directory / f".{name}.lock",
+                      os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(lock_fd, "r+b") as lock:
+        check_private(os.fstat(lock_fd))
         deadline = time.monotonic() + 0.3
         while True:
             try:
@@ -120,11 +134,24 @@ def _single_file_ledger(directory: Path, name: str) -> Iterator[tuple[bytes, Cal
                 time.sleep(0.01)
         try:
             with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
-                raw = f.read(256 * 1024)
+                check_private(os.fstat(f.fileno()))
+                raw = f.read(limit + 1)
+                if len(raw) > limit:
+                    raise Skip("state exceeds budget")
         except FileNotFoundError:
             raw = b"{}"
 
         def write(data: bytes) -> None:
+            if len(data) > limit:
+                raise Skip("state exceeds budget")
+            try:
+                destination = path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                check_private(destination)
+                if destination.st_size > limit:
+                    raise Skip("state exceeds budget")
             tmp = directory / f".{name}.{os.urandom(8).hex()}.tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             try:
@@ -139,7 +166,7 @@ def _single_file_ledger(directory: Path, name: str) -> Iterator[tuple[bytes, Cal
 
 @contextmanager
 def locked_state(directory: Path, session: str) -> Iterator[tuple[dict, Callable[[], None]]]:
-    ledger = hook_state.locked_bytes if hook_state is not None else _single_file_ledger
+    ledger = locked_bytes or _single_file_ledger
     with ledger(directory, f"{SAFE.sub('_', session)[:96]}.json") as (raw, write):
         try:
             state = json.loads(raw) if raw is not None else {}
