@@ -21,8 +21,9 @@ from dream_metadata import canonical_json, content_hash
 RuleType = Literal["rule", "anti_pattern"]
 Category = Literal["debugging", "testing", "architecture", "workflow", "documentation",
                    "integration", "security", "performance"]
-EventKind = Literal["proposal", "review", "outcome"]
+EventKind = Literal["proposal", "review", "outcome", "dream_verdict", "dream_proposal"]
 Verdict = Literal["approve", "hold", "retire", "replace"]
+DreamVerdict = Literal["holds", "weakened", "needs_review"]
 Polarity = Literal["helpful", "harmful", "neutral"]
 DispositionKind = Literal["supports", "contradicts", "not_applicable", "invalid"]
 Maturity = Literal["candidate", "established", "proven"]
@@ -89,6 +90,7 @@ class ReviewPayload:
     acknowledged_evidence_ids: tuple[str, ...]
     reason: str
     replacement_rule_id: str | None
+    approval_ref: str | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,26 @@ class OutcomePayload:
 
 
 @dataclass(frozen=True)
+class DreamVerdictPayload:
+    verdict: DreamVerdict
+    dream_run_id: str
+    evidence_refs: tuple[str, ...]
+    observed_at: datetime
+    kind: Literal["dream_verdict"] = "dream_verdict"
+    origin: Literal["dream"] = "dream"
+
+
+@dataclass(frozen=True)
+class DreamProposalPayload:
+    action: Literal["replace", "retire", "maturity"]
+    replacement_rule_id: str | None
+    reason: str
+    dream_run_id: str
+    kind: Literal["dream_proposal"] = "dream_proposal"
+    status: Literal["pending_approval"] = "pending_approval"
+
+
+@dataclass(frozen=True)
 class ProceduralEvent:
     schema_version: int
     event_id: str
@@ -111,8 +133,9 @@ class ProceduralEvent:
     recorded_at: datetime
     actor_kind: Literal["agent", "human"]
     session_id: str
-    payload: ProposalPayload | ReviewPayload | OutcomePayload
+    payload: ProposalPayload | ReviewPayload | OutcomePayload | DreamVerdictPayload | DreamProposalPayload
     digest: str
+    drawer_id: str | None = None
 
 
 POLICY_V2_VERSION = "procedural-v2"
@@ -189,6 +212,12 @@ class ProjectionError:
 
 
 @dataclass(frozen=True)
+class PendingProposal:
+    event_id: str
+    drawer_id: str | None
+
+
+@dataclass(frozen=True)
 class RuleProjection:
     rule_id: str
     definition: RuleDefinition | None
@@ -200,6 +229,12 @@ class RuleProjection:
     maturity: Maturity
     eligible: bool
     suppression_reasons: tuple[str, ...]
+    latest_dream_verdict: DreamVerdict | None = None
+    pending_proposals: tuple[PendingProposal, ...] = ()
+
+    @property
+    def confidence_cap(self) -> Literal["low"] | None:
+        return "low" if self.latest_dream_verdict in ("needs_review", "weakened") else None
 
 
 @dataclass(frozen=True)
@@ -207,6 +242,10 @@ class Projection:
     rules: tuple[RuleProjection, ...]
     errors: tuple[ProjectionError, ...]
     duplicate_count: int = 0
+
+    @property
+    def needs_review(self) -> tuple[str, ...]:
+        return tuple(rule.rule_id for rule in self.rules if rule.latest_dream_verdict == "needs_review")
 
 
 def _object(data: Any, required: set[str], optional: set[str] = frozenset()) -> dict:
@@ -348,7 +387,12 @@ def _data(value: Any) -> Any:
             del result["field"]
         return result
     if is_dataclass(value) and not isinstance(value, type):
-        return {f.name: _data(getattr(value, f.name)) for f in fields(value)}
+        result = {f.name: _data(getattr(value, f.name)) for f in fields(value)}
+        if isinstance(value, ProceduralEvent):
+            del result["drawer_id"]  # Storage locator, never part of the signed envelope.
+        if isinstance(value, ReviewPayload) and value.approval_ref is None:
+            del result["approval_ref"]  # Preserve canonical v1 reviews and their digests.
+        return result
     if isinstance(value, MappingProxyType):
         return dict(value)
     if isinstance(value, tuple):
@@ -366,23 +410,36 @@ def to_data(value: Any) -> Any:
     return _data(value)
 
 
-def parse_event(data: dict) -> ProceduralEvent:
-    """Strict v1 parser; digest covers the canonical normalized envelope.
+def _replacement(action: str, target: Any) -> str | None:
+    if action == "replace":
+        return _rule_id(target)
+    if target is not None:
+        raise ValueError("only replace may specify replacement_rule_id")
+    return None
+
+
+def parse_event(data: dict, *, drawer_id: str | None = None) -> ProceduralEvent:
+    """Strict versioned parser; digest covers the canonical normalized envelope.
 
     Kind payload field names are the corresponding frozen dataclass fields.
     Evidence uses source_id=session_id for session_turn, with turn_index/field.
     Quotes are kept byte-for-byte; only normative identity text is normalized.
+    The store supplies the actual drawer_id separately, never from the payload.
     """
     d = _object(data, {"schema_version", "event_id", "rule_id", "event_kind", "recorded_at",
                        "actor_kind", "session_id", "payload", "digest"})
     if len(canonical_json(d).encode("utf-8")) > 32 * 1024:
         raise ValueError("event exceeds 32 KiB")
-    if type(d["schema_version"]) is not int or d["schema_version"] != 1:
+    version = d["schema_version"]
+    if type(version) is not int or version not in (1, 2):
         raise ValueError("unknown schema version")
     raw = {k: v for k, v in d.items() if k != "digest"}
     if _hash(d["digest"], "digest") != content_hash(canonical_json(raw)):
         raise ValueError("event digest mismatch")
-    kind = _enum(d["event_kind"], ("proposal", "review", "outcome"), "event_kind")
+    kinds = (("proposal", "review", "outcome") if version == 1
+             else ("dream_verdict", "dream_proposal", "review"))
+    kind = _enum(d["event_kind"], kinds, "event_kind")
+    actor = _enum(d["actor_kind"], ("agent", "human"), "actor_kind")
     at = utc_datetime(d["recorded_at"])
     rule_id = _rule_id(d["rule_id"])
     if kind == "proposal":
@@ -393,9 +450,11 @@ def parse_event(data: dict) -> ProceduralEvent:
         payload = ProposalPayload(definition, _strings(p["origin_drawer_ids"], "origin_drawer_ids"),
                                   _evidence(p["evidence"]))
     elif kind == "review":
-        p = _object(d["payload"], {"verdict", "parent_review_ids", "validation_packet",
-                                   "validation_digest", "dispositions", "acknowledged_evidence_ids",
-                                   "reason", "replacement_rule_id"})
+        required = {"verdict", "parent_review_ids", "validation_packet", "validation_digest",
+                    "dispositions", "acknowledged_evidence_ids", "reason", "replacement_rule_id"}
+        if version == 2:
+            required.add("approval_ref")
+        p = _object(d["payload"], required)
         packet = _packet(p["validation_packet"])
         if packet.rule_id != rule_id or packet.validated_at > at:
             raise ValueError("invalid validation packet scope/time")
@@ -412,15 +471,41 @@ def parse_event(data: dict) -> ProceduralEvent:
         if len({v.evidence_id for v in dispositions}) != len(dispositions):
             raise ValueError("duplicate evidence disposition")
         verdict = _enum(p["verdict"], ("approve", "hold", "retire", "replace"), "verdict")
-        replacement = p["replacement_rule_id"]
-        if verdict == "replace":
-            replacement = _rule_id(replacement)
-        elif replacement is not None:
-            raise ValueError("only replace may specify replacement_rule_id")
+        replacement = _replacement(verdict, p["replacement_rule_id"])
+        approval_ref = None
+        if version == 2:
+            _enum(actor, ("human",), "approval actor")
+            _enum(verdict, ("replace", "retire"), "approval verdict")
+            approval_ref = _text(p["approval_ref"], "approval_ref")
         parents = tuple(_uuid(v) for v in _strings(p["parent_review_ids"], "parent_review_ids"))
         payload = ReviewPayload(verdict, parents, packet, packet_digest, tuple(dispositions),
                                 _strings(p["acknowledged_evidence_ids"], "acknowledged_evidence_ids"),
-                                _text(p["reason"], "reason"), replacement)
+                                _text(p["reason"], "reason"), replacement, approval_ref)
+    elif kind == "dream_proposal":
+        p = _object(d["payload"], {"kind", "action", "replacement_rule_id", "reason",
+                                   "dream_run_id", "status"})
+        _enum(actor, ("agent",), "dream actor")
+        _enum(p["kind"], (kind,), "payload kind")
+        _enum(p["status"], ("pending_approval",), "proposal status")
+        action = _enum(p["action"], ("replace", "retire", "maturity"), "proposal action")
+        payload = DreamProposalPayload(action, _replacement(action, p["replacement_rule_id"]),
+                                       _text(p["reason"], "reason"),
+                                       _text(p["dream_run_id"], "dream_run_id"))
+    elif kind == "dream_verdict":
+        p = _object(d["payload"], {"kind", "verdict", "dream_run_id", "evidence_refs",
+                                   "observed_at", "origin"})
+        _enum(actor, ("agent",), "dream actor")
+        _enum(p["kind"], (kind,), "payload kind")
+        _enum(p["origin"], ("dream",), "origin")
+        refs = _strings(p["evidence_refs"], "evidence_refs")
+        if not refs:
+            raise ValueError("dream verdict requires evidence references")
+        observed = utc_datetime(p["observed_at"])
+        if observed > at:
+            raise ValueError("future observation relative to recording")
+        payload = DreamVerdictPayload(
+            _enum(p["verdict"], ("holds", "weakened", "needs_review"), "dream verdict"),
+            _text(p["dream_run_id"], "dream_run_id"), refs, observed)
     else:
         p = _object(d["payload"], {"outcome", "observation_id", "source_session_id", "repository",
                                    "observed_at", "evidence", "attribution"})
@@ -435,9 +520,10 @@ def parse_event(data: dict) -> ProceduralEvent:
         if any(ref.session_id is not None and ref.session_id != payload.source_session_id
                for ref in payload.evidence):
             raise ValueError("outcome source session mismatch")
-    event = ProceduralEvent(1, _uuid(d["event_id"]), rule_id, kind, at,
-                            _enum(d["actor_kind"], ("agent", "human"), "actor_kind"),
-                            _text(d["session_id"], "session_id"), payload, d["digest"])
+    if drawer_id is not None and _text(drawer_id, "drawer_id") != drawer_id:
+        raise ValueError("noncanonical drawer_id")
+    event = ProceduralEvent(version, _uuid(d["event_id"]), rule_id, kind, at, actor,
+                            _text(d["session_id"], "session_id"), payload, d["digest"], drawer_id)
     # Re-encoding must be stable; otherwise a retry could change its digest.
     canonical = event_to_data(event)
     if canonical != d:
@@ -447,6 +533,8 @@ def parse_event(data: dict) -> ProceduralEvent:
 
 def event_evidence(event: ProceduralEvent) -> tuple[EvidenceReference, ...]:
     payload = event.payload
+    if isinstance(payload, (DreamVerdictPayload, DreamProposalPayload)):
+        return ()
     if isinstance(payload, ReviewPayload):
         return payload.validation_packet.evidence + tuple(
             ref for disposition in payload.dispositions for ref in disposition.evidence)
@@ -550,18 +638,54 @@ def adverse_evidence_ids(events: Iterable[ProceduralEvent]) -> set[str]:
     return adverse
 
 
+def _pending_proposals(group: list[ProceduralEvent], drawers: dict[str, ProceduralEvent]
+                       ) -> tuple[PendingProposal, ...]:
+    """Resolve adoptions by actual drawer, independently of listing order."""
+    proposals = [e for e in group if isinstance(e.payload, DreamProposalPayload)]
+    first_request = {}
+    for proposal in proposals:
+        action = proposal.payload.action, proposal.payload.replacement_rule_id
+        first_request.setdefault(action, proposal.recorded_at)
+    adopted = set()
+    for review in group:
+        payload = review.payload
+        if not isinstance(payload, ReviewPayload) or payload.verdict not in ("replace", "retire"):
+            continue
+        ref = payload.approval_ref
+        if ref is None:
+            # Legacy terminal reviews remain valid, but cannot bypass a pending request.
+            requested = first_request.get((payload.verdict, payload.replacement_rule_id))
+            if requested is not None and requested <= review.recorded_at:
+                raise ValueError("terminal review requires a dream proposal approval_ref")
+            continue
+        proposal = drawers.get(ref)
+        if (proposal is None or proposal.rule_id != review.rule_id
+                or not isinstance(proposal.payload, DreamProposalPayload)
+                or proposal.recorded_at > review.recorded_at
+                or proposal.payload.action != payload.verdict
+                or proposal.payload.replacement_rule_id != payload.replacement_rule_id):
+            raise ValueError("approval_ref must cite a matching prior dream proposal drawer")
+        adopted.add(ref)
+    return tuple(PendingProposal(e.event_id, e.drawer_id) for e in proposals if e.drawer_id not in adopted)
+
+
 def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
                   policy: Policy) -> Projection:
     as_of = utc_datetime(as_of)
     groups: dict[str, list[ProceduralEvent]] = {}
     by_event: dict[str, dict[str, ProceduralEvent]] = {}
+    drawers: dict[str, ProceduralEvent] = {}
     duplicates = 0
     for index, event in enumerate(events):
         if index >= policy.max_events:
             return Projection((), (ProjectionError("event_limit", ()),))
-        event = parse_event(event_to_data(event))
+        event = parse_event(event_to_data(event), drawer_id=event.drawer_id)
+        if event.drawer_id is not None and drawers.setdefault(event.drawer_id, event) != event:
+            raise ValueError("ambiguous event drawer_id")
         copies = by_event.setdefault(event.event_id, {})
         if event.digest in copies:
+            if copies[event.digest].drawer_id != event.drawer_id:
+                raise ValueError("ambiguous event drawer_id")
             duplicates += 1
         else:
             copies[event.digest] = event
@@ -584,7 +708,7 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
         reasons[rid].add("replacement_cycle")
     states = []
     for rid, group in sorted(groups.items()):
-        group.sort(key=lambda e: (e.recorded_at, e.event_id, e.digest))
+        group.sort(key=lambda e: (e.recorded_at, e.drawer_id or e.event_id, e.event_id, e.digest))
         suppressed = reasons[rid]
         future = [e for e in group if e.recorded_at > as_of]
         if future:
@@ -596,6 +720,7 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
             suppressed.add("missing_definition")
         elif any(d != definition for d in proposals):
             suppressed.add("definition_conflict")
+        pending = _pending_proposals(group, drawers)
         reviews = {e.event_id: e for e in group if isinstance(e.payload, ReviewPayload)}
         edges = {eid: set(e.payload.parent_review_ids) for eid, e in reviews.items()}
         referenced = set().union(*edges.values()) if edges else set()
@@ -625,7 +750,8 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
         dispositions, disposition_conflict = _review_dispositions(reviews, head.event_id) if head else ((), False)
         if disposition_conflict:
             suppressed.add("disposition_conflict")
-        declared = {e.event_id for e in group} | {
+        declared = {e.event_id for e in group if not isinstance(
+            e.payload, (DreamVerdictPayload, DreamProposalPayload))} | {
             ref.source_id for e in group for ref in event_evidence(e)}
         for review in reviews.values():
             mentioned = set(review.payload.acknowledged_evidence_ids) | {
@@ -656,7 +782,10 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
                 maturity = "proven"
             elif score.helpful_sessions >= policy.established_sessions and score.helpful >= policy.established_helpful:
                 maturity = "established"
+        latest = next((e.payload.verdict for e in reversed(group)
+                       if isinstance(e.payload, DreamVerdictPayload) and e.recorded_at <= as_of), None)
         states.append(RuleProjection(rid, definition, tuple(group), heads, dispositions, validation,
-                                     score, maturity, not suppressed, tuple(sorted(suppressed))))
+                                     score, maturity, not suppressed, tuple(sorted(suppressed)),
+                                     latest, pending))
     return Projection(tuple(states), tuple(sorted(errors, key=lambda e: (e.code, e.rule_ids, e.event_ids))),
                       duplicates)
