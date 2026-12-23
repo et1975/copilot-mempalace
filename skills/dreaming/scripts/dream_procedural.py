@@ -6,10 +6,12 @@ truth or probability. No clock, storage, embedding, or KG access occurs here.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, is_dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime, timedelta, timezone
 import math
 import re
+from types import MappingProxyType
 from typing import Any, Iterable, Literal
 import unicodedata
 from uuid import UUID
@@ -113,6 +115,9 @@ class ProceduralEvent:
     digest: str
 
 
+POLICY_V2_VERSION = "procedural-v2"
+
+
 @dataclass(frozen=True)
 class Policy:
     version: str = "procedural-v1"
@@ -125,6 +130,12 @@ class Policy:
     proven_sessions: int = 10
     max_events: int = 5000
     max_rules: int = 100
+    band_high_days: int = 7
+    band_low_days: int = 30
+    future_skew_s: int = 300
+    min_similarity: Mapping[str, float] = field(
+        default_factory=lambda: {"all-MiniLM-L6-v2": 0.25}, hash=False)
+    outcome_half_life_days: int = 90
 
     def __post_init__(self):
         for name in ("half_life_days", "harmful_multiplier", "stale_days",
@@ -132,10 +143,23 @@ class Policy:
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"invalid policy {name}")
-        for name in ("established_sessions", "proven_sessions", "max_events", "max_rules"):
+        for name in ("established_sessions", "proven_sessions", "max_events", "max_rules",
+                     "band_high_days", "band_low_days", "outcome_half_life_days"):
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"invalid policy {name}")
+        if self.band_high_days >= self.band_low_days:
+            raise ValueError("invalid policy band_high_days must be less than band_low_days")
+        if type(self.future_skew_s) is not int or self.future_skew_s < 0:
+            raise ValueError("invalid policy future_skew_s")
+        if not isinstance(self.min_similarity, Mapping):
+            raise ValueError("invalid policy min_similarity")
+        thresholds = dict(self.min_similarity)
+        for model, threshold in thresholds.items():
+            if (not isinstance(model, str) or not model.strip()
+                    or type(threshold) not in (int, float) or not 0 <= threshold <= 1):
+                raise ValueError("invalid policy min_similarity")
+        object.__setattr__(self, "min_similarity", MappingProxyType(thresholds))
 
 
 @dataclass(frozen=True)
@@ -325,6 +349,8 @@ def _data(value: Any) -> Any:
         return result
     if is_dataclass(value) and not isinstance(value, type):
         return {f.name: _data(getattr(value, f.name)) for f in fields(value)}
+    if isinstance(value, MappingProxyType):
+        return dict(value)
     if isinstance(value, tuple):
         return [_data(v) for v in value]
     return value
