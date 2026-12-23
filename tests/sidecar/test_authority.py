@@ -406,6 +406,24 @@ class AuthorityTests(unittest.TestCase):
         self.assertFalse(Path(self.directory.name, "pending.json").exists())
         self.assertEqual(self.authority.log.checkpoint(), head)
 
+    def test_managed_preparing_attempt_over_estimate_needs_attention_read_only(self):
+        task = self.send(create(2, estimate_seconds=60))["tasks"][0]
+        task = self.send(self.claim(task))["tasks"][0]
+        head, before = self.authority.log.checkpoint(), len(self.client.sent)
+        self.clock.value = "2026-09-23T00:00:59Z"
+        within = self.authority.snapshot()
+        self.assertEqual(within["rows"][0]["steering"]["level"], "within")
+        self.assertFalse(within["rows"][0]["needs_attention"])
+        self.assertEqual(within["summary"]["over_estimate"], 0)
+        self.clock.value = "2026-09-23T00:01:00Z"
+        over = self.authority.snapshot({"needs_attention": True})
+        self.assertEqual([row["id"] for row in over["rows"]], [task["id"]])
+        self.assertEqual(over["rows"][0]["steering"]["code"], "over_estimate")
+        self.assertEqual((over["summary"]["over_estimate"], over["summary"]["needs_attention"]), (1, 1))
+        self.assertEqual(self.authority.get(task["id"])["steering"], over["rows"][0]["steering"])
+        self.assertEqual((self.authority.log.checkpoint(), len(self.client.sent)), (head, before))
+        self.assertEqual(self.authority.get(task["id"])["task"]["version"], task["version"])
+
     def test_get_attempt_authorization_tracks_preparing_running_and_expiry_read_only(self):
         task = self.send(self.claim(self.task()))["tasks"][0]
         before = len(self.client.sent)

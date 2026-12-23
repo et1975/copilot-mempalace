@@ -339,7 +339,8 @@ def render_text(frame):
         lines.extend(_task_lines(task, display["tasks"][0], data.get("eligibility")))
         for key in (
             "description", "acceptance", "goal_id", "execution_class", "execution_profile",
-            "admitted", "hold_reason", "deferred_until", "policy", "automatic_retries_used",
+            "admitted", "hold_reason", "deferred_until", "estimate_seconds", "execution_record",
+            "policy", "automatic_retries_used",
             "retry_budget_granted", "retry_not_before", "escalation", "completion",
             "cancellation_reason", "attempt", "goal_policy", "graph_revision",
         ):
@@ -347,6 +348,7 @@ def render_text(frame):
                     "policy", "automatic_retries_used", "retry_budget_granted", "retry_not_before"}:
                 continue
             lines.append(f"  {key}={escape_text(task.get(key))}")
+        lines.append("  steering=" + escape_text(data.get("steering")))
         lines.append("  relations=" + escape_text(data.get("relations")))
     elif frame["command"] == "history":
         lines.append(f"task_id={escape_text(data.get('task_id'))} "

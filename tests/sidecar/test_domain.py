@@ -4,7 +4,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from mempalace_tasks.domain import apply_event, decide, ready_tasks, task_eligibility
+from mempalace_tasks.domain import (apply_event, decide, execution_record, ready_tasks, steering,
+                                    task_eligibility)
 from mempalace_tasks.model import DomainError, new_state, state_from_dict, state_to_dict
 
 
@@ -160,6 +161,63 @@ class DomainTests(unittest.TestCase):
         self.assert_error("version_conflict", "update", task_id=tid, expected_version=1,
                           patch={"title": "Old"})
         self.assert_error("validation_error", "update", **self.current(tid), patch={"title": None})
+
+    def test_estimate_seconds_is_bounded_optional_content_and_clears_with_null(self):
+        for value in (59, 604801, True, 60.0, "60"):
+            with self.subTest(value=value):
+                self.assert_error("validation_error", "create", project="project", kind="task",
+                                  title="t", description="", acceptance="", execution_class="isolated",
+                                  execution_profile="isolated", estimate_seconds=value)
+        self.assertNotIn("estimate_seconds", self.task(self.create()))
+        self.assertIsNone(self.task(self.create(estimate_seconds=None))["estimate_seconds"])
+        self.assertEqual(self.task(self.create(estimate_seconds=604800))["estimate_seconds"], 604800)
+        tid = self.create(estimate_seconds=60)
+        self.send("update", patch={"estimate_seconds": 900}, **self.current(tid))
+        self.assertEqual(self.task(tid)["estimate_seconds"], 900)
+        self.assert_error("validation_error", "update", **self.current(tid), patch={"estimate_seconds": 59})
+        self.send("update", patch={"estimate_seconds": None}, **self.current(tid))
+        self.assertIsNone(self.task(tid)["estimate_seconds"])
+
+    def test_legacy_tasks_without_estimate_replay_and_validate(self):
+        tid = self.create()
+        legacy = state_to_dict(self.state)
+        self.assertNotIn("estimate_seconds", legacy["tasks"][tid])
+        restored = state_from_dict(legacy)
+        self.assertIsNone(steering(restored.tasks[tid], NOW))
+        self.claim(tid)
+        self.start(tid)
+        self.close(tid, at=later(30))
+        self.assertEqual(execution_record(self.task(tid)), {
+            "estimate_seconds": None, "elapsed_seconds": 30,
+            "attempt_id": self.task(tid)["attempt"]["id"]})
+
+    def test_steering_levels_are_read_only_and_only_for_estimated_active_attempts(self):
+        tid = self.create(estimate_seconds=600)
+        self.assertIsNone(steering(self.task(tid), NOW))
+        self.claim(tid)
+        before = state_to_dict(self.state)
+        attempt = self.task(tid)["attempt"]["id"]
+        expected = {"estimate_seconds": 600, "attempt_id": attempt, "since": NOW}
+        for elapsed, code, level, ratio in ((0, "within_estimate", "within", 0.0),
+                                            (599, "within_estimate", "within", 1.0),
+                                            (600, "over_estimate", "over", 1.0),
+                                            (1199, "over_estimate", "over", 2.0),
+                                            (1200, "over_estimate", "far_over", 2.0)):
+            with self.subTest(elapsed=elapsed):
+                self.assertEqual(steering(self.task(tid), later(elapsed)), {
+                    **expected, "code": code, "level": level, "elapsed_seconds": elapsed,
+                    "ratio": ratio})
+        self.assertEqual(state_to_dict(self.state), before)
+        self.start(tid)
+        self.assertEqual(steering(self.task(tid), later(900))["level"], "over")
+        self.send("update", actor="worker", patch={"estimate_seconds": None}, **self.execution(tid))
+        self.assertIsNone(steering(self.task(tid), later(900)))
+        self.send("update", actor="worker", patch={"estimate_seconds": 60}, **self.execution(tid))
+        self.close(tid, at=later(90))
+        self.assertIsNone(steering(self.task(tid), later(900)))
+        self.assertEqual(execution_record(self.task(tid)),
+                         {"estimate_seconds": 60, "elapsed_seconds": 90, "attempt_id": attempt})
+        self.assertIsNone(execution_record(self.task(self.create(estimate_seconds=60, at=later(90)))))
 
     def test_active_worker_cannot_change_policy_or_introduce_hold(self):
         tid = self.create()

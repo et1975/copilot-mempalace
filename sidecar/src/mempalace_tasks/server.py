@@ -101,6 +101,7 @@ def _schemas():
         "priority": {"type": "integer", "minimum": 0, "maximum": 4},
         "hold_reason": {"type": ["string", "null"]},
         "deferred_until": {"type": ["string", "null"]},
+        "estimate_seconds": {"type": ["integer", "null"], "minimum": 60, "maximum": 604800},
         "goal_id": {"type": ["string", "null"]},
         "intent_key": {"type": ["string", "null"]},
         "admitted": {"type": "boolean"}, "permanent": {"type": "boolean"},

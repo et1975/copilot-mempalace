@@ -24,7 +24,9 @@ ROLES = {"operator", "coordinator", "supervisor", "worker", "system"}
 TERMINAL = {"closed", "cancelled"}
 STATUSES = {"open", "in_progress", "recovering", "quarantined"} | TERMINAL
 EDGE_TYPES = {"blocks", "parent_child", "related", "discovered_from", "duplicates", "supersedes"}
-CONTENT = {"title", "description", "acceptance", "priority", "hold_reason", "deferred_until"}
+CONTENT = {"title", "description", "acceptance", "priority", "hold_reason", "deferred_until",
+           "estimate_seconds"}
+ESTIMATE_SECONDS = (60, 604800)
 EXECUTION = {"execution_class", "execution_profile", "resource_keys", "policy"}
 TASK_INPUT = CONTENT | EXECUTION | {"project", "kind", "goal_id", "intent_key", "admitted"}
 TOKENS = {"attempt_id", "claim_generation"}
@@ -192,6 +194,8 @@ def _check_task_input(state, data):
         text(data["hold_reason"], "hold_reason", 8192, byte_limit=True)
     if data["deferred_until"] is not None:
         data["deferred_until"] = utc(instant(data["deferred_until"], "deferred_until"))
+    if data.get("estimate_seconds") is not None:
+        integer(data["estimate_seconds"], "estimate_seconds", *ESTIMATE_SECONDS)
     _boolean(data["admitted"], "admitted")
     if data["intent_key"] is not None:
         text(data["intent_key"], "intent_key")
@@ -423,6 +427,33 @@ def task_eligibility(state, task, as_of):
     return {"ready": not reasons, "reasons": deepcopy(reasons), "as_of": at}
 
 
+def _elapsed(task, at):
+    return max(0, int((instant(at) - instant(task["attempt"]["started_at"])).total_seconds()))
+
+
+def steering(task, as_of):
+    """Advisory comparison of an active attempt's age with its estimate; never a deadline."""
+    estimate, attempt = task.get("estimate_seconds"), task["attempt"]
+    if (estimate is None or task["status"] != "in_progress" or attempt is None
+            or attempt["status"] not in {"preparing", "running"}):
+        return None
+    elapsed = _elapsed(task, as_of)
+    level = "far_over" if elapsed >= 2 * estimate else "over" if elapsed >= estimate else "within"
+    return {"code": "within_estimate" if level == "within" else "over_estimate", "level": level,
+            "estimate_seconds": estimate, "elapsed_seconds": elapsed,
+            "ratio": round(elapsed / estimate, 2), "attempt_id": attempt["id"],
+            "since": attempt["started_at"]}
+
+
+def execution_record(task):
+    """Calibration record for a completed attempt, derived from retained attempt/completion."""
+    attempt = task["attempt"]
+    if task["status"] != "closed" or attempt is None or attempt["status"] != "completed":
+        return None
+    return {"estimate_seconds": task.get("estimate_seconds"),
+            "elapsed_seconds": _elapsed(task, task["completion"]["at"]), "attempt_id": attempt["id"]}
+
+
 def ready_tasks(state, filters, as_of):
     object_fields(filters, {"project", "goal_id", "priority_ceiling", "limit", "execution_profile"},
                   name="ready filters")
@@ -625,7 +656,7 @@ def _expand(state, command, at, touched, *, native=False):
             candidate.update({field: deepcopy(spec[field]) for field in compared_fields})
             _check_task_input(state, candidate)
             for field in compared_fields:
-                require(target[field] == candidate[field], "Intent already has a different definition",
+                require(target.get(field) == candidate[field], "Intent already has a different definition",
                         "already_exists", intent_key=key)
         else:
             require("expected_version" not in spec, "New tasks have no expected version")
@@ -1220,7 +1251,7 @@ def validate_state(state):
     }
     for task in state.tasks.values():
         object_fields(task, snapshot_fields | {"assignee", "coordination_mode", "native"},
-                      snapshot_fields, "task snapshot")
+                      snapshot_fields - {"estimate_seconds"}, "task snapshot")
     for task_id, task in state.tasks.items():
         require(task_id == task["id"] and task_id.startswith("tsk_"), "Task ID mismatch")
         identifier(task_id[4:], "task UUID")

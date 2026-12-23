@@ -19,7 +19,7 @@ import time
 from uuid import uuid4
 
 from .codec import canonical_json, command_hash
-from .domain import task_eligibility
+from .domain import execution_record, steering, task_eligibility
 from .platform_support import LifetimeLock, PlatformError, ensure_private_directory
 from .runtime_clock import ClockError, RuntimeClock
 from .model import DomainError, identifier, instant, integer, text, utc
@@ -728,7 +728,10 @@ class TaskAuthority:
                              **self._authorization(
                                  task, task, now,
                                  freshness=(metadata["fresh"], metadata["reason"]))}
-            return {**metadata, "task": deepcopy(task), "authorization": authorization,
+            view = {**deepcopy(task), "estimate_seconds": task.get("estimate_seconds"),
+                    "execution_record": execution_record(task)}
+            return {**metadata, "task": view, "authorization": authorization,
+                    "steering": steering(task, now),
                     "eligibility": task_eligibility(self._log.state, task, now),
                     "relations": deepcopy([edge for edge in self._log.state.edges
                                            if task_id in (edge["source"], edge["target"])])}
@@ -763,6 +766,9 @@ class TaskAuthority:
         if due or task["status"] in {"recovering", "quarantined"} or (
                 task["escalation"] is not None or pending_review(task)):
             return True
+        advisory = steering(task, now)
+        if advisory is not None and advisory["code"] == "over_estimate":
+            return True
         if task.get("coordination_mode") == "cooperative_native" and task["status"] == "in_progress":
             eligibility = eligibility or task_eligibility(self._log.state, task, now)
             return any(reason["code"] == "native_reconciliation_required"
@@ -780,6 +786,7 @@ class TaskAuthority:
                 "progress_deadline": attempt["progress_deadline"] if attempt else None,
                 "hard_deadline": attempt["hard_deadline"] if attempt else None,
                 "checkpoint": deepcopy(attempt["checkpoint"]) if attempt else None,
+                "estimate_seconds": task.get("estimate_seconds"), "steering": steering(task, now),
                 **({"coordination_mode": "cooperative_native", "native": deepcopy(task["native"]),
                     "native_agent_id": attempt["native_agent_id"] if attempt else None}
                    if task.get("coordination_mode") == "cooperative_native" else {}),
@@ -857,7 +864,10 @@ class TaskAuthority:
                 rows.sort(key=lambda row: (row["priority"], row["id"]))
                 summary = {"total": len(rows), "statuses": dict(Counter(row["status"] for row in rows)),
                            "ready": sum(row["ready"] for row in rows),
-                           "needs_attention": sum(row["needs_attention"] for row in rows)}
+                           "needs_attention": sum(row["needs_attention"] for row in rows),
+                           "over_estimate": sum(row["steering"] is not None
+                                                and row["steering"]["code"] == "over_estimate"
+                                                for row in rows)}
                 snapshot_id = self._capture("snapshot", checked,
                                             {**self._metadata(now), "summary": summary}, rows)
                 offset = 0

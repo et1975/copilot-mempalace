@@ -100,6 +100,71 @@ class NativeTests(unittest.TestCase):
                        "edge_type": "blocks"}]))
         return result["admitted_task_ids"]
 
+    def test_native_estimates_steer_reads_without_mutation_and_record_completion(self):
+        self.bootstrap()
+        self.start()
+        self.complete()
+        def expand(estimate, key="estimated"):
+            return self.call("expand", self.scope(
+                expected_graph_revision=self.task(self.goal)["graph_revision"],
+                source_disposition="continue", tasks=[
+                    {"intent_key": key, "title": "Estimated", "description": "", "acceptance": "Done",
+                     "estimate_seconds": estimate}]))
+        for value in (59, 604801, True):
+            with self.subTest(value=value):
+                self.assertRejected("validation_error", "expand", self.scope(
+                    expected_graph_revision=self.task(self.goal)["graph_revision"],
+                    source_disposition="continue", tasks=[
+                        {"intent_key": "bad", "title": "Bad", "description": "", "acceptance": "",
+                         "estimate_seconds": value}]))
+        task_id = expand(604800)["admitted_task_ids"][0]
+        self.assertEqual(self.task(task_id)["estimate_seconds"], 604800)
+        update = lambda value: self.call("update", self.scope(
+            task_id=task_id, expected_version=self.task(task_id)["version"],
+            patch={"estimate_seconds": value}))
+        self.assertRejected("validation_error", "update", self.scope(
+            task_id=task_id, expected_version=self.task(task_id)["version"],
+            patch={"estimate_seconds": 59}))
+        update(None)
+        self.assertIsNone(self.task(task_id)["estimate_seconds"])
+        update(60)
+        self.start(task_id, agent="worker-agent")
+        task = self.task(task_id)
+        events, version = len(self.log.events), task["version"]
+
+        def steer(at):
+            self.clock.value = at
+            row = next(row for row in self.authority.snapshot(filters={"goal_id": self.goal})["rows"]
+                       if row["id"] == task_id)
+            return self.authority.get(task_id), row
+        current, row = steer("2026-09-23T00:00:30Z")
+        self.assertEqual(current["steering"], {
+            "code": "within_estimate", "level": "within", "estimate_seconds": 60,
+            "elapsed_seconds": 30, "ratio": 0.5, "attempt_id": task["attempt"]["id"],
+            "since": task["attempt"]["started_at"]})
+        self.assertEqual(row["steering"], current["steering"])
+        self.assertEqual(row["estimate_seconds"], 60)
+        self.assertFalse(row["needs_attention"])
+        for at, level in (("2026-09-23T00:01:00Z", "over"), ("2026-09-23T00:02:00Z", "far_over")):
+            with self.subTest(level=level):
+                current, row = steer(at)
+                self.assertEqual((current["steering"]["code"], current["steering"]["level"]),
+                                 ("over_estimate", level))
+                self.assertTrue(row["needs_attention"])
+                attention = self.authority.snapshot(filters={"goal_id": self.goal, "needs_attention": True})
+                self.assertIn(task_id, [row["id"] for row in attention["rows"]])
+                self.assertEqual(attention["summary"]["over_estimate"], 1)
+        self.assertEqual((len(self.log.events), self.task(task_id)["version"]), (events, version))
+        self.assertIsNone(self.authority.get(self.goal)["steering"])
+        self.assertIsNone(self.authority.get(self.goal)["task"]["execution_record"])
+        self.assertIsNone(self.authority.get(self.planner)["task"]["estimate_seconds"])
+        self.complete(task_id)
+        closed = self.authority.get(task_id)
+        self.assertIsNone(closed["steering"])
+        self.assertEqual(closed["task"]["execution_record"], {
+            "estimate_seconds": 60, "elapsed_seconds": 120, "attempt_id": task["attempt"]["id"]})
+        self.assertEqual(self.authority.snapshot(filters={"goal_id": self.goal})["summary"]["over_estimate"], 0)
+
     def test_one_parent_can_publish_concurrent_leaves_in_distinct_repositories(self):
         api, cli, _ = self.repository_leaves()
         ready = self.authority.ready({"goal_id": self.goal})["tasks"]

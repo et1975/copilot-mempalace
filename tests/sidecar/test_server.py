@@ -155,6 +155,30 @@ class ServerTests(unittest.TestCase):
                     self.assertFalse(caught.exception.ambiguous)
             self.assertEqual(len(service.log.sent), writes)
 
+    def test_managed_estimate_round_trips_with_steering_over_sdk(self):
+        with ServiceFixture() as service:
+            client = TaskServiceClient(service.url, token=TOKEN)
+            request = {key: value for key, value in create().items() if key != "operation"}
+            request.update(expected_epoch=service.epoch)
+            for number, value in ((3, 59), (4, 604801), (5, True)):
+                with self.subTest(value=value):
+                    with self.assertRaises(TaskClientError) as caught:
+                        client.call_tool("mptask_create", {**request, "command_id": uid(number),
+                                                           "estimate_seconds": value})
+                    self.assertEqual(caught.exception.code, "validation_error")
+            task_id = client.call_tool("mptask_create", {**request, "estimate_seconds": 60})["tasks"][0]["id"]
+            result = client.call_tool("mptask_get", {"task_id": task_id})
+            self.assertEqual(result["task"]["estimate_seconds"], 60)
+            self.assertIsNone(result["steering"])
+            self.assertIsNone(result["task"]["execution_record"])
+            client.call_tool("mptask_update", {
+                "expected_epoch": service.epoch, "actor": "operator", "command_id": uid(6),
+                "task_id": task_id, "expected_version": 1, "patch": {"estimate_seconds": None}})
+            snapshot = client.call_tool("mptask_snapshot", {})
+            row = next(row for row in snapshot["rows"] if row["id"] == task_id)
+            self.assertEqual((row["estimate_seconds"], row["steering"]), (None, None))
+            self.assertEqual(snapshot["summary"]["over_estimate"], 0)
+
     def test_update_can_clear_description_and_acceptance_over_sdk(self):
         with ServiceFixture() as service:
             task_id = service.execute(create())["task_id"]

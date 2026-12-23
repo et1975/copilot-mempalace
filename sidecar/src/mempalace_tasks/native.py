@@ -35,7 +35,8 @@ def schema():
                "acceptance": {"type": "string"},
                "priority": {"type": "integer", "minimum": 0, "maximum": 4},
                "hold_reason": {"type": ["string", "null"]},
-               "deferred_until": {"type": ["string", "null"]}}
+               "deferred_until": {"type": ["string", "null"]},
+               "estimate_seconds": {"type": ["integer", "null"], "minimum": 60, "maximum": 604800}}
     scope = {"project": string, "goal_id": string}
     task = {**scope, "task_id": string, "expected_version": positive}
     tokens = {**task, "attempt_id": string, "claim_generation": positive,
