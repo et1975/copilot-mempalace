@@ -257,6 +257,14 @@ def test_conflicting_legacy_review_digests_remain_deterministic():
     assert project(first, second) == project(second, first)
 
 
+def test_one_drawer_cannot_supply_two_distinct_review_heads():
+    first = parse_event(event_data("review", 2), drawer_id="drawer-review")
+    other = parse_event(event_data("review", 3), drawer_id="drawer-review")
+    assert project(first, first).duplicate_count == 1
+    with pytest.raises(ValueError, match="drawer_id"):
+        project(first, other)
+
+
 def test_future_human_retirement_does_not_consume_dream_proposal_or_review_head():
     proposal = parse_event(proposal_data(), drawer_id="drawer-request")
     approval = parsed("review", 2)

@@ -685,10 +685,8 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
         if event.drawer_id is not None:
             if isinstance(event.payload, (DreamVerdictPayload, DreamProposalPayload)):
                 dream_drawers.add(event.drawer_id)
-            prior = drawers.setdefault(event.drawer_id, event)
-            if prior != event and (isinstance(prior.payload, DreamProposalPayload)
-                                   or isinstance(event.payload, DreamProposalPayload)):
-                raise ValueError("ambiguous proposal drawer_id")
+            if drawers.setdefault(event.drawer_id, event) != event:
+                raise ValueError("ambiguous event drawer_id")
         copies = by_event.setdefault(event.event_id, {})
         if event.digest in copies:
             locator = copies[event.digest].drawer_id
