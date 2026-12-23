@@ -664,6 +664,8 @@ def test_procedural_stage_read_is_closed_nonmutating_and_ignores_live_home_confi
         read_text = Path.read_text
         popen = subprocess.Popen
         opened = []
+        libraries = os.pathsep.join(filter(None, (os.environ.get("LD_LIBRARY_PATH"),
+                                                  str(tmp_path / "setup-python/lib"))))
 
         def guarded_bytes(path, *args, **kwargs):
             assert path != live_config, "read live target configuration"
@@ -674,6 +676,7 @@ def test_procedural_stage_read_is_closed_nonmutating_and_ignores_live_home_confi
             return read_text(path, *args, **kwargs)
 
         def remember_server(argv, **kwargs):
+            assert kwargs["env"].get("LD_LIBRARY_PATH") == libraries
             private = Path(kwargs["env"]["HOME"])
             copy = Path(argv[argv.index("--palace") + 1])
             assert "--read-only" in argv
@@ -690,6 +693,7 @@ def test_procedural_stage_read_is_closed_nonmutating_and_ignores_live_home_confi
         args = pb.build_parser().parse_args([
             "--palace", str(home), "restore", "saved", "--target", str(stage), "--from-stage"])
         with _palace_only_reads(), \
+                patch.dict(os.environ, {"LD_LIBRARY_PATH": libraries}), \
                 patch.object(Path, "read_bytes", guarded_bytes), \
                 patch.object(Path, "read_text", guarded_text), \
                 patch.object(dream_palace, "procedural_collection", side_effect=AssertionError("local read")), \
@@ -717,8 +721,20 @@ def test_legacy_stage_without_procedural_state_needs_no_mempalace_or_dreaming(tm
         return real_import(name, *args, **kwargs)
 
     with patch.object(builtins, "__import__", side_effect=without_optional_runtime), \
+            patch.object(tempfile, "TemporaryDirectory", side_effect=AssertionError("unused workspace")), \
             patch.object(shutil, "copyfile", side_effect=AssertionError("duplicate legacy database")):
         assert pb._validate_stage(home, data) is None
+
+
+def test_legacy_stage_validation_needs_no_writable_parent(tmp_path):
+    parent = tmp_path / "read-only"
+    stage = parent / "stage"
+    data = _make_exact_palace(stage)
+    parent.chmod(0o500)
+    try:
+        assert pb._validate_stage(stage, data) is None
+    finally:
+        parent.chmod(0o700)
 
 
 def test_procedural_fresh_cli_loads_sibling_tree_through_installed_script_symlink(tmp_path):

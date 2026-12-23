@@ -67,6 +67,7 @@ from contextlib import closing, contextmanager, ExitStack, nullcontext
 from datetime import datetime
 from pathlib import Path
 from threading import Timer
+from typing import Callable
 from uuid import uuid4
 
 import palace_restore_io
@@ -232,7 +233,7 @@ def _validate_logstream(db_path: Path) -> None:
 
 def backup_inventory(
     palace: Path, data_path: Path | None = None, *, require_logstream: bool = False,
-    _drawer_snapshot: Path | None = None,
+    _drawer_snapshot: Callable[[], Path] | None = None,
 ) -> tuple[Path, ...]:
     """Validate physical SQLite/provenance coverage and return existing files.
 
@@ -656,13 +657,14 @@ def _procedural_marker_count(db, *, immutable=False):
                            params).fetchone()[0]
 
 
-def _stage_drawer(db, snapshot):
+def _stage_drawer(db, snapshot_dir):
     # immutable ignores committed WAL frames. Use it only to avoid copying an
     # offline legacy database with no WAL. Rebuild SHM on the copy, never in place.
     wal = db.with_name(db.name + "-wal")
     has_wal = wal.is_file() and wal.stat().st_size > 0
     if not has_wal and not _procedural_marker_count(db, immutable=True):
         return db
+    snapshot = snapshot_dir()
     checked = snapshot / db.name
     shutil.copyfile(db, checked)
     if has_wal:
@@ -678,7 +680,8 @@ def _inspection_server(data, backend, model):
     from dream_procedural_store import HubStore
 
     home = str(data.parent)
-    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR") if key in os.environ}
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "LD_LIBRARY_PATH")
+           if key in os.environ}
     env.update(HOME=home, USERPROFILE=home, TMPDIR=home, TEMP=home, TMP=home,
                MEMPALACE_PALACE_PATH=str(data), MEMPALACE_BACKEND_EXPLICIT=backend,
                MEMPALACE_EMBEDDING_MODEL=model, MEMPALACE_MCP_READ_ONLY="1",
@@ -811,12 +814,22 @@ def _validate_stage(stage, data, *, required=False, expected=(), allow_incomplet
     manifest = load_backup_manifest(stage)
     required = required or bool(manifest and manifest["logstream_required"])
     expected = sorted(set(expected) | set(manifest["authorities"] if manifest else []))
-    with tempfile.TemporaryDirectory(prefix=".palace-check-", dir=stage.parent) as home:
-        snapshot = Path(home, "data")
-        snapshot.mkdir(mode=0o700)
+    with ExitStack() as resources:
+        snapshot = None
+
+        def snapshot_dir():
+            nonlocal snapshot
+            if snapshot is None:
+                home = resources.enter_context(
+                    tempfile.TemporaryDirectory(prefix=".palace-check-", dir=stage.parent))
+                snapshot = Path(home, "data")
+                snapshot.mkdir(mode=0o700)
+            return snapshot
+
         backup_inventory(stage, data, require_logstream=required or bool(expected),
-                         _drawer_snapshot=snapshot)
-        _inspect_procedural_copy(stage, data, snapshot)
+                         _drawer_snapshot=snapshot_dir)
+        if snapshot is not None:
+            _inspect_procedural_copy(stage, data, snapshot)
     if not (data / "logstream.sqlite3").exists():
         return None
     if manifest and manifest["snapshot_sha256"] is None:
