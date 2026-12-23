@@ -68,6 +68,32 @@ def _parent(meta):
     return meta.get("parent_drawer_id") or meta.get("parent_entry_id")
 
 
+def _chunk_ids(row):
+    meta = row["metadata"]
+    if not _parent(meta):
+        # The handler stamps chunk_index=0 even on an unchunked drawer.
+        for source in (row, meta):
+            if "chunk_ids" in source:
+                raise StorageIntegrity("parentless chunk group")
+            for key in ("chunk_index", "total_chunks", "chunk_count", "chunks"):
+                expected = 0 if key == "chunk_index" else 1
+                value = source.get(key, expected)
+                if type(value) is not int or value != expected:
+                    raise StorageIntegrity("incomplete parentless drawer")
+        return ()
+    ids = row.get("chunk_ids")
+    if (_parent(meta) != row["drawer_id"] or not isinstance(ids, list)
+            or not ids or not all(map(_text, ids)) or ids != meta.get("chunk_ids")
+            or type(row.get("chunks")) is not int or row["chunks"] != len(ids)
+            or meta.get("chunks") != len(ids)):
+        raise StorageIntegrity("invalid logical chunk group")
+    return tuple(ids)
+
+
+def _membership(row):
+    return _scope(row), _chunk_ids(row)
+
+
 def _verify_hash(row, digest):
     # 3.12 normally supplies only the text. Check any explicit body digest too.
     for source in (row, row["metadata"]):
@@ -148,17 +174,7 @@ class HubStore:
     def _drawers(self, rows):
         # Logical reads carry only the first chunk's metadata. Verify all members
         # in batches, not one round trip per parent, before accepting the join.
-        members = []
-        for row in rows:
-            meta = row["metadata"]
-            if _parent(meta) or "chunk_ids" in row:
-                ids = row.get("chunk_ids")
-                if (_parent(meta) != row["drawer_id"] or not isinstance(ids, list)
-                        or not ids or not all(map(_text, ids)) or ids != meta.get("chunk_ids")
-                        or type(row.get("chunks")) is not int or row["chunks"] != len(ids)
-                        or meta.get("chunks") != len(ids)):
-                    raise StorageIntegrity("invalid logical chunk group")
-                members.extend(ids)
+        members = [key for row in rows for key in _chunk_ids(row)]
         if len(set(members)) != len(members):
             raise StorageIntegrity("duplicate physical chunk")
         parts = self._fetch(members)
@@ -224,13 +240,14 @@ class HubStore:
                 rows = list(self._fetch(list(before)))
                 for row in rows:
                     listed = before[row["drawer_id"]]
-                    if _scope(row) != _scope(listed) or row.get("chunk_ids") != listed.get("chunk_ids"):
+                    if _membership(row) != _membership(listed):
                         raise StorageIntegrity("listed drawer changed scope or membership")
                 drawers = list(self._drawers(rows))
                 for drawer in drawers:
                     _verify_hash(before[drawer.id], drawer.sha256)
                 after = self._listing(wing, room, page_size)
-                if before.keys() != after.keys():
+                if before.keys() != after.keys() or any(
+                        _membership(before[key]) != _membership(after[key]) for key in before):
                     raise _ListingChanged("room membership changed")
                 return drawers
             except _ListingChanged:

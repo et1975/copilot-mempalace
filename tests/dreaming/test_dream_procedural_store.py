@@ -76,6 +76,24 @@ def test_incomplete_chunk_set_is_not_a_logical_body(fake_hub):
         HubStore(fake_hub).get("event")
 
 
+@pytest.mark.parametrize("metadata", [
+    {"chunk_index": 1}, {"chunk_index": 0, "total_chunks": 2},
+    {"chunk_count": 3}, {"chunks": 2}, {"chunk_ids": ["first", "second"]},
+])
+def test_parentless_fragment_is_not_a_complete_drawer(fake_hub, metadata):
+    fake_hub.seed("orphan", "fragment", **metadata)
+    store = HubStore(fake_hub)
+    with pytest.raises(StorageIntegrity):
+        store.get("orphan")
+    with pytest.raises(StorageIntegrity):
+        store.list_room("project", "procedural")
+
+
+def test_standalone_initial_chunk_is_complete(fake_hub):
+    fake_hub.seed("single", "whole", chunk_index=0, total_chunks=1)
+    assert HubStore(fake_hub).get("single").body == "whole"
+
+
 def test_first_chunk_cannot_mask_conflicting_provenance(fake_hub):
     for i, author in enumerate(("dream-procedure", "someone-else")):
         fake_hub.seed(f"x_chunk_{i:06d}", str(i), chunk_index=i, parent_drawer_id="x",
@@ -123,6 +141,30 @@ def test_same_count_id_drift_during_hydration_discards_first_read(fake_hub):
     fake_hub.responses[LIST].extend([lambda *_: None, replace])
     row, = HubStore(fake_hub).list_room("project", "procedural")
     assert row.id == "replacement" and row.body == "two"
+
+
+def test_final_scan_detects_same_parent_rechunking(fake_hub):
+    for i, body in enumerate(("old", " body")):
+        fake_hub.seed(f"old-{i}", body, parent_drawer_id="event", chunk_index=i)
+
+    def rechunk(hub, args):
+        hub.rows.clear()
+        for i, body in enumerate(("new", " body")):
+            hub.seed(f"new-{i}", body, parent_drawer_id="event", chunk_index=i)
+
+    fake_hub.responses[LIST].extend([lambda *_: None, rechunk])
+    row, = HubStore(fake_hub).list_room("project", "procedural")
+    assert row.body == "new body"
+    assert row.metadata["chunk_ids"] == ["new-0", "new-1"]
+
+
+def test_final_scan_detects_scope_change_between_aliases(fake_hub):
+    fake_hub.seed("event", "one", wing="old-name")
+    fake_hub.responses[LIST].extend([
+        lambda *_: None, lambda hub, _: hub.seed("event", "one", wing="old_name"),
+    ])
+    row, = HubStore(fake_hub).list_room("old_name", "procedural")
+    assert row.metadata["wing"] == "old_name"
 
 
 def test_missing_bulk_slot_after_deletion_rechecks_membership(fake_hub):
