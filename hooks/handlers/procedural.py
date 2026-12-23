@@ -19,7 +19,7 @@ _MODES = {
 
 
 def run(payload: Payload, config: dict, deadline: Deadline) -> str | None:
-    if not config or not state.HAVE_FCNTL:
+    if not config or config.get("mode") == "off" or not state.HAVE_FCNTL:
         return None
 
     def runner(argv: list[str], cwd: Path, limit: int, *, stdin: bytes = b"") -> bytes:
@@ -36,8 +36,12 @@ def run(payload: Payload, config: dict, deadline: Deadline) -> str | None:
         context = body.get("hookSpecificOutput", body)["additionalContext"]
 
     try:
-        cfg = (adapter.load_config(config["path"], payload.cwd) if "path" in config
-               else adapter.config_from_dict(config, payload.cwd))
+        if "path" in config:
+            adapter.require(len(config) == 1 and adapter.text(config["path"]),
+                            "invalid legacy configuration reference")
+            cfg = adapter.load_config(config["path"], payload.cwd)
+        else:
+            cfg = adapter.config_from_dict(config, payload.cwd)
         if cfg is None:
             return None
         adapter.require(Path.cwd() == cfg.scope.root, "actual hook cwd does not match configured scope")

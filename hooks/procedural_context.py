@@ -640,12 +640,35 @@ def checked_receipt(config: Config, store: State, value: dict, validator: Valida
     return receipt
 
 
+def claim_draft(config: Config, store: State, snapshot: dict, validator: Validator,
+                *, compact: bool) -> dict | None:
+    # The validator may run in a child. Let prompts and fleet latches commit
+    # while it runs, then claim only the exact receipt we validated.
+    receipt = None
+    try:
+        receipt = checked_receipt(config, store, snapshot, validator)
+    finally:
+        with store.locked() as current:
+            same_generation = current["generation"] == snapshot["generation"]
+            same_delivery = all(current[key] == snapshot[key] for key in (
+                "task", "task_digest", "attempt", "receipt"))
+            if (receipt is not None and same_generation and same_delivery
+                    and not current["disabled"] and not current["drafted"]):
+                current["drafted"] = True
+            else:
+                receipt = None
+            # A competing Stop may have won the draft, not the compaction.
+            if compact and same_generation:
+                invalidate(current)
+    return receipt
+
+
 def handle(config: Config, event: Event, runner: Runner = run_child, *,
            validator: Validator = validate_guidance,
            publish: Callable[[bytes], None] | None = None) -> bytes:
     store = State(config, event)
     snapshot = None
-    receipt_to_draft = None
+    draft_snapshot = None
     try:
         with store.locked() as value:
             if event.shared or dispatch(event.tool, event.args):
@@ -657,9 +680,8 @@ def handle(config: Config, event: Event, runner: Runner = run_child, *,
             elif event.mode in ("stop", "compact", "start"):
                 if (event.mode != "start" and value["receipt"] is not None
                         and not value["drafted"] and not value["disabled"]):
-                    receipt_to_draft = checked_receipt(config, store, value, validator)
-                    value["drafted"] = True
-                if event.mode in ("compact", "start"):
+                    draft_snapshot = value
+                elif event.mode in ("compact", "start"):
                     invalidate(value)
             elif event.mode == "before-tool" and event.tool in SEARCH_TOOLS and not value["disabled"]:
                 starts = value["starts"]
@@ -696,8 +718,11 @@ def handle(config: Config, event: Event, runner: Runner = run_child, *,
             if value["disabled"]:
                 print("[procedural-context] unavailable: session isolation or pairing unverified; "
                       "use manual guidance", file=sys.stderr)
-        if receipt_to_draft is not None:
-            draft(config, store, receipt_to_draft, runner)
+        if draft_snapshot is not None:
+            receipt = claim_draft(config, store, draft_snapshot, validator,
+                                  compact=event.mode == "compact")
+            if receipt is not None and not store.uncertain():
+                draft(config, store, receipt, runner)
         if snapshot is None:
             return b""
         argv = base_command(config, "guidance") + [

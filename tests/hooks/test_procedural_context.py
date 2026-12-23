@@ -833,12 +833,12 @@ class AdapterTests(unittest.TestCase):
             "    if time.monotonic() > deadline: raise RuntimeError('test barrier expired')\n"
             "    time.sleep(.01)\n" + original)
 
-    def start_after(self):
+    def start_hook(self, mode="after-tool"):
         proc = subprocess.Popen(
-            self.command("after-tool"),
+            self.command(mode),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, cwd=self.repo, env=self.env)
-        proc.stdin.write(encode(self.event("after-tool")))
+        proc.stdin.write(encode(self.event(mode)))
         proc.stdin.close()
         proc.stdin = None
         self.addCleanup(self.finish_child, proc)
@@ -859,7 +859,7 @@ class AdapterTests(unittest.TestCase):
         self.block_backend()
         self.invoke("prompt")
         self.invoke("before-tool")
-        process = self.start_after()
+        process = self.start_hook()
         self.wait_ready()
         result = self.invoke("prompt", self.event("prompt", prompt="Changed during guidance"))
         self.assertEqual(result.stderr, "")
@@ -877,7 +877,7 @@ class AdapterTests(unittest.TestCase):
         self.block_backend()
         self.invoke("prompt")
         self.invoke("before-tool")
-        process = self.start_after()
+        process = self.start_hook()
         self.wait_ready()
         self.invoke("before-tool", self.event("before-tool", toolName="run_factory"))
         (self.root / "release").touch()
@@ -891,9 +891,9 @@ class AdapterTests(unittest.TestCase):
         self.block_backend()
         self.invoke("prompt")
         self.invoke("before-tool")
-        first = self.start_after()
+        first = self.start_hook()
         self.wait_ready()
-        second = self.start_after()
+        second = self.start_hook()
         second_stdout, second_stderr = second.communicate(timeout=3)
         self.assertEqual(second.returncode, 0, second_stderr)
         self.assertEqual(second_stdout, "{}\n" if self.dispatched else "")
@@ -1064,6 +1064,87 @@ class AdapterTests(unittest.TestCase):
 
 class DispatchAdapterTests(AdapterTests):
     dispatched = True
+
+    def pause_receipt_validation(self, mode):
+        directory = self.pointer(self.deliver()).parent
+        with (self.root / "dream_procedural_guidance.py").open("a") as source:
+            source.write(
+                "\nimport pathlib, time\n"
+                "base = pathlib.Path(__file__).parent\n"
+                "if not (base/'ready').exists():\n"
+                "    (base/'ready').touch()\n"
+                "    deadline = time.monotonic() + 4\n"
+                "    while not (base/'release').exists():\n"
+                "        if time.monotonic() >= deadline: raise RuntimeError('barrier expired')\n"
+                "        time.sleep(.01)\n")
+        process = self.start_hook(mode)
+        self.wait_ready()
+        return directory / "state.json", process
+
+    def complete_validation(self, process, path):
+        self.assertIsNone(process.poll())
+        (self.root / "release").touch()
+        stdout, stderr = process.communicate(timeout=3)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(json.loads(stdout), {})
+        return json.loads(path.read_text())
+
+    def test_shared_dispatch_during_receipt_validation_blocks_draft(self):
+        path, process = self.pause_receipt_validation("stop")
+        shared = self.invoke("before-tool", self.event("before-tool", toolName="functions.task"))
+        state = self.complete_validation(process, path)
+        self.assertIn("isolation", shared.stderr)
+        self.assertTrue(state["disabled"])
+        self.assertFalse(state["drafted"])
+        self.assertEqual([call[0] for call in self.recorded_calls()], ["guidance"])
+
+    def test_compact_validation_does_not_invalidate_a_concurrent_new_prompt(self):
+        path, process = self.pause_receipt_validation("compact")
+        self.invoke("prompt", self.event("prompt", prompt="Newer task"))
+        state = self.complete_validation(process, path)
+        self.assertEqual(state["task"], "Newer task")
+        self.assertIsNone(state["receipt"])
+        self.assertEqual([call[0] for call in self.recorded_calls()], ["guidance"])
+
+    def test_compact_still_invalidates_if_concurrent_stop_claimed_draft(self):
+        path, process = self.pause_receipt_validation("compact")
+        stopped = self.invoke("stop")
+        state = self.complete_validation(process, path)
+        self.assertIn("review-only draft", stopped.stderr)
+        self.assertIsNone(state["task"])
+        self.assertIsNone(state["receipt"])
+        self.assertEqual([call[0] for call in self.recorded_calls()], ["guidance", "draft"])
+
+    def test_changed_receipt_is_not_claimed_after_validation(self):
+        path, process = self.pause_receipt_validation("stop")
+        state = json.loads(path.read_text())
+        state["receipt"]["task_digest"] = "0" * 64
+        path.write_text(encode(state))
+        state = self.complete_validation(process, path)
+        self.assertFalse(state["drafted"])
+        self.assertEqual([call[0] for call in self.recorded_calls()], ["guidance"])
+
+    def test_pairing_uncertainty_during_validation_blocks_compact_draft(self):
+        path, process = self.pause_receipt_validation("compact")
+        path.with_name("uncertain").touch(mode=0o600)
+        state = self.complete_validation(process, path)
+        self.assertTrue(state["disabled"])
+        self.assertIsNone(state["task"])
+        self.assertIsNone(state["receipt"])
+        self.assertEqual([call[0] for call in self.recorded_calls()], ["guidance"])
+
+    def test_handler_rejects_mixed_path_and_inline_config_without_reading_path(self):
+        from handlers.procedural import HANDLER, adapter
+        from _hooklib.budget import Deadline
+        from _hooklib.payload import Payload
+
+        payload = Payload.from_dict(self.event("prompt"), "user_prompt")
+        with patch.object(adapter, "read_private", side_effect=AssertionError("opened legacy path")):
+            for mode in ("off", "guidance_drafts"):
+                with self.subTest(mode=mode):
+                    config = {"path": str(self.config), "schema_version": 1, "mode": mode}
+                    self.assertIsNone(HANDLER.run(payload, config, Deadline(1000)))
+        self.assertEqual(list(self.state.iterdir()), [])
 
     def dispatch_here(self, mode):
         """Use the real forked dispatcher while inheriting in-process fault injection."""
