@@ -1,5 +1,6 @@
 """Procedural storage over the public MemPalace hub tool contract."""
 
+from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
 
@@ -14,6 +15,7 @@ from dream_procedural_palace import record_data
 from dream_procedural_store import HubStore, StorageIntegrity, StoreUnavailable
 from fake_hub import fake_hub
 from test_dream_procedural import NOW, definition, event_data, parsed
+from test_procedural_verdicts import adoption_data, proposal_data
 
 LIST = "mempalace_list_drawers"
 GET = "mempalace_get_drawers"
@@ -329,6 +331,47 @@ def test_append_existing_native_record_does_not_duplicate_or_reuse_event_id(fake
     assert not any(tool == ADD for tool, _ in fake_hub.calls)
 
 
+@pytest.mark.parametrize("author", [{}, {"added_by": "different-writer"}])
+def test_append_replay_requires_trusted_stored_author(fake_hub, author):
+    fake_hub.seed("foreign", canonical_json(event_data()), **author)
+    with pytest.raises(StorageIntegrity):
+        _append(HubStore(fake_hub), parsed())
+    assert not any(tool == ADD for tool, _ in fake_hub.calls)
+
+
+@pytest.mark.parametrize("room", ["procedural ", " procedural-receipts", "procedural/sources"])
+def test_append_refuses_noncanonical_room_before_any_hub_call(fake_hub, room):
+    with pytest.raises(ValueError):
+        HubStore(fake_hub).append("project", room, "not an event", {})
+    assert not fake_hub.calls and not fake_hub.rows
+
+
+def test_append_proposal_approval_roundtrips_logical_drawer_ids(fake_hub, monkeypatch):
+    monkeypatch.setattr(type(fake_hub.server._config), "chunk_size", 200)
+    store = HubStore(fake_hub)
+    legacy = _append(store, parsed())
+    proposal = store.append("project", "procedural", canonical_json(proposal_data()), {})
+    assert proposal.drawer_id not in fake_hub.rows  # Only physical chunks are stored.
+    history = storage.event_history(store.list_room("project", "procedural"))
+    pending, = project_rules(history.events, as_of=NOW, policy=Policy()).rules
+    assert pending.pending_proposals[0].drawer_id == proposal.drawer_id
+    approval = adoption_data(approval_ref=proposal.drawer_id)
+    review = store.append("project", "procedural", canonical_json(approval), {},
+                          expected_heads=frozenset())
+    history = storage.event_history(store.list_room("project", "procedural"))
+    assert {e.drawer_id for e in history.events} == {legacy.drawer_id, proposal.drawer_id, review.drawer_id}
+    state, = project_rules(history.events, as_of=NOW, policy=Policy()).rules
+    assert not state.pending_proposals and "retired" in state.suppression_reasons
+
+
+def test_projection_rejects_ambiguous_proposal_drawer_ids(fake_hub):
+    wire = canonical_json(proposal_data())
+    fake_hub.seed("first", wire, added_by="dream-procedure")
+    fake_hub.seed("second", wire, added_by="dream-procedure")
+    with pytest.raises(StorageIntegrity, match="ambiguous proposal"):
+        storage.event_history(HubStore(fake_hub).list_room("project", "procedural"))
+
+
 def test_append_canonical_json_and_legacy_reviews_share_one_head_set(fake_hub):
     store = HubStore(fake_hub)
     _append(store, parsed())
@@ -342,7 +385,7 @@ def test_append_canonical_json_and_legacy_reviews_share_one_head_set(fake_hub):
     rows = store.list_room("project", "procedural")
     assert len(rows) == 3
     history = storage.event_history(rows)
-    assert review in history.events
+    assert replace(review, drawer_id=result.drawer_id) in history.events
 
 
 def test_append_rejects_noncanonical_event_metadata_before_write(fake_hub):
@@ -388,13 +431,15 @@ def test_projection_independent_of_listing_order(fake_hub):
     proposal, review = parsed(), parsed("review", 2)
     body, metadata = record_data(proposal)
     fake_hub.seed("legacy", body, added_by="dream-procedure", **metadata)
-    _append(store, review, frozenset())
-    _append(store, parsed("outcome", 3))
+    review_row = _append(store, review, frozenset())
+    outcome_row = _append(store, parsed("outcome", 3))
     rows = store.list_room("project", "procedural")
     history = storage.event_history(rows)
     assert history == storage.event_history(reversed(rows))
-    assert set(history.events) == {proposal, review, parsed("outcome", 3)}
-    assert history.events[-1] == proposal  # Same timestamp; "legacy" follows drawer_*.
+    assert set(history.events) == {replace(proposal, drawer_id="legacy"),
+                                   replace(review, drawer_id=review_row.drawer_id),
+                                   replace(parsed("outcome", 3), drawer_id=outcome_row.drawer_id)}
+    assert history.events[-1].drawer_id == "legacy"  # Same timestamp; "legacy" follows drawer_*.
 
 
 @pytest.mark.parametrize("earlier", [True, False])
@@ -409,5 +454,6 @@ def test_concurrent_rule_create_deterministic_winner(fake_hub, earlier):
     history = storage.event_history(reversed(rows))
     first_by_id = min(rows, key=lambda r: r.id)
     winner = first if earlier or first.event_id in first_by_id.body else second
-    assert history.events == (winner,)
+    winning_row, = (row for row in rows if winner.event_id in row.body)
+    assert history.events == (replace(winner, drawer_id=winning_row.id),)
     assert history.duplicate_create == tuple(r.id for r in rows if winner.event_id not in r.body)

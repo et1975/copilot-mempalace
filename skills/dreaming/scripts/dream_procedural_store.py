@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Iterable, Protocol
 
-from mempalace.config import wing_aliases
+from mempalace.config import sanitize_name, wing_aliases
 
 from dream_hub import hub_call
 from dream_metadata import (assemble_exact_chunks, canonical_json, content_hash,
@@ -83,12 +83,13 @@ def _content(body, metadata):
     return f"{body}\n\n<!--dreaming-meta: {canonical_json(metadata)}-->" if metadata else body
 
 
-def _event(body, metadata, *, writing=False):
+def _event(body, metadata, *, drawer_id=None):
+    writing = drawer_id is None
     if "kind" not in metadata and "event" not in metadata:
         data = strict_json(body)
         if body != canonical_json(data) or (writing and metadata):
             raise ValueError("noncanonical procedural event")
-        return parse_event(data)
+        return parse_event(data, drawer_id=drawer_id)
 
     # Existing v1 drawers carry the canonical envelope natively or in a trailer.
     from dream_procedural_palace import record_data
@@ -96,7 +97,7 @@ def _event(body, metadata, *, writing=False):
     if (metadata.get("kind") != "procedural_event" or type(metadata.get("schema_version")) is not int
             or metadata["schema_version"] != 1):
         raise ValueError("invalid procedural metadata/schema version")
-    event = parse_event(metadata.get("event"))
+    event = parse_event(metadata.get("event"), drawer_id=drawer_id)
     text, meta = record_data(event)
     if writing and (body != text or metadata != meta):
         raise ValueError("noncanonical procedural event")
@@ -107,44 +108,49 @@ def _event(body, metadata, *, writing=False):
 
 def _records(drawers):
     records = []
-    digests = {}
+    by_id = {}
     for row in drawers:
         try:
             meta = decode_dream_metadata({"text": row.body, "metadata": row.metadata})
-            event = _event(row.body, meta)
+            event = _event(row.body, meta, drawer_id=row.id)
         except ValueError as exc:
             raise StorageIntegrity(f"invalid procedural drawer {row.id}: {exc}") from exc
-        if digests.setdefault(event.event_id, event.digest) != event.digest:
+        prior = by_id.setdefault(event.event_id, event)
+        if prior.digest != event.digest:
             raise StorageIntegrity("conflicting procedural event ID")
-        records.append((row.id, event))
-    return sorted(records, key=lambda item: (item[1].recorded_at, item[0]))
+        if event.event_kind == "dream_proposal" and prior.drawer_id != event.drawer_id:
+            raise StorageIntegrity("ambiguous proposal drawer_id")
+        records.append((row, event))
+    return sorted(records, key=lambda item: (item[1].recorded_at, item[0].id))
 
 
 def event_history(drawers: Iterable[StoredDrawer]) -> EventHistory:
     """Fold logical event drawers, preserving losing creation IDs for status."""
     seen, created = set(), set()
     events, duplicates = [], []
-    for key, event in _records(drawers):
+    for row, event in _records(drawers):
         if event.event_id in seen:
             continue
         seen.add(event.event_id)
         if event.event_kind == "proposal":
             if event.rule_id in created:
-                duplicates.append(key)
+                duplicates.append(row.id)
                 continue
             created.add(event.rule_id)
         events.append(event)
     return EventHistory(tuple(events), tuple(duplicates))
 
 
-def _preflight(drawers, event, expected):
+def _preflight(drawers, event, expected, author):
     reviews, parents = set(), set()
-    for key, prior in _records(drawers):
+    for row, prior in _records(drawers):
         if prior.event_id == event.event_id:
             if prior.digest != event.digest:
                 raise StorageIntegrity("conflicting procedural event ID")
+            if row.metadata.get("added_by") != author:
+                raise StorageIntegrity("procedural event author mismatch")
             # Exact retries include native/legacy copies and superseded reviews.
-            return AppendResult(key, False)
+            return AppendResult(row.id, False)
         if prior.rule_id == event.rule_id and isinstance(prior.payload, ReviewPayload):
             reviews.add(prior.event_id)
             parents.update(prior.payload.parent_review_ids)
@@ -229,14 +235,16 @@ class HubStore:
                expected_heads: frozenset[str] | None = None) -> AppendResult:
         if not all(map(_text, (wing, room, body))) or not isinstance(metadata, dict):
             raise ValueError("explicit wing, room, body and metadata required")
-        if room == "procedural" or expected_heads is not None:
-            event = _event(body, metadata, writing=True)
-            # Fast failure only, not CAS. Concurrent siblings remain separate heads.
-            prior = _preflight(self.list_room(wing, room), event, expected_heads)
-            if prior is not None:
-                return prior
+        if room != sanitize_name(room, "room"):
+            raise ValueError("canonical room required")
         author = {"procedural-sources": "dream-procedure-source",
                   "procedural-receipts": "dream-procedure-receipt"}.get(room, "dream-procedure")
+        if room == "procedural" or expected_heads is not None:
+            event = _event(body, metadata)
+            # Fast failure only, not CAS. Concurrent siblings remain separate heads.
+            prior = _preflight(self.list_room(wing, room), event, expected_heads, author)
+            if prior is not None:
+                return prior
         content = _content(body, metadata)
         args = {"wing": wing, "room": room, "content": content, "added_by": author}
         for attempt in range(3):
