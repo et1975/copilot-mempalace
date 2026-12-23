@@ -21,6 +21,7 @@ class WingResolution:
     status: Literal["explicit", "existing", "proposed", "ambiguous"]
     candidates: list[str]
     remote_repo: str | None = None
+    alias_subjects: tuple[str, ...] = ()
 
 
 def main_worktree_dir(cwd: Path) -> Path | None:
@@ -79,19 +80,23 @@ def resolve_wing(cwd: Path, *, known_wings: Iterable[str], override: str | None,
     remote = normalize_wing_name(repo.split("/")[1]) if repo else None
     candidates = [remote, directory] if remote and remote != directory else [directory]
     known = set(known_wings)
-    matches = {
-        normalize_wing_name(name)
+    subjects = {
+        name
         for candidate in candidates
         for name in wing_aliases(candidate, known=known)
         if name in known
     }
+    matches = {normalize_wing_name(name) for name in subjects}
     if repo:
         aliases = _active_aliases(call, entity=repo, direction="incoming")
-        matches.update(canonical_wing(wing) for wing, target in aliases if target == repo)
+        for wing, target in aliases:
+            if target == repo:
+                matches.add(canonical_wing(wing))
+                subjects.add(wing)
     if len(matches) > 1:
         return WingResolution(None, "ambiguous", candidates, repo)
     if matches:
-        return WingResolution(matches.pop(), "existing", candidates, repo)
+        return WingResolution(matches.pop(), "existing", candidates, repo, tuple(sorted(subjects)))
     return WingResolution(canonical_wing(directory), "proposed", candidates, repo)
 
 
@@ -102,11 +107,17 @@ def record_alias_fact(res: WingResolution, remote_repo: str | None, *,
     if (not repo or repo != res.remote_repo or not res.wing
             or res.status not in {"existing", "proposed"} or len(set(res.candidates)) != 2):
         return "skipped"
-    try:
-        aliases = _active_aliases(call, entity=res.wing)
-    except StoreUnavailable:
-        return "skipped"
-    targets = {target for wing, target in aliases if wing == res.wing}
+    # KG entity IDs preserve punctuation. An exact canonical hit can hide the
+    # legacy entity entirely, so query its spelling too, not just its slug.
+    targets = set()
+    for subject in wing_aliases(res.wing, known=res.alias_subjects):
+        if normalize_wing_name(subject) != res.wing:
+            continue
+        try:
+            aliases = _active_aliases(call, entity=subject)
+        except StoreUnavailable:
+            return "skipped"
+        targets.update(target for wing, target in aliases if normalize_wing_name(wing) == res.wing)
     if repo in targets:
         return "exists"
     if any(target.split("/")[1] == repo.split("/")[1] for target in targets):

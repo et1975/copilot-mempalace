@@ -121,8 +121,10 @@ def test_alias_fact_written_only_when_names_differ(checkout, known, wing):
         return HubResult(True, {"success": True, "triple_id": 1}, False)
 
     assert record_alias_fact(res, REMOTE, call=call) == "written"
-    query, write = calls
-    assert query == ("mempalace_kg_query", {"entity": wing})
+    *queries, write = calls
+    assert queries[0] == ("mempalace_kg_query", {"entity": wing})
+    if wing == "copilot_mempalace":
+        assert ("mempalace_kg_query", {"entity": "copilot-mempalace"}) in queries
     assert write[0] == "mempalace_kg_add"
     assert write[1]["subject"] == wing
     assert write[1]["predicate"] == "has_remote"
@@ -173,6 +175,28 @@ def test_alias_write_refuses_conflicting_active_owner(checkout, kg_call):
     assert record_alias_fact(res, "bob/project", call=kg_call) == "skipped"
     fact, = kg_call("mempalace_kg_query", {"entity": "cm2"}).value["active_facts"]
     assert fact["object"] == "alice/project"
+
+
+@pytest.mark.parametrize(("legacy", "known", "observed", "expected"), [
+    ("team-wing", [], "alice/project", "exists"),
+    ("team wing", [], "alice/project", "exists"),
+    ("team-wing", ["team_wing"], "bob/project", "skipped"),
+    ("team wing", ["team wing"], "bob/project", "skipped"),
+])
+def test_resolve_then_record_checks_legacy_subject_even_with_exact_entity(
+    tmp_path, kg_call, legacy, known, observed, expected,
+):
+    root = tmp_path / "team_wing"
+    root.mkdir()
+    kg_call("mempalace_kg_add", {"subject": legacy, "predicate": "has_remote",
+                                "object": "alice/project"})
+    kg_call("mempalace_kg_add", {"subject": "team_wing", "predicate": "related_to",
+                                "object": "other"})
+    res = resolve_wing(root, known_wings=known, override=None, remote_repo=observed, call=kg_call)
+    assert (res.wing, res.status) == ("team_wing", "existing")
+    assert record_alias_fact(res, observed, call=kg_call) == expected
+    fact, = kg_call("mempalace_kg_query", {"entity": "team_wing"}).value["active_facts"]
+    assert fact["predicate"] == "related_to"
 
 
 def test_second_renamed_clone_reuses_observed_alias(checkout, kg_call):
