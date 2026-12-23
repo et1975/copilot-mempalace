@@ -372,8 +372,9 @@ def _capture_locked(
     )
 
 
-def capture(payload: dict) -> dict:
-    deadline = time.monotonic() + HOOK_BUDGET
+def capture(payload: dict, *, deadline: float | None = None) -> dict:
+    limit = time.monotonic() + HOOK_BUDGET
+    deadline = limit if deadline is None else min(limit, deadline)
     flag = map_hook(payload.get("hook_event_name", ""))
     if flag not in ("stop", "precompact", "session-end"):
         return _report("skipped", "unsupported_event")
@@ -412,12 +413,12 @@ def capture(payload: dict) -> dict:
         return _report("failed", "save_lock_timeout", session_id=session_id)
 
 
-def main() -> int:
+def main(*, deadline: float | None = None) -> int:
     try:
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict):
             raise CaptureError("invalid_payload")
-        result = capture(payload)
+        result = capture(payload, deadline=deadline)
     except CaptureError as error:
         result = _report("failed", str(error))
     except (json.JSONDecodeError, UnicodeError):
@@ -430,4 +431,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    deadline = None
+    if len(sys.argv) == 3 and sys.argv[1] == "--deadline":
+        try:
+            deadline = float(sys.argv[2])
+        except ValueError:
+            deadline = 0
+    sys.exit(main(deadline=deadline))

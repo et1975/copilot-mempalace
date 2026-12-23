@@ -189,19 +189,10 @@ ROUTING_REMINDER = (
 )
 
 
-def main() -> int:
-    try:
-        payload = json.load(sys.stdin)
-    except (json.JSONDecodeError, ValueError):
-        return 0
-
-    tool_name = str(payload.get("tool_name", ""))
-    tool_input = payload.get("tool_input") or {}
-    if not isinstance(tool_input, dict):
-        tool_input = {}
-    session_id = str(payload.get("session_id", ""))
+def audit(session_id: str, tool_name: str, tool_input: dict) -> str | None:
+    """Record a tool call and return its non-blocking reminder, if any."""
     if not tool_name:
-        return 0
+        return None
 
     path = buffer_path(session_id)
     recent = load_recent(path)  # canonical tokens from earlier calls in window
@@ -219,7 +210,18 @@ def main() -> int:
         msg = ROUTING_REMINDER
 
     append(path, canonical_token(tool_name))
+    return msg
 
+
+def main() -> int:
+    try:
+        payload = json.load(sys.stdin)
+    except (json.JSONDecodeError, ValueError):
+        return 0
+
+    tool_input = payload.get("tool_input")
+    msg = audit(str(payload.get("session_id", "")), str(payload.get("tool_name", "")),
+                tool_input if isinstance(tool_input, dict) else {})
     if msg is not None:
         json.dump(
             {

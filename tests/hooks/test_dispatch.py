@@ -68,6 +68,55 @@ def records(home):
     return [json.loads(line) for line in ring.read_bytes().splitlines()]
 
 
+def test_reflex_legacy_equivalence(tmp_path, monkeypatch):
+    monkeypatch.setenv("COPILOT_MEMPALACE_HOOKS_DISABLE", "procedural")
+    calls = [
+        ("Grep", {}, "ws_grep", False),
+        ("grep_search", {}, "ws_grep", True),
+        ("web_fetch", {}, "web", True),
+        ("Bash", {"command": "ls -R"}, "terminal", True),
+        ("store_memory", {"fact": "use hooks/example.py"}, "store_memory", True),
+        ("mempalace-mempalace_search", {}, "satisfy", False),
+        ("web_fetch", {}, "web", False),
+    ]
+    expected = []
+    for mode in ("legacy", "dispatch"):
+        root = tmp_path / mode
+        root.mkdir()
+        monkeypatch.setenv("TMPDIR", str(root))
+        ring = root / "copilot-palace-reflex-s.log"
+        tokens = []
+        for index, (name, args, token, nudged) in enumerate(calls):
+            raw = json.dumps({"session_id": "s", "hook_event_name": "PreToolUse",
+                              "tool_name": name, "tool_input": args}).encode()
+            if mode == "legacy":
+                result = subprocess.run([sys.executable, "-I", str(HOOKS / "palace-reflex.py")],
+                                        input=raw, capture_output=True, timeout=3)
+                assert result.returncode == 0, result.stderr
+                output = json.loads(result.stdout or b"{}")
+                context = output.get("hookSpecificOutput", {}).get("additionalContext")
+                assert bool(context) == nudged
+                expected.append(context)
+            else:
+                output, _ = cli(HOOKS, raw=raw)
+                context = f"[reflex] {expected[index]}" if nudged else None
+            assert output == ({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "additionalContext": context,
+            }} if nudged else {})
+            tokens.append(token)
+            assert ring.read_text().splitlines() == tokens[-6:]
+
+
+def test_reflex_camel_tool_args_update_same_ring(tmp_path, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("COPILOT_MEMPALACE_HOOKS_DISABLE", "procedural")
+    raw = json.dumps({"sessionId": "s", "toolName": "task",
+                      "toolArgs": json.dumps({"agent_type": "explore"})}).encode()
+    output, _ = cli(HOOKS, raw=raw)
+    assert "mempalace_search" in output["hookSpecificOutput"]["additionalContext"]
+    assert (tmp_path / "copilot-palace-reflex-s.log").read_text() == "subagent\n"
+
+
 @pytest.mark.parametrize("kind", ["inline", "subprocess"])
 def test_handler_exception_outputs_empty_exit0(installed, tmp_path, kind):
     install_handler(installed, body="print('noise'); raise SystemExit('private text')", kind=kind)

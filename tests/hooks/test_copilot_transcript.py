@@ -13,6 +13,7 @@ import json
 import io
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unittest
@@ -185,6 +186,93 @@ def exit_payload(**changes):
         "timestamp": "2026-10-02T11:00:00.000Z", "cwd": "/repo",
         "reason": "user_exit", **changes,
     }
+
+
+@pytest.fixture
+def save_cli(session, monkeypatch):
+    hooks = Path(os.environ["COPILOT_HOME"]) / "hooks"
+    shutil.copytree(Path(ct.__file__).parent, hooks, ignore=shutil.ignore_patterns(
+        "copilot_capture.py", "__pycache__",
+    ))
+    monkeypatch.setenv("COPILOT_MEMPALACE_HOOKS_DISABLE", "procedural")
+    monkeypatch.delenv("COPILOT_MEMPALACE_HOOKS_CONFIG", raising=False)
+    # Replace only the external writer. Record its real stdin and submitted snapshot.
+    (hooks / "copilot_capture.py").write_text("""
+import json, sys
+from pathlib import Path
+
+request = json.load(sys.stdin)
+messages = Path(request["snapshot"]).read_text().splitlines()
+with Path(__file__).with_name("calls.jsonl").open("a") as log:
+    print(json.dumps([request, messages]), file=log)
+print(json.dumps({"protocol": 1, "sha256": request["sha256"], "messages": len(messages),
+                  "parts": len(messages), "drawer_ids": [str(i) for i in range(len(messages))],
+                  "wing": "repo", "room": "diary", "route": "mcp",
+                  "outcome": "saved", "code": "confirmed"}))
+""")
+    return hooks
+
+
+@pytest.mark.parametrize("event,host,users,expected", [
+    ("Stop", "agentStop", 14, "below_interval"),
+    ("Stop", "agentStop", 15, "confirmed"),
+    ("PreCompact", "preCompact", 1, "confirmed"),
+    ("SessionEnd", "sessionEnd", 0, "confirmed"),
+    ("SessionEnd", "sessionEnd", 1, "mempalace_python_unavailable"),
+])
+def test_save_legacy_equivalence(session, save_cli, monkeypatch, event, host, users, expected):
+    if expected == "mempalace_python_unavailable":
+        monkeypatch.delenv("MEMPALACE_PYTHON")
+    messages = [("user", str(i)) for i in range(users)] + [("assistant", "tail")]
+    path = write_session(session, messages)
+    alternate = path.rename(path.with_name("transcript.jsonl"))
+    payload = exit_payload(hook_event_name=event, transcript_path=str(alternate))
+    calls = save_cli / "calls.jsonl"
+    state = session / "mempalace-save"
+
+    def invoke_cli(script, data, *args):
+        result = subprocess.run([sys.executable, "-I", str(save_cli / script), *args],
+                                input=json.dumps(data), capture_output=True, text=True, timeout=5)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == {}
+        status = json.loads((state / "status.json").read_text())
+        assert status["code"] == expected
+        if expected != "confirmed":
+            assert not calls.exists()
+            return status, None
+        call, = calls.read_text().splitlines()
+        request, records = json.loads(call)
+        assert 0 < request.pop("timeout") <= 25
+        assert [json.loads(r)["message"]["content"] for r in records] == [m[1] for m in messages]
+        calls.unlink()
+        return status, (request, records)
+
+    legacy = invoke_cli("copilot_transcript.py", payload)
+    shutil.rmtree(state)
+    assert invoke_cli("dispatch.py", payload, "--event", host) == legacy
+    shutil.rmtree(state)
+    camel = {**payload, "sessionId": payload["session_id"], "transcriptPath": str(alternate)}
+    del camel["session_id"], camel["hook_event_name"], camel["transcript_path"]
+    assert invoke_cli("dispatch.py", camel, "--event", host) == legacy
+
+
+def test_save_dispatch_bounds_capture_by_configured_budget(session, save_cli):
+    write_session(session, [("assistant", "tail")])
+    config = save_cli / "mempalace-hooks.config.json"
+    config.write_text(json.dumps({
+        "version": 1, "handlers": {"save": {"budget_ms": {"preCompact": 2000}}},
+    }))
+    config.chmod(0o600)
+    result = subprocess.run(
+        [sys.executable, "-I", str(save_cli / "dispatch.py"), "--event", "preCompact"],
+        input=json.dumps(exit_payload(hook_event_name="preCompact")),
+        capture_output=True, text=True, timeout=4,
+    )
+    assert result.returncode == 0 and json.loads(result.stdout) == {}
+    request, _ = json.loads((save_cli / "calls.jsonl").read_text())
+    assert 0 < request["timeout"] < 2
+    status = json.loads((session / "mempalace-save/status.json").read_text())
+    assert (status["hook_event_name"], status["code"]) == ("preCompact", "confirmed")
 
 
 class SuccessfulSweep:
