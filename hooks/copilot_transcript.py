@@ -296,8 +296,7 @@ def _capture_locked(
     worker = _safe_path(Path(__file__).with_name("copilot_capture.py"))
     if not worker.is_file():
         return finish("failed", "capture_worker_unavailable")
-    remaining = min(SAVE_TIMEOUT, deadline - time.monotonic())
-    if remaining <= 0:
+    if deadline <= time.monotonic():
         return finish("failed", "hook_budget_exhausted")
 
     # Retain exact intent for reconciliation rather than deleting a tempfile
@@ -307,14 +306,20 @@ def _capture_locked(
         target.write("\n".join(map(json.dumps, tail)) + "\n")
         target.flush()
         os.fsync(target.fileno())
-    state["pending"] = {"messages": len(tail), "sha256": _digest(tail)}
+    tail_digest = _digest(tail)
+    state["pending"] = {"messages": len(tail), "sha256": tail_digest}
     finish("unknown", "save_in_progress")
+    remaining = min(SAVE_TIMEOUT, deadline - time.monotonic())
+    if remaining <= 0:
+        # No worker was submitted, so this intent is safe to retry.
+        state["pending"] = None
+        return finish("failed", "hook_budget_exhausted")
     try:
         proc = subprocess.run(
             [interpreter, str(worker)],
             input=json.dumps({
                 "protocol": 1, "session_id": session_id, "snapshot": str(snapshot),
-                "source_file": str(transcript), "sha256": _digest(tail),
+                "source_file": str(transcript), "sha256": tail_digest,
                 "timeout": remaining, "project_cwd": project,
             }),
             capture_output=True, text=True, timeout=remaining,
@@ -336,7 +341,7 @@ def _capture_locked(
         return finish("unknown", "unrecognized_save_receipt")
     if (
         not isinstance(receipt, dict) or receipt.get("protocol") != 1
-        or receipt.get("sha256") != _digest(tail)
+        or receipt.get("sha256") != tail_digest
         or receipt.get("messages") != len(tail)
     ):
         return finish("unknown", "incomplete_save_receipt")
@@ -359,10 +364,11 @@ def _capture_locked(
         or receipt.get("room") != "diary" or receipt.get("route") != "mcp"
     ):
         return finish("unknown", "incomplete_save_receipt")
-    state["cursor"] = {"messages": len(messages), "users": users, "sha256": _digest(messages)}
+    state["cursor"] = {"messages": len(messages), "users": users,
+                       "sha256": _digest(messages) if count else tail_digest}
     state["pending"] = None
     state["receipt"] = {
-        "sha256": _digest(tail), "first_drawer_id": drawer_ids[0],
+        "sha256": tail_digest, "first_drawer_id": drawer_ids[0],
         "last_drawer_id": drawer_ids[-1], "wing": receipt["wing"],
         "room": receipt["room"], "route": receipt["route"], "parts": receipt["parts"],
     }

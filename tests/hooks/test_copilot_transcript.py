@@ -407,6 +407,49 @@ def test_transcript_must_be_a_real_regular_file(session, kind):
     assert save.calls == 0
 
 
+def delay_save_intent(monkeypatch, seconds):
+    now = 0
+    persist = ct._atomic_json
+
+    def delayed(path, state):
+        nonlocal now
+        persist(path, state)
+        if state["code"] == "save_in_progress":
+            now += seconds
+
+    monkeypatch.setattr(ct, "HOOK_BUDGET", 5)
+    monkeypatch.setattr(ct.time, "monotonic", lambda: now)
+    monkeypatch.setattr(ct, "_atomic_json", delayed)
+
+
+def test_save_budget_exhausted_before_submission_is_retryable(session, monkeypatch):
+    write_session(session, [("assistant", "tail")])
+    save = SuccessfulSweep()
+    with monkeypatch.context() as slow:
+        delay_save_intent(slow, 5)
+        assert invoke(exit_payload(), save)["code"] == "hook_budget_exhausted"
+    assert save.calls == 0
+    saved = status(session)
+    assert saved["pending"] is None and saved["cursor"]["messages"] == 0
+    assert invoke(exit_payload(), save)["outcome"] == "saved"
+    assert save.calls == 1
+
+
+def test_save_timeout_after_submission_keeps_pending_intent(session, monkeypatch):
+    write_session(session, [("assistant", "tail")])
+
+    def timeout(args, **kwargs):
+        assert kwargs["timeout"] == json.loads(kwargs["input"])["timeout"] == 2
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    with monkeypatch.context() as slow:
+        delay_save_intent(slow, 3)
+        assert invoke(exit_payload(), timeout)["code"] == "save_timeout"
+    saved = status(session)
+    assert saved["pending"]["messages"] == 1 and saved["cursor"]["messages"] == 0
+    assert invoke(exit_payload(), SuccessfulSweep())["code"] == "unsettled_previous_attempt"
+
+
 @pytest.mark.parametrize("failure", ["timeout", "nonzero", "empty-receipt", "incomplete-receipt"])
 def test_unknown_save_outcomes_do_not_advance_or_blindly_retry(session, failure):
     write_session(session, [("user", "private content")])
