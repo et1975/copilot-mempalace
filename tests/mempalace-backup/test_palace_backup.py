@@ -18,8 +18,10 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -202,7 +204,8 @@ def _make_wal_db(path: Path, rows: int) -> None:
 
 
 @contextlib.contextmanager
-def _published_procedural_palace(tmp_path, *, retired=False, orphan=False, origin=False, receipts=False):
+def _published_procedural_palace(tmp_path, *, retired=False, orphan=False, origin=False, receipts=False,
+                                 backend="sqlite_exact"):
     """Real installed handlers; session input and all palace state are disposable."""
     # MemPalace strips inherited PYTHONPATH on first import; preserve this
     # runner's already selected fixture/pytest paths, not package resolution.
@@ -227,13 +230,13 @@ def _published_procedural_palace(tmp_path, *, retired=False, orphan=False, origi
         (data / ".mempalace/origin.json").write_text("{}", encoding="utf-8")
         fixture.path = str(data)
         (home / "config.json").write_text(json.dumps({
-            "palace_path": str(data), "backend": "sqlite_exact"}), encoding="utf-8")
+            "palace_path": str(data), "backend": backend}), encoding="utf-8")
         for ref in fixture.refs[:2]:
             ref.update(source_kind="session_turn", source_id=ref["session_id"],
                        turn_index=0, field="user_message")
         cache = os.environ["DREAMING_TEST_MODEL_CACHE"]
         with patch.object(ONNXMiniLM_L6_V2, "DOWNLOAD_PATH", cache), \
-                installed_palace(str(data)):
+                installed_palace(str(data), backend=backend):
             writer = dream_palace.MempalaceWriter()
             with writer.mutation():
                 stored = writer.add_drawer("w", "diary", fixture.refs[2]["quote"])
@@ -255,9 +258,13 @@ def _published_procedural_palace(tmp_path, *, retired=False, orphan=False, origi
                              "reason": "Original adverse observation.", "evidence": [fixture.refs[3]]}])
                     events.extend([held, fixture.review(4, verdict="retire",
                                                        parent_review_ids=[held.event_id])])
-                for event in events:
-                    append_event(str(data), "w", event, writer=writer,
-                                 session_store=fixture.store, clock=lambda: NOW)
+                for index, event in enumerate(events):
+                    result = append_event(str(data), "w", event, writer=writer,
+                                          session_store=fixture.store, clock=lambda: NOW)
+                    stored, = (row for row in result.projection.rules[0].events
+                               if row.event_id == event.event_id)
+                    assert stored.drawer_id
+                    events[index] = replace(event, drawer_id=stored.drawer_id)
                 if orphan:
                     from dream_procedural import parse_event
                     from dream_procedural_sources import capture_source
@@ -300,17 +307,27 @@ def _palace_only_reads():
         yield
 
 
+@contextlib.contextmanager
+def _fixture_reader(data):
+    """Independent oracle: never let an installed fixture hub touch the staged tree."""
+    from test_dream_procedural_palace import installed_palace
+    with tempfile.TemporaryDirectory(dir=data.parent.parent) as workspace:
+        copy = shutil.copytree(data, Path(workspace, "data"))
+        with installed_palace(str(copy)):
+            yield str(copy)
+
+
 def _procedural_projection(data):
     from dream_procedural import Policy, project_rules
-    from dream_procedural_palace import nonmutating_read, read_events, revalidate_sources
+    from dream_procedural_palace import read_events, revalidate_sources
     from dream_procedural_validate import EvidenceReader
     from test_dream_procedural import NOW
 
-    with nonmutating_read(str(data)):
-        events = read_events(str(data), "w")
+    with _fixture_reader(data) as copy:
+        events = read_events(copy, "w")
         projection = project_rules(events, as_of=NOW, policy=Policy())
         projection, diagnostics = revalidate_sources(
-            projection, evidence_reader=EvidenceReader(str(data), "w"), as_of=NOW)
+            projection, evidence_reader=EvidenceReader(copy, "w"), as_of=NOW)
     assert not diagnostics
     return events, projection
 
@@ -367,8 +384,11 @@ def test_procedural_physical_backup_stage_recovers_without_host_or_original_pala
                            wraps=inspect_published_sources) as inspect:
                     assert pb.cmd_restore(restore) == 0
                     assert inspect.call_count
-                    assert all(call.args == (str(stage / "custom"), "w")
-                               for call in inspect.call_args_list)
+                    for call in inspect.call_args_list:
+                        store, wing = call.args
+                        assert wing == "w"
+                        assert not Path(store.palace_path).is_relative_to(stage)
+                        assert not Path(store.palace_path).exists()
             after_events, after_projection = _procedural_projection(stage / "custom")
             assert set(after_events) == set(before_events)
             assert {ref.source_hash for event in after_events for ref in event_evidence(event)} == {
@@ -386,11 +406,15 @@ def test_procedural_physical_backup_stage_recovers_without_host_or_original_pala
 def _assert_procedural_stage_damage_blocked(tmp_path, damage, expected, **options):
     with _published_procedural_palace(tmp_path, **options) as (home, data, fixture, events):
         stage = tmp_path / "stage"
-        shutil.copytree(home, stage)
+        with tempfile.TemporaryDirectory(dir=tmp_path) as workspace:
+            damaged = shutil.copytree(home, Path(workspace, "damaged"))
+            with contextlib.closing(sqlite3.connect(damaged / "custom/sqlite_exact.sqlite3")) as con:
+                damage(con, fixture)
+                con.commit()
+            shutil.copytree(damaged, stage)
         staged_data = stage / "custom"
-        with contextlib.closing(sqlite3.connect(staged_data / "sqlite_exact.sqlite3")) as con:
-            damage(con, fixture)
-            con.commit()
+        staged_before = {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()}
+        entries = set(tmp_path.iterdir())
         before = {p.relative_to(home): p.read_bytes() for p in home.rglob("*") if p.is_file()}
         args = pb.build_parser().parse_args([
             "--palace", str(home), "restore", "saved", "--target", str(stage),
@@ -402,6 +426,8 @@ def _assert_procedural_stage_damage_blocked(tmp_path, damage, expected, **option
         assert not list(tmp_path.glob("original.bak-*"))
         assert not (home / pb.RESTORE_MARKER).exists()
         assert staged_data.is_dir()
+        assert {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()} == staged_before
+        assert set(tmp_path.iterdir()) == entries
 
 
 def test_receipt_stage_missing_parent_blocks_before_publication(tmp_path):
@@ -423,14 +449,16 @@ def test_receipt_stage_corruption_blocks_without_changing_rule_projection(tmp_pa
 def test_receipt_physical_stage_roundtrip_without_original_host(tmp_path):
     from dream_procedural_receipts import read_receipts
     with _published_procedural_palace(tmp_path, receipts=True) as (home, data, fixture, events):
-        before = read_receipts(str(data), "w")
+        with _fixture_reader(data) as copy:
+            before = read_receipts(copy, "w")
         projection = _procedural_projection(data)
         stage = tmp_path / "stage"
         shutil.copytree(home, stage)
         shutil.rmtree(home)
         with _palace_only_reads():
             pb._validate_stage(stage, stage / "custom")
-            assert read_receipts(str(stage / "custom"), "w") == before
+            with _fixture_reader(stage / "custom") as copy:
+                assert read_receipts(copy, "w") == before
             assert _procedural_projection(stage / "custom") == projection
         assert len(before) == 2 and not Path(fixture.store).exists()
 
@@ -466,7 +494,7 @@ def test_procedural_stage_deleted_original_is_distinct_from_missing_capture(tmp_
 
 def test_procedural_stage_missing_only_retired_origin_blocks_publication(tmp_path):
     def damage(con, fixture):
-        import dream_palace
+        from dream_procedural_store import original_drawer
         from chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2 import ONNXMiniLM_L6_V2
         from dream_procedural_validate import EvidenceReader
         from test_dream_procedural_palace import installed_palace
@@ -482,7 +510,7 @@ def test_procedural_stage_missing_only_retired_origin_blocks_publication(tmp_pat
             for ref in fixture.proposal().payload.evidence:
                 reader.resolve(ref)
             assert reader.sources.record_count == 4
-            assert dream_palace.load_source_drawer(data, fixture.origin_id) is None
+            assert original_drawer(data, fixture.origin_id) is None
     _assert_procedural_stage_damage_blocked(
         tmp_path, damage, "origin_drawer_missing", origin=True, retired=True)
 
@@ -510,6 +538,68 @@ def test_procedural_stage_moved_event_room_cannot_be_silently_omitted(tmp_path):
         con.execute("UPDATE documents SET metadata_json=json_set(metadata_json, '$.room', 'diary') "
                     "WHERE json_extract(metadata_json, '$.room') = 'procedural'")
     _assert_procedural_stage_damage_blocked(tmp_path, damage, "wing/room")
+
+
+def test_procedural_stage_draft_only_cannot_skip_backend_validation(tmp_path):
+    with _published_procedural_palace(tmp_path) as (home, data, fixture, events):
+        with contextlib.closing(sqlite3.connect(data / "sqlite_exact.sqlite3")) as con:
+            con.execute("DELETE FROM documents WHERE json_extract(metadata_json, '$.room') != 'diary'")
+            con.execute("UPDATE documents SET metadata_json=json_set(metadata_json, '$.room', "
+                        "'procedural-drafts', '$.kind', 'procedural_draft')")
+            assert con.execute("SELECT count(*) FROM documents").fetchone()[0] == 1
+            con.commit()
+        (home / "config.json").write_text('{"backend":"chroma"}', encoding="utf-8")
+        with patch.dict(os.environ, {"MEMPALACE_BACKEND_EXPLICIT": "sqlite_exact"}):
+            _assert_raises(pb.BackupError, lambda: pb._validate_stage(home, data), "backend")
+
+
+def test_procedural_stage_rejects_draft_marker_in_event_room(tmp_path):
+    def damage(con, fixture):
+        con.execute("UPDATE documents SET metadata_json=json_set(metadata_json, '$.agent', "
+                    "'dream-procedure-draft') WHERE json_extract(metadata_json, '$.room')='procedural'")
+    _assert_procedural_stage_damage_blocked(tmp_path, damage, "draft")
+
+
+def test_procedural_stage_foreign_collection_cannot_hide_orphan_records(tmp_path):
+    def damage(con, fixture):
+        other = con.execute("INSERT INTO collections(name, created_at) VALUES ('other', 'now')").lastrowid
+        con.execute("UPDATE documents SET collection_id=? WHERE "
+                    "json_extract(metadata_json, '$.wing')='orphans'", (other,))
+    _assert_procedural_stage_damage_blocked(tmp_path, damage, "collection", orphan=True)
+
+
+def test_procedural_chroma_copy_detects_missing_source_without_touching_stage(tmp_path):
+    with _published_procedural_palace(tmp_path, backend="chroma") as (home, data, fixture, events):
+        stage = shutil.copytree(home, tmp_path / "stage")
+        db = stage / "custom/chroma.sqlite3"
+        assert db.is_file()
+        with _palace_only_reads():
+            pb._validate_stage(stage, db.parent)
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            deleted = con.execute("DELETE FROM embeddings WHERE id IN (SELECT id FROM embedding_metadata "
+                                  "WHERE key='room' AND string_value='procedural-sources')")
+            assert deleted.rowcount > 0
+            con.execute("DELETE FROM embedding_metadata WHERE id NOT IN (SELECT id FROM embeddings)")
+            con.commit()
+        before = {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()}
+        with _palace_only_reads():
+            _assert_raises(pb.BackupError, lambda: pb._validate_stage(stage, db.parent), "uncaptured")
+        assert {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()} == before
+
+
+def test_procedural_stage_uses_committed_wal_without_creating_missing_shm(tmp_path):
+    with _published_procedural_palace(tmp_path) as (home, data, fixture, events):
+        with contextlib.closing(sqlite3.connect(data / "sqlite_exact.sqlite3")) as con:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA wal_autocheckpoint=0")
+            con.execute("DELETE FROM documents WHERE json_extract(metadata_json, '$.room') = "
+                        "'procedural-sources'")
+            con.commit()
+            stage = shutil.copytree(home, tmp_path / "stage", ignore=shutil.ignore_patterns("*-shm"))
+        assert (stage / "custom/sqlite_exact.sqlite3-wal").stat().st_size > 0
+        before = {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()}
+        _assert_raises(pb.BackupError, lambda: pb._validate_stage(stage, stage / "custom"), "uncaptured")
+        assert {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()} == before
 
 
 def test_procedural_stage_refuses_custom_collection_instead_of_validating_default(tmp_path):
@@ -553,6 +643,12 @@ def test_procedural_stage_refuses_configured_backend_mismatch_without_writes(tmp
         assert {p.relative_to(home) for p in home.rglob("*") if p.is_file()} == files_before
 
 
+def test_procedural_stage_does_not_hide_conflicting_backend_artifacts(tmp_path):
+    with _published_procedural_palace(tmp_path) as (home, data, fixture, events):
+        (data / "qdrant_backend.json").write_text("{}", encoding="utf-8")
+        _assert_raises(pb.BackupError, lambda: pb._validate_stage(home, data), "backend")
+
+
 def test_procedural_stage_read_is_closed_nonmutating_and_ignores_live_home_config(tmp_path):
     import dream_palace
     with _published_procedural_palace(tmp_path) as (home, data, fixture, events):
@@ -562,12 +658,11 @@ def test_procedural_stage_read_is_closed_nonmutating_and_ignores_live_home_confi
         live_config = Path.home() / ".mempalace/config.json"
         live_config.parent.mkdir()
         live_config.write_text("{broken live config", encoding="utf-8")
-        before = {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*")
-                  if p.is_file() and not p.name.endswith("-shm")}
+        before = {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()}
         files_before = {p.relative_to(stage) for p in stage.rglob("*") if p.is_file()}
         read_bytes = Path.read_bytes
         read_text = Path.read_text
-        opener = dream_palace.procedural_collection
+        popen = subprocess.Popen
         opened = []
 
         def guarded_bytes(path, *args, **kwargs):
@@ -578,25 +673,36 @@ def test_procedural_stage_read_is_closed_nonmutating_and_ignores_live_home_confi
             assert path != live_config, "read live target configuration"
             return read_text(path, *args, **kwargs)
 
-        def remember_handle(path):
-            collection = opener(path)
-            opened.append(collection)
-            return collection
+        def remember_server(argv, **kwargs):
+            private = Path(kwargs["env"]["HOME"])
+            copy = Path(argv[argv.index("--palace") + 1])
+            assert "--read-only" in argv
+            assert private.stat().st_mode & 0o077 == 0
+            assert copy.is_relative_to(private) and copy.is_dir()
+            assert not private.is_relative_to(stage) and not private.is_relative_to(home)
+            db = "sqlite_exact.sqlite3"
+            assert not (copy / db).samefile(stage / "custom" / db)
+            assert (copy / db).read_bytes() == before[Path("custom") / db]
+            server = popen(argv, **kwargs)
+            opened.append((server, private))
+            return server
 
         args = pb.build_parser().parse_args([
             "--palace", str(home), "restore", "saved", "--target", str(stage), "--from-stage"])
         with _palace_only_reads(), \
                 patch.object(Path, "read_bytes", guarded_bytes), \
                 patch.object(Path, "read_text", guarded_text), \
-                patch.object(dream_palace, "procedural_collection", side_effect=remember_handle), \
+                patch.object(dream_palace, "procedural_collection", side_effect=AssertionError("local read")), \
+                patch.object(subprocess, "Popen", side_effect=remember_server), \
                 patch.object(pb, "run", side_effect=AssertionError("no live operations")):
             assert pb.cmd_restore(args) == 0
-        assert {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*")
-                if p.is_file() and not p.name.endswith("-shm")} == before
+        assert {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()} == before
         assert {p.relative_to(stage) for p in stage.rglob("*") if p.is_file()} == files_before
         assert opened
-        _assert_raises(sqlite3.ProgrammingError,
-                       lambda: opened[0]._handle.conn.execute("SELECT 1"), "closed")
+        for server, private in opened:
+            assert server.poll() == 0
+            assert server.stdin.closed and server.stdout.closed
+            assert not private.exists()
         assert live_config.read_text(encoding="utf-8") == "{broken live config"
 
 
@@ -610,7 +716,8 @@ def test_legacy_stage_without_procedural_state_needs_no_mempalace_or_dreaming(tm
         assert not name.startswith(("mempalace", "dream_")), name
         return real_import(name, *args, **kwargs)
 
-    with patch.object(builtins, "__import__", side_effect=without_optional_runtime):
+    with patch.object(builtins, "__import__", side_effect=without_optional_runtime), \
+            patch.object(shutil, "copyfile", side_effect=AssertionError("duplicate legacy database")):
         assert pb._validate_stage(home, data) is None
 
 
