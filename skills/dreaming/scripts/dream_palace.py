@@ -21,7 +21,10 @@ import sys
 import math
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
+from pathlib import Path
+import shutil
+import tempfile
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
@@ -1730,6 +1733,80 @@ def kg_protection_degree(palace_path: str) -> dict[str, int]:
         return degrees
     finally:
         con.close()
+
+
+def _maintenance_files(db):
+    """Validate the physical copy boundary before SQLite can ignore an invalid WAL."""
+    wal, shm = Path(str(db) + "-wal"), Path(str(db) + "-shm")
+    if any(p.is_symlink() for p in (db, wal, shm)) or not db.is_file():
+        raise RuntimeError("invalid maintenance database or WAL files")
+    files = [db]
+    if wal.exists() or shm.exists():
+        if not wal.is_file() or not shm.is_file():
+            raise RuntimeError("incomplete maintenance WAL pair")
+        size = wal.stat().st_size
+        if size:
+            with wal.open("rb") as source:
+                header = source.read(32)
+            if len(header) != 32 or header[:4] not in (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83"):
+                raise RuntimeError("invalid maintenance WAL header")
+            version = int.from_bytes(header[4:8], "big")
+            page = int.from_bytes(header[8:12], "big")
+            if (version != 3007000 or not 512 <= page <= 65536 or page & (page - 1)
+                    or (size - 32) % (page + 24)):
+                raise RuntimeError("invalid maintenance WAL format or incomplete frame")
+        files.append(wal)
+    stamps = {}
+    for file in files:
+        stat = file.stat()
+        stamps[file] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    return stamps
+
+
+@contextmanager
+def exclusive_adoption(path):
+    """Hold the fork's writer lease across inspection, drift checks, archive and delete.
+
+    The operator must first stop raw writers and sync. Only the read-only
+    server on the disposable copy interprets procedural records. Ordinary
+    adoption still uses the sanctioned writer on the original palace.
+    """
+    from mempalace.config import DEFAULT_COLLECTION_NAME
+    from mempalace.palace import resolve_backend_name
+    from dream_procedural_palace import maintenance_protection, ProtectionUnavailable
+    from dream_procedural_store import inspection_store
+
+    with ExitStack() as stack:
+        try:
+            root = Path(path).resolve(strict=True)
+            stack.enter_context(palace_mutation_lock(str(root)))
+            writer = MempalaceWriter()
+            if writer.palace_path != str(root):
+                raise RuntimeError("writer bound to a different palace")
+            if writer._server._MCP_WRITER_LOCK_CM is not None:
+                raise RuntimeError("maintenance cannot borrow an existing writer lease")
+            config = writer._server._config
+            backend = resolve_backend_name(str(root))
+            if backend not in {"sqlite_exact", "chroma"} or config.collection_name != DEFAULT_COLLECTION_NAME:
+                raise RuntimeError("unsupported maintenance backend or custom collection")
+            db = root / f"{backend}.sqlite3"
+            _maintenance_files(db)
+            stack.enter_context(writer.mutation("mempalace_delete_drawer"))
+            if writer._server._MCP_WRITER_LOCK_CM is None:
+                raise RuntimeError("exclusive writer ownership not established")
+            home = stack.enter_context(tempfile.TemporaryDirectory(prefix=".dream-maintenance-", dir=Path.home()))
+            snapshot = Path(home, "palace")
+            snapshot.mkdir(mode=0o700)
+            files = _maintenance_files(db)
+            for source in files:
+                shutil.copyfile(source, snapshot / source.name)
+            if files != _maintenance_files(db):
+                raise RuntimeError("maintenance database changed during copy")
+            store = stack.enter_context(inspection_store(snapshot, backend, config.embedding_model))
+            stack.enter_context(maintenance_protection(root, store))
+        except (RuntimeError, ValueError, OSError) as exc:
+            raise ProtectionUnavailable(f"exclusive maintenance unavailable: {exc}") from exc
+        yield
 
 
 class MempalaceWriter:

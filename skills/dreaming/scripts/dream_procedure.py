@@ -275,13 +275,16 @@ def _execute(args):
     if args.command == "validate":
         if state is None or state.definition is None:
             raise RequestError("unknown rule definition")
-        packet = build_validation_packet(state.definition,
-            queries=[state.definition.statement, args.contrast_query],
+        inputs = [state.definition.statement, args.contrast_query]
+        packet = build_validation_packet(state.definition, queries=inputs,
             source_reader=lambda query, limit: reader.search(args.wing, query, limit, as_of=as_of),
             limits=ValidationLimits(), as_of=as_of)
         data = to_data(packet)
         result = {"validation_packet": data, "validation_digest": content_hash(canonical_json(data)),
                   "notice": "No counterexample found means none within this bounded search, not none exist."}
+        if inputs != data["queries"]:
+            result["query_inputs"] = inputs
+            result["notice"] += " The packet records the actual queries sent (at most 250 characters each)."
         _write_artifact(_artifact_path(args.out, palace), result)
         return result
     from dream_procedural import repository_key

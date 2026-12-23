@@ -81,7 +81,11 @@ def summarize_impact(projection, receipts, *, repository, as_of):
 
 def impact_report(palace, wing, repository, *, as_of):
     wing, repository, as_of = _wing(wing), repository_key(repository), utc_datetime(as_of)
-    inventory = _inventory(store_for(palace), wing)
+    store = store_for(palace)
+    health = store.health()
+    if not health.ok:
+        raise RuntimeError(f"impact storage unavailable: {health.reason}")
+    inventory = _inventory(store, wing)
     coverage = inspect_published_sources(palace, wing)
     projection = project_rules(read_events(palace, wing), as_of=as_of, policy=Policy())
     if projection.errors:

@@ -104,6 +104,33 @@ def test_standalone_initial_chunk_is_complete(fake_hub):
     assert HubStore(fake_hub).get("single").body == "whole"
 
 
+@pytest.mark.parametrize("metadata", [{"normalize_version": "v3", "chunk_total": 4},
+                                      {"ingest_mode": "convos"}, {"ingest_mode": "extract"}])
+def test_mined_standalone_index_is_not_procedural_chunk_membership(fake_hub, metadata):
+    from dream_procedural_palace import live_protected_drawer_ids, PROTECTED_ROOMS
+    store = HubStore(fake_hub)
+    fields = dict(metadata, source_file="src/project.txt", chunk_index=2)
+    fake_hub.seed("mined", "original", room="files", **fields)
+    fake_hub.seed("draft", "lineage", room="procedural-drafts")
+    assert live_protected_drawer_ids(store) == {"draft"}
+    assert store.get("mined").body == "original"
+    for room in PROTECTED_ROOMS:
+        fake_hub.seed("fragment", "orphan", room=room, **fields)
+        with pytest.raises(StorageIntegrity):
+            store.list_room("project", room)
+
+
+def test_misplaced_dream_event_in_drafts_cannot_hide_original_references(fake_hub):
+    from dream_procedural_palace import live_protected_drawer_ids, ProtectionUnavailable
+    store = HubStore(fake_hub)
+    result = store.append("project", "procedural-drafts", "review only", {})
+    assert store.get(result.drawer_id).metadata["added_by"] == "dream-procedure-draft"
+    assert live_protected_drawer_ids(store) == {result.drawer_id}
+    fake_hub.seed("misplaced", canonical_json(event_data()), room="procedural-drafts", added_by="dream-procedure")
+    with pytest.raises(ProtectionUnavailable):
+        live_protected_drawer_ids(store)
+
+
 def test_first_chunk_cannot_mask_conflicting_provenance(fake_hub):
     for i, author in enumerate(("dream-procedure", "someone-else")):
         fake_hub.seed(f"x_chunk_{i:06d}", str(i), chunk_index=i, parent_drawer_id="x",

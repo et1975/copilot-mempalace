@@ -60,6 +60,8 @@ class CollectionHub(HubStore):
                     value = {"success": False, "error": str(exc)}
             elif tool == "mempalace_search":
                 value = self.collection.search(**args)
+            elif tool == "mempalace_status":
+                value = {"backend": "sqlite_exact", "total_drawers": len(self.collection.rows)}
             else:
                 with patch.object(self.server, "_get_collection", lambda **kw: self.collection), \
                      patch.object(self.server, "_is_chroma_backend", lambda: False), \

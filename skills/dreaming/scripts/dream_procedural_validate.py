@@ -10,7 +10,7 @@ import sqlite3
 import sys
 
 import dream_palace
-from dream_procedural_store import original_drawer, store_for
+from dream_procedural_store import hub_query, original_drawer, store_for
 import dream_sessions
 from dream_metadata import (canonical_json, content_hash, decode_dream_metadata,
                             is_generated_observation, is_source_record_metadata,
@@ -383,6 +383,9 @@ def build_validation_packet(rule, *, queries, source_reader, limits: ValidationL
     if len(queries) != 2 or queries[0] != rule.statement or \
             any(not isinstance(q, str) or not q.strip() for q in queries) or queries[0] == queries[1]:
         raise ValueError("validation requires the statement and one explicit distinct contrast query")
+    queries = tuple(map(hub_query, queries))
+    if queries[0] == queries[1]:
+        raise ValueError("validation requires distinct support and contrast queries within 250 characters")
     results = []
     for query in queries:
         hits = list(source_reader(query, limits.hits_per_query))
@@ -467,7 +470,7 @@ def preflight_event(event, *, projection, evidence_reader: EvidenceReader,
             raise ValueError("review repository mismatch")
         if (as_of - packet.validated_at).total_seconds() >= Policy().stale_days * 86400:
             raise ValueError("stale validation packet")
-        if len(packet.queries) != 2 or packet.queries[0] != definition.statement \
+        if len(packet.queries) != 2 or packet.queries[0] not in (definition.statement, hub_query(definition.statement)) \
                 or packet.queries[0] == packet.queries[1] or len(packet.evidence) > 20:
             raise ValueError("invalid bounded support/contrast packet")
         for prior in state.events:

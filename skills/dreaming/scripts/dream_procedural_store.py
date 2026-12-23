@@ -3,7 +3,12 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
+import json
 import os
+import subprocess
+import sys
+from threading import Timer
+import unicodedata
 from typing import ContextManager, Iterable, Protocol
 
 from mempalace.config import sanitize_name, wing_aliases
@@ -11,7 +16,7 @@ from mempalace._env import env_bool
 
 import dream_hub
 from dream_metadata import (assemble_exact_chunks, canonical_json, content_hash,
-                            decode_dream_metadata, strict_json)
+                            decode_dream_metadata, is_procedural_record, strict_json)
 from dream_procedural import ProceduralEvent, ReviewPayload, parse_event
 
 
@@ -100,6 +105,11 @@ class MissingDrawer(_ListingChanged):
 
 def _text(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def hub_query(text):
+    """The HTTP schema counts Unicode characters, not bytes."""
+    return unicodedata.normalize("NFC", text.strip())[:250].rstrip()
 
 
 def _content(body, metadata):
@@ -202,6 +212,10 @@ def _parent(meta):
 def _chunk_ids(row):
     meta = row["metadata"]
     if not _parent(meta):
+        # Miner indices address independent records in a source file. They
+        # are not evidence of a fragment of an MCP add_drawer chunk group.
+        mined = (_text(meta.get("source_file")) and not is_procedural_record({"metadata": meta})
+                 and not str(meta.get("added_by", "")).startswith("dream-procedure"))
         # The handler stamps chunk_index=0 even on an unchunked drawer.
         for source in (row, meta):
             if "chunk_ids" in source:
@@ -209,6 +223,8 @@ def _chunk_ids(row):
             for key in ("chunk_index", "total_chunks", "chunk_count", "chunks"):
                 expected = 0 if key == "chunk_index" else 1
                 value = source.get(key, expected)
+                if key == "chunk_index" and mined and type(value) is int and value >= 0:
+                    continue
                 if type(value) is not int or value != expected:
                     raise StorageIntegrity("incomplete parentless drawer")
         return ()
@@ -281,6 +297,60 @@ def original_drawer(palace, key):
         return None
 
 
+@contextmanager
+def inspection_store(snapshot, backend, model):
+    """Private, read-only MCP transport for an isolated maintenance copy.
+
+    No network listener, live registry lookup or fallback to a local opener.
+    The deadline covers the whole server lifetime, including blocked pipes.
+    """
+    from mempalace.hub_client import tool_result
+    home = str(snapshot.parent)
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR") if k in os.environ}
+    env.update(HOME=home, USERPROFILE=home, TMPDIR=home, TMP=home, TEMP=home,
+               MEMPALACE_BACKEND_EXPLICIT=backend, MEMPALACE_PALACE_PATH=str(snapshot),
+               MEMPALACE_EMBEDDING_MODEL=model, MEMPALACE_MCP_READ_ONLY="1",
+               MEMPALACE_HUB_FORWARD="0", MEMPALACE_EAGER_WARMUP="0", ANONYMIZED_TELEMETRY="False",
+               HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    command = [sys.executable, "-I", "-B", "-m", "mempalace.mcp_server", "--read-only",
+               "--palace", str(snapshot), "--backend", backend]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True, encoding="utf-8", cwd=home, env=env) as child:
+        sequence = 0
+
+        def inspect(tool, args):
+            nonlocal sequence
+            if tool not in {"mempalace_status", "mempalace_list_drawers", "mempalace_get_drawers"}:
+                raise StoreUnavailable("maintenance inspection is read-only")
+            sequence += 1
+            child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": sequence, "method": "tools/call",
+                "params": {"name": tool, "arguments": args}}) + "\n")
+            child.stdin.flush()
+            reply = json.loads(child.stdout.readline())
+            if (not isinstance(reply, dict) or reply.get("id") != sequence or reply.get("jsonrpc") != "2.0"
+                    or "error" in reply or not isinstance(reply.get("result"), dict)
+                    or reply["result"].get("isError")):
+                raise StoreUnavailable("maintenance server refused inspection")
+            try:
+                return dream_hub.HubResult(True, tool_result(reply), False)
+            except (KeyError, IndexError, TypeError) as exc:
+                raise StoreUnavailable("malformed maintenance server response") from exc
+
+        deadline = Timer(300, child.kill)
+        deadline.start()
+        try:
+            store = HubStore(inspect, palace_path=str(snapshot))
+            health = store.health()
+            if not health.ok or health.backend != backend:
+                raise StoreUnavailable("maintenance inspection backend unavailable or mismatched")
+            yield store
+        finally:
+            deadline.cancel()
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+
+
 class HubStore:
     def __init__(self, call=dream_hub.hub_call, *, palace_path=None):
         self.call = call
@@ -295,6 +365,7 @@ class HubStore:
         if room != sanitize_name(room, "room"):
             raise ValueError("canonical room required")
         author = {"procedural-sources": "dream-procedure-source",
+                  "procedural-drafts": "dream-procedure-draft",
                   "procedural-receipts": "dream-procedure-receipt"}.get(room, "dream-procedure")
         if room == "procedural" or expected_heads is not None:
             event = _event(body, metadata)
@@ -474,7 +545,7 @@ class HubStore:
         return {key: _chunk_ids(row) or (key,) for key, row in self._listing(wing, room, 100).items()}
 
     def search_evidence(self, wing, query, limit, *, room=None, exclude=()):
-        args = {"wing": wing, "query": query, "limit": limit}
+        args = {"wing": wing, "query": hub_query(query), "limit": limit}
         if room:
             args["room"] = room
         # The server has no negated-room filter. If generated hits consume

@@ -25,9 +25,10 @@ import pytest
 
 
 @pytest.mark.skipif(os.environ.get("MPTASK_LIVE_HUB") != "1", reason="opt-in isolated Chroma hub")
-def test_chroma_end_to_end_propose_review_guidance(tmp_path):
+@pytest.mark.parametrize("length", [None, 800])
+def test_chroma_end_to_end_propose_review_guidance(tmp_path, length):
     from datetime import datetime, timezone
-    from test_dream_procedural_palace import proposal, review_event, seed_sessions, source_refs
+    from test_dream_procedural_palace import review_event, seed_sessions, source_refs
     from dream_metadata import canonical_json
     path = tmp_path / "palace"
     path.mkdir()
@@ -47,29 +48,38 @@ def test_chroma_end_to_end_propose_review_guidance(tmp_path):
             assert result["success"], result
             ref["source_id"] = result["drawer_id"]
         assert (path / "chroma.sqlite3").is_file()
+        statement = definition()["statement"]
+        if length:
+            statement = (statement * 40)[:length]
+        creation = event_data(rule=definition(statement=statement), origin_drawer_ids=[], evidence=refs)
+        rid = creation["rule_id"]
         review = event_to_data(review_event())
         packet = review["payload"]["validation_packet"]
+        review["rule_id"] = packet["rule_id"] = rid
+        packet["queries"][0] = statement[:250].rstrip()
         packet["validated_at"] = stamp(datetime.now(timezone.utc))
         packet["evidence"] = refs
         review["recorded_at"] = packet["validated_at"]
         review["payload"]["validation_digest"] = sha(packet)
         for disposition, ref in zip(review["payload"]["dispositions"], refs, strict=True):
             disposition.update(evidence_id=ref["source_id"], evidence=[ref])
-        for command, data in (("propose", event_data(origin_drawer_ids=[], evidence=refs)),
+        for command, data in (("propose", creation),
                               ("review", resign(review))):
             artifact = tmp_path / (command + ".json")
             artifact.write_text(canonical_json(data))
             assert cli(command, "--input", str(artifact), "--session-store", sessions)["status"] == "appended"
             if command == "propose":
-                packet = cli("validate", "--rule-id", proposal().rule_id, "--session-store", sessions,
+                packet = cli("validate", "--rule-id", rid, "--session-store", sessions,
                              "--contrast-query", "When does this fail?", "--out", str(tmp_path / "packet.json"))
+                assert packet["validation_packet"]["queries"][0] == statement[:250].rstrip()
                 hits = packet["validation_packet"]["evidence"]
                 assert hits and {hit["source_id"] for hit in hits} <= {ref["source_id"] for ref in refs}
         Path(sessions).unlink()
         assert cli("status", "--repository", "owner/repo")["rule_counts"]["eligible"] == 1
         result = cli("guidance", "--repository", "owner/repo", "--include-candidates",
-                     "--task", proposal().payload.definition.statement)
-        assert [rule["rule_id"] for rule in result["trials"]] == [proposal().rule_id]
+                     "--task", statement)
+        assert [rule["rule_id"] for rule in result["trials"]] == [rid]
+        assert result["trials"][0]["statement"] == statement
 
 
 class CommandTests(GroundedFixture):
@@ -246,6 +256,34 @@ class CommandTests(GroundedFixture):
         packet = json.loads(out.read_text())
         self.assertEqual(len(packet["validation_packet"]["evidence"]), 3)
         self.assertEqual(packet["validation_digest"], sha(packet["validation_packet"]))
+
+    def test_long_validation_statement_preserved_with_exact_wire_queries(self):
+        statement = "界" * 250 + "x" * 550
+        contrast = "f" * 251
+        proposal = self.proposal(rule=definition(statement=statement))
+        self.assertEqual(self.invoke("propose", proposal)[0], 0)
+        hub = sanctioned_writer(self.path, self.collection)
+        with patch("dream_hub.hub_call", hub.dispatch):
+            code, result, err = self.invoke("validate", None, "--rule-id", proposal.rule_id,
+                "--contrast-query", contrast, "--out", str(Path(self.tmp.name, "long.json")))
+        self.assertEqual(code, 0, err)
+        queries = [args["query"] for name, args in hub.calls if name == "mempalace_search"]
+        self.assertEqual(queries, ["界" * 250] * 2 + ["f" * 250] * 2)
+        packet = result["validation_packet"]
+        self.assertEqual(packet["queries"], ["界" * 250, "f" * 250])
+        self.assertEqual(result["validation_digest"], sha(packet))
+        self.assertEqual(result["query_inputs"], [statement, contrast])
+        self.assertEqual(packet["rule_id"], proposal.rule_id)
+        dispositions = [{"evidence_id": ref["source_id"], "disposition": "supports",
+                         "reason": "Original observation.", "evidence": [ref]} for ref in packet["evidence"]]
+        review = event_data("review", 2, rule=definition(statement=statement), validation_packet=packet,
+                            validation_digest=sha(packet), dispositions=dispositions)
+        code, result, err = self.invoke("review", review)
+        self.assertEqual(code, 0, err)
+        code, result, err = self.invoke("explain", None, "--rule-id", proposal.rule_id)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(result["rule"]["definition"]["statement"], statement)
+        self.assertEqual(result["source_diagnostics"], [])
 
     def test_cli_review_must_explicitly_resolve_adverse_events(self):
         self.invoke("propose", self.proposal())

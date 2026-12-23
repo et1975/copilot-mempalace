@@ -119,7 +119,7 @@ def split_dream_metadata(drawer: dict) -> tuple[str, dict]:
     # are content, not provenance, even when they contain the marker.
     generated_writer = native.get("added_by") in {
         "dreaming", "dream-reflect", "dream-procedure", "dream-procedure-source",
-        "dream-procedure-receipt"}
+        "dream-procedure-receipt", "dream-procedure-draft"}
     if lines and (fence is None or generated_writer) and lines[-1].startswith(MARKER):
         decoder = json.JSONDecoder(object_pairs_hook=_unique_pairs, parse_constant=_invalid_constant,
                                    parse_float=_finite_float)
@@ -149,7 +149,7 @@ def is_generated_observation(drawer: dict) -> bool:
             or metadata.get("source_kind") in GENERATED_KINDS
             or metadata.get("generated_from") in GENERATED_KINDS
             or metadata.get("added_by") in {"dream-procedure", "dream-reflect", "dream-procedure-source",
-                                           "dream-procedure-receipt"}
+                                           "dream-procedure-receipt", "dream-procedure-draft"}
             or metadata.get("room") in {"procedural", "procedural-sources", "procedural-receipts", "procedural-drafts"}
             or bool(metadata.get("generated_summary"))
             or generated_transport_kind(drawer.get("text", "")) is not None)

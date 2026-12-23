@@ -6,6 +6,8 @@ an unreferenced leaf cannot always be detected without an external ledger.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from html import escape
 import os
@@ -17,7 +19,7 @@ from typing import Callable, Iterable, Literal
 import dream_palace
 from dream_lib import ProtectionUnavailable
 from dream_metadata import canonical_json, is_procedural_record
-from dream_procedural_store import event_history, HubStore, original_drawer, store_for, StorageIntegrity
+from dream_procedural_store import event_history, hub_query, HubStore, original_drawer, store_for, StorageIntegrity
 from dream_procedural import (ProceduralEvent, Projection, Policy, ProposalPayload, ReviewPayload,
                               DreamVerdictPayload, OutcomePayload, event_evidence, event_to_data, parse_event, project_rules,
                               repository_key, to_data, utc_datetime)
@@ -150,7 +152,7 @@ def revalidate_sources(projection: Projection, *, evidence_reader, as_of: dateti
                     packet = event.payload.validation_packet
                     dispositions = {d.evidence_id: d for d in event.payload.dispositions}
                     if state.definition is None or len(packet.queries) != 2 \
-                            or packet.queries[0] != state.definition.statement \
+                            or packet.queries[0] not in (state.definition.statement, hub_query(state.definition.statement)) \
                             or packet.queries[0] == packet.queries[1] or len(packet.evidence) > 20:
                         raise ValueError("invalid support/contrast packet")
                     support = []
@@ -383,8 +385,9 @@ def protected_drawer_ids(events: Iterable[ProceduralEvent]) -> set[str]:
 def reserved_family(meta):
     """A misplaced procedural marker cannot safely hide a referenced original."""
     matches = [family for family, (room, kind, author) in RECORD_MARKERS.items()
-               if (meta["room"] == room or meta.get("kind") == kind or
-                   (meta.get("added_by") == author and meta["room"] != ROOM_DRAFTS))]
+               if meta["room"] == room or meta.get("kind") == kind or meta.get("added_by") == author]
+    if meta.get("added_by") == "dream-procedure-draft" and meta["room"] != ROOM_DRAFTS:
+        raise StorageIntegrity("misplaced draft record")
     if not matches:
         return None
     if len(matches) != 1 or meta["room"] != RECORD_MARKERS[matches[0]][0]:
@@ -392,10 +395,27 @@ def reserved_family(meta):
     return matches[0]
 
 
+_maintenance = ContextVar("maintenance_protection", default=None)
+
+
+@contextmanager
+def maintenance_protection(palace, store):
+    """Bind only protection reads, for the duration of exclusive admission."""
+    token = _maintenance.set((os.path.realpath(palace), store))
+    try:
+        yield
+    finally:
+        _maintenance.reset(token)
+
+
 def live_protected_drawer_ids(store) -> set[str]:
     """Global retention includes losing creations and physical evidence siblings."""
     try:
         store = store_for(store)
+        if binding := _maintenance.get():
+            if store.palace_path != binding[0]:
+                raise ProtectionUnavailable("maintenance palace binding changed")
+            store = binding[1]
         protected, groups, events = set(), {}, {}
         with store.inventory() as inventory:
             for key, row in inventory.items():

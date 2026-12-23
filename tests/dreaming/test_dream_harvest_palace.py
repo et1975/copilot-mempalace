@@ -2,6 +2,9 @@ import contextlib
 import io
 import json
 import os
+from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -12,6 +15,140 @@ import dream_hub
 import dream_palace
 import pytest
 from fake_hub import fake_hub
+
+
+@pytest.mark.parametrize("task", ["merge", "prune"])
+@pytest.mark.parametrize("backend", ["sqlite_exact", "chroma"])
+def test_exclusive_adoption_uses_private_hub_without_losing_archive(tmp_path, task, backend, monkeypatch):
+    from test_dream_procedural_palace import installed_palace
+    from test_dream_procedural import event_data
+    from dream_metadata import canonical_json, content_hash
+    path = tmp_path / "palace"
+    path.mkdir()
+    home = tmp_path / "operator"
+    cache = home / ".cache/chroma/onnx_models/all-MiniLM-L6-v2"
+    cache.parent.mkdir(parents=True)
+    cache.symlink_to(os.environ["DREAMING_TEST_MODEL_CACHE"], target_is_directory=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MEMPALACE_PALACE_PATH", str(path))
+    monkeypatch.setenv("MEMPALACE_BACKEND_EXPLICIT", backend)
+    monkeypatch.setenv("MEMPALACE_BACKEND", backend)
+    monkeypatch.setenv("MEMPALACE_EMBEDDING_MODEL", "minilm")
+    monkeypatch.setenv("MEMPALACE_MCP_READ_ONLY", "0")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("ANONYMIZED_TELEMETRY", "False")
+    with installed_palace(str(path), backend=backend) as server:
+        ok, reason = server._acquire_mcp_writer_lock()
+        assert ok, reason
+        owner = server._MCP_WRITER_LOCK_CM
+        original = server.tool_add_drawer("w", "notes", "original lineage")["drawer_id"]
+        event = event_data(origin_drawer_ids=[original])
+        stored = server.tool_add_drawer("w", "procedural", canonical_json(event), added_by="dream-procedure")
+        assert stored["success"], stored
+        texts = ["alpha original", "beta original"] if task == "merge" else ["prune original"]
+        members = []
+        for text in texts:
+            stored = server.tool_add_drawer("w", "notes", text)
+            assert stored["success"], stored
+            members.append({"wing": "w", "room": "notes", "id": stored["drawer_id"],
+                            "text": text, "content_hash": content_hash(text)})
+        item = {**members[0], "members": members, "decision": {"action": task, "text": "merged result"}}
+        decisions = tmp_path / "decisions.json"
+        decisions.write_text(json.dumps({"task": task, "items": [item]}))
+        archive = tmp_path / "archive.jsonl"
+        command = [sys.executable, dream_adopt.__file__, "--palace", str(path),
+                   "--decisions", str(decisions), "--archive-file", str(archive), "--offline"]
+        online = subprocess.run(command[:-1], text=True, capture_output=True, timeout=60)
+        assert online.returncode == 3, online.stdout + online.stderr
+        assert "--offline" in online.stderr
+        assert not archive.exists()
+        refused = subprocess.run(command, text=True, capture_output=True, timeout=60)
+        assert refused.returncode == 3, refused.stdout + refused.stderr
+        assert "protection_unavailable" in refused.stderr
+        assert server._MCP_WRITER_LOCK_CM is owner
+        assert not archive.exists()
+        for member in members:
+            assert server.tool_get_drawer(member["id"])["content"] == member["text"]
+    guarded = {"id": original, "wing": "w", "room": "notes", "content_hash": content_hash("original lineage")}
+    decisions.write_text(json.dumps({"task": task, "items": [
+        {**guarded, "members": [guarded], "decision": {"action": task, "text": "not authorized"}}]}))
+    blocked = subprocess.run(command, text=True, capture_output=True, timeout=60)
+    assert blocked.returncode == 1, blocked.stdout + blocked.stderr
+    assert "procedural evidence/event drawer" in blocked.stderr
+    assert not archive.exists()
+    decisions.write_text(json.dumps({"task": task, "items": [item]}))
+    result = subprocess.run(command + ["--verify"], text=True, capture_output=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "verify:" in result.stderr
+    assert not list(home.glob(".dream-maintenance-*"))
+    with installed_palace(str(path), backend=backend) as server:
+        assert server.tool_get_drawer(original)["content"] == "original lineage"
+        entry = json.loads(archive.read_text())
+        assert entry["reason"] == task
+        assert [row["document"] for row in entry["rows"]] == texts
+        assert all(row["embedding"] for row in entry["rows"])
+        assert entry["member_ids"] == [member["id"] for member in members]
+        for member in members:
+            assert "not found" in server.tool_get_drawer(member["id"])["error"]
+        if task == "merge":
+            merged = server.tool_get_drawer(entry["id"])
+            assert merged["content"].startswith("merged result\n\n<!--dreaming-meta:")
+            assert merged["metadata"]["added_by"] == "dreaming"
+            assert all(member["id"] in merged["content"] for member in members)
+
+
+@pytest.mark.parametrize("task", ["merge", "prune"])
+def test_verify_reharvest_propagates_blocked(tmp_path, monkeypatch, capsys, task):
+    from fake_hub import empty_inventory
+    monkeypatch.setattr(dream_hub, "hub_call", empty_inventory)
+    def blocked(argv):
+        Path(argv[argv.index("--out") + 1]).write_text(json.dumps(
+            {"status": "blocked", "reason": "protection_unavailable", "items": []}))
+        return 3
+    monkeypatch.setattr(dh, "main", blocked)
+    monkeypatch.setattr(dream_palace, "MempalaceWriter", mock.Mock())
+    decisions = tmp_path / "work.json"
+    decisions.write_text(json.dumps({"task": task, "items": []}))
+    assert dream_adopt.main(["--palace", str(tmp_path), "--decisions", str(decisions),
+                            "--verify", "--strict"]) == 3
+    err = capsys.readouterr().err
+    assert "protection_unavailable" in err and "0 residual" not in err
+
+
+def test_offline_adoption_refuses_damaged_chroma_snapshot_before_archive(tmp_path):
+    import chromadb
+    from chromadb.config import Settings
+    from test_dream_procedural_palace import installed_palace
+    path = tmp_path / "palace"
+    with installed_palace(str(path), backend="chroma"):
+        with chromadb.PersistentClient(path=str(path), settings=Settings(anonymized_telemetry=False)) as client:
+            client.create_collection("mempalace_drawers", embedding_function=None)
+        wal = path / "chroma.sqlite3-wal"
+        corrupt = b"not-a-valid-wal-header".ljust(32, b"\0")
+        wal.write_bytes(corrupt)
+        (path / "chroma.sqlite3-shm").write_bytes(b"\0" * 32768)
+        decisions = tmp_path / "decisions.json"
+        decisions.write_text(json.dumps({"task": "prune", "items": []}))
+        result = subprocess.run([sys.executable, dream_adopt.__file__, "--palace", str(path),
+            "--decisions", str(decisions), "--offline"], capture_output=True, text=True, timeout=60)
+        assert result.returncode == 3, result.stderr
+        assert "WAL" in result.stderr
+        assert wal.read_bytes() == corrupt
+        assert not (path / "dream-archive.jsonl").exists()
+
+
+def test_offline_adoption_cannot_borrow_an_existing_server_lease(tmp_path):
+    from test_dream_procedural_palace import installed_palace
+    from dream_lib import ProtectionUnavailable
+    with installed_palace(str(tmp_path)) as server:
+        ok, reason = server._acquire_mcp_writer_lock()
+        assert ok, reason
+        owner = server._MCP_WRITER_LOCK_CM
+        assert server.tool_add_drawer("w", "notes", "live")["success"]
+        with pytest.raises(ProtectionUnavailable, match="existing writer"):
+            with dream_palace.exclusive_adoption(str(tmp_path)):
+                pytest.fail("maintenance must not share an active writer")
+        assert server._MCP_WRITER_LOCK_CM is owner
 
 
 @pytest.mark.parametrize("task", ["merge", "prune"])

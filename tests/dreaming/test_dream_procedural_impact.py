@@ -264,19 +264,49 @@ def test_chroma_incomplete_chunk_history_is_not_an_empty_report(chroma_palace):
     assert result["status"] == "error"
 
 
-def test_corrupt_chroma_wal_pair_cannot_be_ignored_as_an_empty_palace(chroma_palace, fake_hub):
+def test_hub_integrity_refusal_blocks_impact(chroma_palace, fake_hub):
     from dream_hub import HubResult
     path, _ = chroma_palace
-    wal = path / "chroma.sqlite3-wal"
-    shm = path / "chroma.sqlite3-shm"
-    wal.write_bytes(b"not-a-valid-wal-header".ljust(32, b"\0"))
-    shm.write_bytes(b"\0" * 32768)
     fake_hub.responses["mempalace_list_drawers"].append(HubResult(True, {"sqlite_integrity_failed": True}, False))
     code, report, _ = invoke(path)
     assert code != 0
     assert report["status"] == "error"
     assert "partial hub response" in report["error"]
-    assert wal.read_bytes() == b"not-a-valid-wal-header".ljust(32, b"\0")
+
+
+def test_impact_honors_server_integrity_failure_before_empty_listing(chroma_palace, fake_hub):
+    path, _ = chroma_palace
+    fake_hub.status.update(sqlite_integrity_failed=True, error="database check failed", partial=True)
+    code, report, _ = invoke(path)
+    assert code == 1
+    assert report["kind"] == "storage_integrity"
+    assert [tool for tool, _ in fake_hub.calls] == ["mempalace_status"]
+
+
+def test_corrupt_chroma_wal_pair_cannot_be_ignored_as_an_empty_palace(tmp_path):
+    import chromadb
+    import subprocess
+    import sys
+    from chromadb.config import Settings
+    import dream_procedure
+    path = tmp_path / "palace"
+    with installed_palace(str(path), backend="chroma") as server:
+        with chromadb.PersistentClient(path=str(path), settings=Settings(anonymized_telemetry=False)) as client:
+            client.create_collection("mempalace_drawers", embedding_function=None)
+        wal = path / "chroma.sqlite3-wal"
+        shm = path / "chroma.sqlite3-shm"
+        corrupt = b"not-a-valid-wal-header".ljust(32, b"\0")
+        wal.write_bytes(corrupt)
+        shm.write_bytes(b"\0" * 32768)
+        server._refresh_sqlite_integrity_status()
+        from dream_procedural_store import store_for
+        health = store_for(path).health()
+        assert wal.read_bytes() == corrupt
+        result = subprocess.run([sys.executable, dream_procedure.__file__, "impact", "--palace", str(path),
+            "--wing", "w", "--repository", "owner/repo"], text=True, capture_output=True, timeout=60)
+        assert result.returncode != 0, (health, server._sqlite_integrity_payload(), result.stdout)
+        assert json.loads(result.stdout)["status"] == "error"
+        assert wal.read_bytes() == corrupt
 
 
 def test_unknown_chroma_schema_and_incomplete_wal_fail_without_repair(tmp_path):

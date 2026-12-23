@@ -16,7 +16,13 @@ first member's wing/room and the item's ``supersedes`` list.
 Usage:
     "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --palace ~/.mempalace/palace --decisions decisions.json
     "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --decisions decisions.json --dry-run
+    "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --decisions decisions.json --offline
     "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --decisions decisions.json  # palace_path from config
+
+For destructive merge/prune, stop the hub, raw writers and sync first, then
+use --offline. The exclusive writer inspects procedural protection through
+a private read-only MCP server on a disposable copy. A shared HTTP hub has
+no conditional delete and cannot safely serialize an entire adoption batch.
 
 Select absolute MPY (the provisioned MemPalace interpreter) and DREAM_SCRIPTS
 paths. Run from an external session workspace for relative artifact paths.
@@ -585,9 +591,16 @@ def _verify_reharvest(task: str, worklist: dict[str, Any], path: str) -> int:
                 argv += ["--age-floor-days", str(params["age_floor_days"])]
         # contradiction takes no scope/param args (KG is palace-global)
         with contextlib.redirect_stderr(io.StringIO()):
-            dream_harvest.main(argv)
+            rc = dream_harvest.main(argv)
+        if rc == 3:
+            raise _dream_lib.ProtectionUnavailable("verification harvest blocked")
+        if rc:
+            raise RuntimeError(f"verification harvest failed with exit code {rc}")
         with open(out, encoding="utf-8") as fh:
-            return len(json.load(fh).get("items") or [])
+            result = json.load(fh)
+            if result.get("status") == "blocked":
+                raise _dream_lib.ProtectionUnavailable("verification harvest blocked")
+            return len(result["items"])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -609,6 +622,8 @@ def _main(argv):
     ap.add_argument("--archive-file", default=None,
                     help="Append-only archive JSONL path for merge/prune deletes (default: <palace>/dream-archive.jsonl)")
     ap.add_argument("--dry-run", action="store_true", help="Print planned changes; write nothing")
+    ap.add_argument("--offline", action="store_true",
+                    help="Merge/prune under an exclusive lease; stop hub, raw writers and sync first")
     ap.add_argument("--rules", default=None,
                     help="Path to ontology config (default: <palace>/ontology.json)")
     ap.add_argument("--skips", default=None,
@@ -640,6 +655,20 @@ def _main(argv):
     with open(args.decisions, encoding="utf-8") as fh:
         worklist = json.load(fh)
     task = args.task or _task_from_worklist(worklist)
+    if args.offline:
+        if args.dry_run or task not in {"merge", "prune"}:
+            ap.error("--offline is only for applying merge/prune decisions")
+        with dream_palace.exclusive_adoption(path):
+            return _apply(args, path, worklist, task)
+    if task in {"merge", "prune"} and not args.dry_run:
+        from mempalace.hub_client import HubClient
+        if HubClient.discover(path) is not None:
+            raise _dream_lib.ProtectionUnavailable(
+                "shared hub cannot conditionally delete; stop the hub, raw writers and sync and use --offline")
+    return _apply(args, path, worklist, task)
+
+
+def _apply(args, path, worklist, task):
 
     if args.dry_run:
         if task == "contradiction":
