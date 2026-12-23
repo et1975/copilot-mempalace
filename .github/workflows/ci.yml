@@ -22,6 +22,7 @@ jobs:
       run:
         shell: bash
     env:
+      MEMPALACE_WHEEL_DIR: /opt/mempalace/wheels
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONPATH: ""
       UV_PYTHON_DOWNLOADS: never
@@ -30,6 +31,14 @@ jobs:
       TRANSFORMERS_OFFLINE: "1"
       ANONYMIZED_TELEMETRY: "False"
     steps:
+      - name: Verify preprovisioned PR-inclusive MemPalace wheel
+        run: |
+          wheel="$MEMPALACE_WHEEL_DIR/mempalace-3.12.0-py3-none-any.whl"
+          test -f "$wheel" || { echo "::error::Runner must preprovision $wheel"; exit 1; }
+          printf '%s  %s\n' \
+            a53edd7e9ebf602b66c71295c884b9a8b53aa005ab0267ca59c3a6bfb2c27e0a \
+            "$wheel" | sha256sum --check --strict
+
       - name: Create isolated storage
         run: |
           root="$RUNNER_TEMP/mempalace-ci"
@@ -62,11 +71,16 @@ jobs:
           python-version: "3.12.13"
 
       - name: Install hash-locked test and build dependencies
-        # External dependency provisioning is approved; tests never install anything.
+        # External provisioning is approved for the other locked packages only.
+        # A fresh environment prevents a preinstalled same-version package bypassing hashes.
         run: |
+          python -m venv "$CI_ROOT/venv"
+          source "$CI_ROOT/venv/bin/activate"
+          echo "$CI_ROOT/venv/bin" >> "$GITHUB_PATH"
           python -m pip install --require-hashes --only-binary=:all: \
             -r requirements-ci.lock
           python -m pip check
+          python -m pytest --basetemp "$CI_ROOT/provisioning" tests/test_ci_provisioning.py -q
 
       - name: Stage checksum-pinned local MiniLM model
         # WARNING: Runtime model download approved by user; verify SHA-256 before extraction.

@@ -33,7 +33,8 @@ interpreter. It must have **pytest 8.4.2**, pinned only in
 dependency, not part of `sidecar/pyproject.toml` or `sidecar/requirements.lock`.
 
 A full-suite environment also needs the sidecar's declared production
-dependencies and the existing MemPalace/model prerequisites in that interpreter.
+dependencies, the [PR-inclusive MemPalace build](#mempalace-wheel) and the
+existing model prerequisites in that interpreter.
 It additionally requires preinstalled `uv` on PATH and the sidecar's
 [`[build-system]` prerequisites](../sidecar/pyproject.toml) in `TEST_PY`:
 `setuptools>=68`, plus `wheel` if the chosen backend requires it. These are
@@ -164,6 +165,42 @@ Root configuration disables pytest's repository-local cache and uses `prepend`
 imports to preserve existing bare-module identities. Do not add parallel
 execution: tests share process-global module and environment state.
 
+## MemPalace wheel
+
+Use **only the maintainer's PR-inclusive build**, even for offline testing or
+lock regeneration. `3.12.0` is a version baseline, not provenance. The public
+distribution is not a substitute, even from a local package cache. Dreaming
+requires the fork's `drawer_salience` and `tool_find_duplicates` APIs. Results
+from other builds are comparison baselines, not release evidence.
+
+The approved `mempalace-3.12.0-py3-none-any.whl` corresponds to source
+`f7f382b5384f6f5629f2a35d778b624a898e1f3b` (same tree as fork commit
+`b3b635e0734f4ee4f80122a933febcd38d1f330b`). Have the operator preprovision
+that exact wheel outside the checkout. Set `MEMPALACE_WHEEL_DIR` to its
+absolute local directory, **not** a URL. Do not download, vendor or replace
+it with a version-only dependency. On Linux, verify before provisioning or
+regenerating the lock:
+
+```bash
+wheel="${MEMPALACE_WHEEL_DIR:?Set the absolute local wheel directory}/mempalace-3.12.0-py3-none-any.whl"
+[[ "$wheel" = /* && -f "$wheel" ]] &&
+  printf '%s  %s\n' \
+    a53edd7e9ebf602b66c71295c884b9a8b53aa005ab0267ca59c3a6bfb2c27e0a \
+    "$wheel" | sha256sum --check --strict || exit 1
+export MEMPALACE_WHEEL_DIR
+```
+
+Use a fresh environment: installers may skip hash checks for already installed
+packages. With the other locked wheels in a prepared local `uv` cache and
+`TEST_PY` pointing to a fresh Python 3.12 virtual environment with pip:
+
+```bash
+uv pip install --offline --python "$TEST_PY" --require-hashes --only-binary=:all: \
+  -r requirements-ci.lock
+"$TEST_PY" -m pip check
+"$TEST_PY" -m pytest --basetemp "$SESSION_FILES/provisioning" tests/test_ci_provisioning.py -q
+```
+
 ## GitHub Actions CI
 
 The [`CI` workflow](../.github/workflows/ci.yml) runs on pushes to `main`, pull
@@ -173,18 +210,26 @@ SHAs; CI dependency pins live in [`requirements-ci.txt`](../requirements-ci.txt)
 with the pytest pin retained in
 [`requirements-test.txt`](../requirements-test.txt). CI installs the full
 transitive [`requirements-ci.lock`](../requirements-ci.lock) with hash
-verification. After changing any input requirements, regenerate that lock with
-the `uv` version pinned in `requirements-ci.txt`:
+verification. The runner must have the [verified wheel](#mempalace-wheel) in
+`/opt/mempalace/wheels` before the job starts. A stock hosted runner without
+that file fails before setup. Hosted release validation remains blocked until
+the runner is provisioned and the full workflow succeeds.
+
+After changing input requirements, verify the local wheel as above and regenerate
+offline with the `uv` version pinned in `requirements-ci.txt` and a prepared
+dependency cache. Keep the direct local path and sole approved hash for
+MemPalace; review any changes to other hashes separately.
 
 ```bash
-uv pip compile requirements-ci.txt --python-version 3.12 --universal \
+uv pip compile requirements-ci.txt --offline --python-version 3.12 --universal \
   --only-binary=:all: --generate-hashes --output-file requirements-ci.lock
 ```
 
 Provisioning is separate from test execution: CI prepares the Python/runtime and
 build prerequisites, including `uv`, and preprovisions the MiniLM model cache
-before running tests. These preparation steps may access external package/model
-sources; the tests do not install missing prerequisites. In particular, the
+before running the full suite. Only the other locked dependencies and model
+use the existing external provisioning steps. Tests do not install missing
+prerequisites. In particular, the
 wheel/sdist build and wheel-from-sdist roundtrip remain offline.
 
 CI runs the full root pytest suite serially, including the distribution
