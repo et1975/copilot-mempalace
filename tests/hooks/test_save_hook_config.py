@@ -29,7 +29,7 @@ def test_save_lifecycle_events_register_the_same_installed_adapter(
             "type": "command",
             "command": 'python3 "${COPILOT_HOME:-$HOME/.copilot}/hooks/copilot_transcript.py"',
             "cwd": ".",
-            "timeout": 30,
+            "timeoutSec": 30,
         }
     ]
 
