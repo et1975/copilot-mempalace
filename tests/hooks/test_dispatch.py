@@ -1,15 +1,17 @@
 """Exercise the installed command boundary as well as routing in isolation."""
 import json
+import multiprocessing
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from dispatch import Handler, dispatch, load_config
+from dispatch import Handler, dispatch, load_config, main
 
 
 HOOKS = Path(__file__).resolve().parents[2] / "hooks"
@@ -221,6 +223,80 @@ def test_subprocess_handler_killed_at_budget(tmp_path):
     assert records(tmp_path)[0]["kind"] == "timeout"
     time.sleep(.45)
     assert not late.exists()
+
+
+def test_timeout_kills_group_even_if_leader_exits_during_cleanup(tmp_path, monkeypatch):
+    fork = multiprocessing.get_context("fork")
+    release = fork.Event()
+    late = tmp_path / "late"
+
+    def slow(*args):
+        subprocess.Popen([sys.executable, "-c", "import pathlib, sys, time; time.sleep(.6); "
+                          "pathlib.Path(sys.argv[1]).touch()", str(late)])
+        release.wait(3)
+
+    # Let the real group leader exit between observing the timeout and cleanup.
+    alive = fork.Process.is_alive
+
+    def exit_after_observation(process):
+        running = alive(process)
+        if running:
+            release.set()
+            process.join(timeout=1)
+        return running
+
+    monkeypatch.setattr(fork.Process, "is_alive", exit_after_observation)
+    handlers = [handler("save", slow, kind="subprocess", event="agent_stop", budget=200)]
+    assert json.loads(dispatch("agentStop", PRE, {}, handlers)) == {}
+    assert release.is_set() and records(tmp_path)[0]["kind"] == "timeout"
+    time.sleep(.65)
+    assert not late.exists()
+
+
+@pytest.mark.parametrize("stage", ["input", "config", "parse", "headroom"])
+def test_cli_charges_setup_and_reserves_time_to_reply(stage, tmp_path, monkeypatch):
+    from _hooklib import state
+    from _hooklib.payload import Payload
+
+    now = 0
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now)
+
+    def delayed(phase, operation):
+        def call(*args):
+            nonlocal now
+            if phase == stage:
+                now += 3_800_000_000
+            return operation(*args)
+        return call
+
+    budget = 3950 if stage == "headroom" else 300
+    path = write_config(tmp_path / "config", reflex={"budget_ms": {"preToolUse": budget}})
+    monkeypatch.setattr(sys, "argv", ["dispatch", "--event", "preToolUse", "--config", str(path)])
+    stdin = SimpleNamespace(read=delayed("input", lambda limit: PRE))
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=stdin))
+    monkeypatch.setattr(state, "read_private", delayed("config", state.read_private))
+    monkeypatch.setattr(Payload, "parse", staticmethod(delayed("parse", Payload.parse)))
+    reflex = handler("reflex", lambda *_: "too late", event="pre_tool")
+    monkeypatch.setitem(sys.modules, "handlers.reflex", SimpleNamespace(HANDLER=reflex))
+    assert json.loads(main()) == {}
+    assert records(tmp_path)[0]["kind"] == "skipped_budget"
+
+
+def test_default_prompt_budgets_still_fit_with_cleanup_reserve(monkeypatch):
+    now = 0
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now)
+
+    def steer(*args):
+        nonlocal now
+        now += 2_800_000_000
+        return "first"
+
+    handlers = [handler("steering", steer, event="user_prompt", budget=2800),
+                handler("procedural", lambda *_: "second", event="user_prompt", budget=1000)]
+    config = {"handlers": {"steering": {"enabled": True}, "procedural": {"enabled": True}}}
+    assert json.loads(dispatch("userPromptSubmitted", PRE, config, handlers)) == {
+        "additionalContext": "[steering] first\n[procedural] second",
+    }
 
 
 def test_budget_exhaustion_skips_and_records_diagnostic(tmp_path):

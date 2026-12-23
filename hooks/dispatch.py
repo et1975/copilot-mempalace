@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 
 if __name__ == "__main__":
+    started_ns = time.monotonic_ns()
     # Import even our own dependencies inside the fail-open boundary. Importing
     # by name also gives handler modules the same Handler class as the router.
     output = "{}"
@@ -24,7 +26,7 @@ if __name__ == "__main__":
             os.dup2(sink.fileno(), 1)
         sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
         from dispatch import main
-        output = main()
+        output = main(started_ns)
     except BaseException:
         pass
     with os.fdopen(host, "w", encoding="utf-8") as stream:
@@ -47,6 +49,8 @@ from _hooklib.payload import MAX_INPUT, Payload, normalize_event, parse_json
 
 HANDLER_MODULES = ("reflex", "steering", "procedural", "save")
 CONTEXT_LIMIT = 8192
+# The tightest default slot (user_prompt) leaves 200 ms for startup and exit.
+EXIT_RESERVE_MS = 100
 TIMEOUT_SEC = {
     "session_start": 4, "user_prompt": 4, "pre_tool": 4, "post_tool": 10,
     "post_tool_failure": 6, "pre_compact": 35, "agent_stop": 35, "session_end": 30,
@@ -168,19 +172,23 @@ def _subprocess(handler: Handler, payload: Payload, config: dict, budget: int) -
     # One bounded datagram avoids blocking on inherited pipes in grandchildren.
     reader, writer = socket.socketpair(type=socket.SOCK_DGRAM)
     with reader, writer:
+        deadline = Deadline(budget)
         process = multiprocessing.get_context("fork").Process(
-            target=_child, args=(writer, handler, payload, config, Deadline(budget)))
+            target=_child, args=(writer, handler, payload, config, deadline))
         process.start()
+        terminate_group = True
         try:
-            process.join(timeout=budget / 1000)
-            if process.is_alive():
+            process.join(timeout=deadline.remaining_ms() / 1000)
+            terminate_group = process.is_alive()
+            if terminate_group:
                 raise TimeoutError
             if process.exitcode:
                 raise ChildProcessError
             reader.setblocking(False)
             return reader.recv(CONTEXT_LIMIT + 1).decode()
         finally:
-            if process.is_alive():
+            # Once timed out, the group still needs killing even if its leader exits.
+            if terminate_group:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:  # Not yet in setsid().
@@ -259,11 +267,14 @@ def _route(payload: Payload, settings: DispatchConfig, handlers: Sequence[Handle
 
 
 def dispatch(event: str, raw: bytes, config: dict | DispatchConfig,
-             handlers: Sequence[Handler] | None = None) -> str:
+             handlers: Sequence[Handler] | None = None, *, started_ns: int | None = None) -> str:
     """Route a host event using a parsed config or a raw version-1 envelope."""
     try:
+        if started_ns is None:
+            started_ns = time.monotonic_ns()
         payload = Payload.parse(raw, event)
-        deadline = Deadline(TIMEOUT_SEC[payload.event] * 1000)
+        elapsed_ms = (time.monotonic_ns() - started_ns + 999_999) // 1_000_000
+        deadline = Deadline(TIMEOUT_SEC[payload.event] * 1000 - elapsed_ms - EXIT_RESERVE_MS)
         if isinstance(config, dict):
             try:
                 config = _settings(config)
@@ -274,9 +285,12 @@ def dispatch(event: str, raw: bytes, config: dict | DispatchConfig,
         return "{}"
 
 
-def main() -> str:
+def main(started_ns: int | None = None) -> str:
+    if started_ns is None:
+        started_ns = time.monotonic_ns()
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--event", required=True)
     parser.add_argument("--config", type=Path)
     args = parser.parse_args()
-    return dispatch(args.event, sys.stdin.buffer.read(MAX_INPUT + 1), load_config(args.config))
+    return dispatch(args.event, sys.stdin.buffer.read(MAX_INPUT + 1), load_config(args.config),
+                    started_ns=started_ns)
