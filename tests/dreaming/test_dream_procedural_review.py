@@ -147,6 +147,38 @@ def test_replace_requires_a_distinct_enrolled_target_and_never_replaces(palace):
     assert next(e for e in old.events if e.event_id == result.event_id).payload.replacement_rule_id == other.rule_id
 
 
+@pytest.mark.parametrize("change", ["target_source", "target_history"])
+def test_pending_replacement_requires_current_target_support_and_history(palace, tmp_path, change):
+    item, = harvest(palace)
+    target = definition(statement="Use a narrow reproducer.")
+    refs = source_refs()
+    text = refs[0]["quote"] + " A narrower test worked."
+    refs[0] = evidence("other-source", refs[0]["session_id"], text)
+    palace.collection.rows["other-source"] = {"id": "other-source", "text": text,
+                                              "metadata": {"wing": "w", "room": "diary"}}
+    other = parse_event(event_data(number=7, rule=target, origin_drawer_ids=[], evidence=refs))
+    append_event(palace, "w", other, session_store=str(tmp_path / "original-sessions.db"),
+                 clock=lambda: palace.at)
+    original = palace.call
+
+    def interleave(tool, args):
+        if tool == "mempalace_search":
+            palace.call = original
+            if change == "target_source":
+                palace.collection.rows["other-source"]["text"] += " edited"
+            else:
+                adverse = event_data("outcome", 8, at=LATER, rule=target, observed_at=stamp(),
+                                     outcome="harmful", source_session_id=refs[0]["session_id"],
+                                     evidence=[refs[0]])
+                append_event(palace, "w", parse_event(adverse), clock=lambda: palace.at)
+        return original(tool, args)
+
+    palace.call = interleave
+    with pytest.raises(ValueError):
+        adopt(palace, decide(item, "replace", replacement_rule_id=other.rule_id))
+    assert not any(e.event_kind == "dream_proposal" for e in read_events(palace, "w"))
+
+
 def test_human_retirement_no_longer_surveyed(palace):
     head, = rule(palace).review_heads
     terminal = review_event(8, verdict="retire", parent_review_ids=[head])
@@ -204,19 +236,38 @@ def test_only_new_original_contrasts_are_context_not_support(palace):
         adopt(palace, decide(item))
 
 
-def test_only_referenced_invalidated_kg_fact_triggers(palace):
+@pytest.mark.parametrize("valid_to, boundary", [
+    ("2026-09-24", NOW + timedelta(days=2) - timedelta(seconds=1)),
+    ("2026-09-24T12:00:00Z", NOW + timedelta(days=1, hours=12)),
+])
+def test_only_referenced_invalidated_kg_fact_triggers(palace, valid_to, boundary):
     fact = {"subject": "parser", "predicate": "uses", "object": "v1"}
     palace.collection.rows["source"]["metadata"]["kg_refs"] = [fact]
-    palace.facts = [dict(fact, object="v2", valid_to="2026-09-24"), dict(fact, valid_to=None)]
-    at = NOW + timedelta(days=1)
+    palace.facts = [dict(fact, object="v2", valid_to=valid_to), dict(fact, valid_to=None)]
+    at = boundary + timedelta(seconds=1)
     assert harvest(palace, at) == []
-    palace.facts[-1]["valid_to"] = "2026-09-24"
+    palace.facts[-1]["valid_to"] = valid_to
+    for instant in (NOW, boundary):
+        assert palace.server._fact_interval_bucket(palace.facts[-1], stamp(instant)) == "active"
+        assert harvest(palace, instant) == []
+    assert palace.server._fact_interval_bucket(palace.facts[-1], stamp(at)) == "historical"
     item, = harvest(palace, at)
     assert item["reasons"] == ["kg_ended"]
     assert item["ended_facts"] == [palace.facts[-1]]
     palace.at = at
     adopt(palace, decide(item))
     assert harvest(palace, at) == []
+
+
+def test_fact_expires_between_harvest_and_adoption(palace):
+    fact = {"subject": "parser", "predicate": "uses", "object": "v1"}
+    palace.collection.rows["source"]["metadata"]["kg_refs"] = [fact]
+    palace.facts = [dict(fact, valid_to=stamp(LATER))]
+    item, = harvest(palace)
+    palace.at = LATER + timedelta(seconds=1)
+    with pytest.raises(ValueError):
+        adopt(palace, decide(item))
+    assert not any(tool == "mempalace_add_drawer" for tool, _ in palace.calls)
 
 
 def test_hash_drift_is_reviewable_but_cannot_refresh_confidence(palace):
@@ -278,19 +329,26 @@ def test_recheck_history_after_evidence_reads(palace):
     assert rule(palace).latest_dream_verdict is None
 
 
-def test_holds_rechecks_sources_after_contrast_search(palace):
+@pytest.mark.parametrize("action", ["holds", "weakened", "needs_review", "retire", "maturity", "replace"])
+def test_rechecks_cited_sources_after_contrast_search(palace, action):
     item, = harvest(palace)
+    changes = {}
+    if action == "replace":
+        other = parse_event(event_data(number=7, rule=definition(statement="Use a narrow reproducer."),
+                                       origin_drawer_ids=[], evidence=source_refs()))
+        append_event(palace, "w", other, clock=lambda: palace.at)
+        changes["replacement_rule_id"] = other.rule_id
     original = palace.call
 
     def interleave(tool, args):
         if tool == "mempalace_search":
-            palace.collection.rows["source"]["text"] += " updated"
+            palace.collection.rows["source-1"]["text"] += " updated"
         return original(tool, args)
 
     palace.call = interleave
     with pytest.raises(ValueError):
-        adopt(palace, decide(item))
-    assert rule(palace).latest_dream_verdict is None
+        adopt(palace, decide(item, action, evidence_refs=["source", "source-1"], **changes))
+    assert not any(e.event_kind.startswith("dream_") for e in read_events(palace, "w"))
 
 
 def test_tampered_evidence_does_not_reach_append(palace):
