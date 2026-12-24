@@ -241,15 +241,14 @@ class ProjectionTests(unittest.TestCase):
         self.assertTrue(all("replacement_cycle" in r.suppression_reasons
                             for r in self.project(events).rules))
 
-    def test_harm_does_not_disappear_with_decay_and_review_stales_at_90_days(self):
+    def test_neither_harm_nor_approval_expires_with_age(self):
         approval = parsed("review", 2)
         harmful = parsed("outcome", 3, outcome="harmful")
         self.assertIn("unresolved_harm", self.state(approval, harmful).suppression_reasons)
         self.assertIn("unresolved_harm", self.state(approval, harmful,
                       at=NOW + timedelta(days=90000)).suppression_reasons)
         self.assertTrue(self.state(approval, at=NOW + timedelta(days=90, microseconds=-1)).eligible)
-        self.assertIn("stale_validation",
-                      self.state(approval, at=NOW + timedelta(days=90)).suppression_reasons)
+        self.assertTrue(self.state(approval, at=NOW + timedelta(days=90)).eligible)
 
     def test_reviewed_disposition_recomputes_from_retained_original_anchors(self):
         helpful = parsed("outcome", 3, at=NOW - timedelta(days=90))

@@ -34,7 +34,7 @@ def encode(value):
 
 def packet():
     return {
-        "policy_version": "procedural-v1", "as_of": "2026-09-26T20:00:00Z",
+        "policy_version": "procedural-v2", "as_of": "2026-09-26T20:00:00Z",
         "repository": "owner/repo", "status": "ok", "item_count": 1,
         "omitted_count": 0, "rules": [{
             "rule_id": "proc:" + "a" * 64, "rule_type": "rule", "statement": "Keep original evidence.",

@@ -474,8 +474,6 @@ def preflight_event(event, *, projection, evidence_reader: EvidenceReader,
         packet = payload.validation_packet
         if packet.repository != repository:
             raise ValueError("review repository mismatch")
-        if (as_of - packet.validated_at).total_seconds() >= Policy().stale_days * 86400:
-            raise ValueError("stale validation packet")
         if not valid_support_contrast(packet.queries, definition.statement) or len(packet.evidence) > 20:
             raise ValueError("invalid bounded support/contrast packet")
         for prior in state.events:

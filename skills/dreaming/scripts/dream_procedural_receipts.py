@@ -48,7 +48,7 @@ def receipt_id(value, record_type=None):
     return value
 
 
-def _shape(record, now):
+def _shape(record, now, *, archived=False):
     _object(record, FIELDS, "receipt")
     _require(type(record["schema_version"]) is int and record["schema_version"] == 1,
              "invalid receipt schema_version")
@@ -66,7 +66,7 @@ def _shape(record, now):
     if record["record_type"] == "delivery":
         _object(payload, {"packet", "acknowledgment"}, "delivery payload")
         _require(payload["acknowledgment"] == "read_full_packet", "invalid acknowledgment")
-        packet = validate_packet(payload["packet"], now)
+        packet = validate_packet(payload["packet"], now, archived=archived)
         _require(record["receipt_id"] == "delivery:" + packet["request_id"],
                  "delivery ID does not match packet request")
         _require(record["context_digest"] == packet["context_digest"], "receipt context digest mismatch")
@@ -112,14 +112,14 @@ def record_data(record, wing, *, native_metadata=None):
     return body, metadata
 
 
-def validate_receipt(record, now, *, parent=None, wing=None):
-    _shape(record, now)
+def validate_receipt(record, now, *, parent=None, wing=None, archived=False):
+    _shape(record, now, archived=archived)
     if record["record_type"] == "delivery":
         context = record["payload"]["packet"]["context"]
     else:
         _require(parent is not None and parent.get("record_type") == "delivery",
                  "application delivery parent is missing")
-        validate_receipt(parent, now)
+        validate_receipt(parent, now, archived=archived)
         payload = record["payload"]
         _require(parent["receipt_id"] == payload["delivery_receipt_id"], "application parent mismatch")
         _require(parent["context_digest"] == record["context_digest"], "application context mismatch")
@@ -166,7 +166,7 @@ def _read_receipts(palace, wing, now, with_count=False):
         if trailer in payload:
             payload = payload[:payload.rfind(trailer)]
         record = strict_json(payload)
-        _shape(record, now)
+        _shape(record, now, archived=True)
         body, expected = record_data(record, wing, native_metadata=metadata)
         _require(all(type(metadata.get(k)) is type(v) and metadata[k] == v
                      for k, v in expected.items()) and metadata.get("added_by") == AUTHOR,
@@ -178,7 +178,7 @@ def _read_receipts(palace, wing, now, with_count=False):
         records[record["receipt_id"]] = record
     for record in records.values():
         parent = records.get(record["payload"].get("delivery_receipt_id"))
-        validate_receipt(record, now, parent=parent, wing=wing)
+        validate_receipt(record, now, parent=parent, wing=wing, archived=True)
     return (records, len(groups)) if with_count else records
 
 
@@ -213,10 +213,11 @@ def append_receipt(palace, wing, record, *, permissions, writer_factory=None, cl
     Post-effect failures are unknown, never permission to invent a replacement ID.
     """
     wing, record = _wing(wing), deepcopy(record)
-    _shape(record, clock())
+    _shape(record, clock(), archived=True)
     records = read_receipts(palace, wing, now=clock())
     if _prior(records, record):
         return _result("already_exists", record)
+    _shape(record, clock())
     store = store_for(palace, writer_factory() if writer_factory else None)
     records, count = _read_receipts(store, wing, clock(), True)
     if _prior(records, record):

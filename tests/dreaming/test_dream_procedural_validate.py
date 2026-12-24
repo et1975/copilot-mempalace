@@ -270,14 +270,16 @@ class GroundingTests(GroundedFixture):
             self.preflight(parse_event(event_data(origin_drawer_ids=[],
                                                   evidence=[self.refs[0], ref, self.refs[1]])))
 
-    def test_review_requires_all_packet_dispositions_three_supports_and_fresh_packet(self):
+    def test_review_requires_all_packet_dispositions_three_supports_regardless_of_age(self):
         self.assertEqual(self.preflight(self.review(), self.proposal()).independent_sessions, 3)
         for changes in ({"dispositions": []},
                         {"dispositions": event_to_data(self.review())["payload"]["dispositions"][:2]}):
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "disposition"):
                 self.preflight(self.review(**changes), self.proposal())
-        with self.assertRaisesRegex(ValueError, "stale"):
-            self.preflight(self.review(), self.proposal(), at=NOW + timedelta(days=90))
+        later = NOW + timedelta(days=91)
+        self.assertEqual(self.preflight(self.review(), self.proposal(), at=later).independent_sessions, 3)
+        with self.assertRaisesRegex(ValueError, "disposition"):
+            self.preflight(self.review(dispositions=[]), self.proposal(), at=later)
 
     def test_outcome_requires_original_timestamp_scope_and_rule_specific_attribution(self):
         ref = self.refs[0]

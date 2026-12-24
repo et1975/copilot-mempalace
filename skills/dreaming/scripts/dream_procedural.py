@@ -136,17 +136,26 @@ class ProceduralEvent:
     payload: ProposalPayload | ReviewPayload | OutcomePayload | DreamVerdictPayload | DreamProposalPayload
     digest: str
     drawer_id: str | None = None
+    filed_at: datetime | None = field(default=None, compare=False)
+    authored_at_source: str = field(default="unknown", compare=False)
+
+    def same_drawer_snapshot(self, other: ProceduralEvent) -> bool:
+        return (self == other and self.filed_at == other.filed_at
+                and self.authored_at_source == other.authored_at_source)
 
 
-POLICY_V2_VERSION = "procedural-v2"
+def policy_version(number: int) -> str:
+    return f"procedural-v{number}"
+
+
+POLICY_V2_VERSION = policy_version(2)
 
 
 @dataclass(frozen=True)
 class Policy:
-    version: str = "procedural-v1"
+    version: str = POLICY_V2_VERSION
     half_life_days: float = 90
     harmful_multiplier: float = 4
-    stale_days: float = 90
     established_helpful: float = 3
     established_sessions: int = 3
     proven_helpful: float = 10
@@ -161,7 +170,9 @@ class Policy:
     outcome_half_life_days: int = 90
 
     def __post_init__(self):
-        for name in ("half_life_days", "harmful_multiplier", "stale_days",
+        if self.version != POLICY_V2_VERSION:
+            raise ValueError("unsupported procedural policy")
+        for name in ("half_life_days", "harmful_multiplier",
                      "established_helpful", "proven_helpful"):
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
@@ -183,6 +194,13 @@ class Policy:
                     or type(threshold) not in (int, float) or not 0 <= threshold <= 1):
                 raise ValueError("invalid policy min_similarity")
         object.__setattr__(self, "min_similarity", MappingProxyType(thresholds))
+
+
+def load_policy(packet: Mapping) -> Policy:
+    """Only the version is transported; packets cannot override local thresholds."""
+    if not isinstance(packet, Mapping) or packet.get("policy_version") != POLICY_V2_VERSION:
+        raise ValueError("unsupported procedural policy")
+    return Policy()
 
 
 @dataclass(frozen=True)
@@ -389,7 +407,9 @@ def _data(value: Any) -> Any:
     if is_dataclass(value) and not isinstance(value, type):
         result = {f.name: _data(getattr(value, f.name)) for f in fields(value)}
         if isinstance(value, ProceduralEvent):
-            del result["drawer_id"]  # Storage locator, never part of the signed envelope.
+            # Neither the locator nor the storage clocks belong to the signed envelope.
+            for name in ("drawer_id", "filed_at", "authored_at_source"):
+                del result[name]
         if isinstance(value, ReviewPayload) and value.approval_ref is None:
             del result["approval_ref"]  # Preserve canonical v1 reviews and their digests.
         return result
@@ -418,13 +438,14 @@ def _replacement(action: str, target: Any) -> str | None:
     return None
 
 
-def parse_event(data: dict, *, drawer_id: str | None = None) -> ProceduralEvent:
+def parse_event(data: dict, *, drawer_id: str | None = None, filed_at: datetime | None = None,
+                authored_at_source: str = "unknown") -> ProceduralEvent:
     """Strict versioned parser; digest covers the canonical normalized envelope.
 
     Kind payload field names are the corresponding frozen dataclass fields.
     Evidence uses source_id=session_id for session_turn, with turn_index/field.
     Quotes are kept byte-for-byte; only normative identity text is normalized.
-    The store supplies the actual drawer_id separately, never from the payload.
+    The store supplies the actual drawer_id and date metadata separately.
     """
     d = _object(data, {"schema_version", "event_id", "rule_id", "event_kind", "recorded_at",
                        "actor_kind", "session_id", "payload", "digest"})
@@ -523,7 +544,8 @@ def parse_event(data: dict, *, drawer_id: str | None = None) -> ProceduralEvent:
     if drawer_id is not None and _text(drawer_id, "drawer_id") != drawer_id:
         raise ValueError("noncanonical drawer_id")
     event = ProceduralEvent(version, _uuid(d["event_id"]), rule_id, kind, at, actor,
-                            _text(d["session_id"], "session_id"), payload, d["digest"], drawer_id)
+                            _text(d["session_id"], "session_id"), payload, d["digest"], drawer_id,
+                            utc_datetime(filed_at) if filed_at is not None else None, authored_at_source)
     # Re-encoding must be stable; otherwise a retry could change its digest.
     canonical = event_to_data(event)
     if canonical != d:
@@ -541,6 +563,76 @@ def event_evidence(event: ProceduralEvent) -> tuple[EvidenceReference, ...]:
     return payload.evidence
 
 
+def violates_filing_time(event: ProceduralEvent, *, policy: Policy) -> bool:
+    """Storage chronology is independent of the clock used to replay an exact retry."""
+    if event.filed_at is None:
+        return False
+    if isinstance(event.payload, ReviewPayload):
+        skew = event.payload.validation_packet.validated_at - event.filed_at
+        return skew.total_seconds() > policy.future_skew_s
+    return isinstance(event.payload, OutcomePayload) and event.payload.observed_at > event.filed_at
+
+
+def _future_event(event: ProceduralEvent, as_of: datetime, policy: Policy) -> bool:
+    return event.recorded_at > as_of or violates_filing_time(event, policy=policy)
+
+
+def _validation_time(review: ProceduralEvent) -> datetime:
+    validated = review.payload.validation_packet.validated_at
+    return min(validated, review.filed_at) if review.filed_at is not None else validated
+
+
+def last_reviewed_at(rule: RuleProjection, *, as_of: datetime) -> datetime | None:
+    """Confidence clock only. A dream observation never confers approval."""
+    dates = []
+    for event in rule.events:
+        if event.recorded_at > as_of:
+            continue
+        if (isinstance(event.payload, ReviewPayload) and event.actor_kind == "human"
+                and event.payload.verdict == "approve"):
+            dates.append(_validation_time(event))
+        elif (isinstance(event.payload, DreamVerdictPayload) and event.payload.verdict == "holds"
+              and event.filed_at is not None and event.filed_at <= as_of):
+            dates.append(event.filed_at)
+    return max(dates, default=None)
+
+
+@dataclass(frozen=True)
+class Confidence:
+    band: Literal["high", "medium", "low"]
+    reasons: list[str]
+
+
+def confidence_band(rule: RuleProjection, *, as_of: datetime, policy: Policy) -> Confidence:
+    """Grade a projection at its assessment time, independently of eligibility."""
+    as_of = utc_datetime(as_of)
+    last = last_reviewed_at(rule, as_of=as_of)
+    low, caps = [], []
+    if last is None:
+        low.append("never reviewed")
+    elif as_of - last > timedelta(days=policy.band_low_days):
+        low.append(f"review older than {policy.band_low_days} days")
+    elif as_of - last > timedelta(days=policy.band_high_days):
+        caps.append(f"review older than {policy.band_high_days} days")
+    if rule.confidence_cap == "low":
+        low.append(rule.latest_dream_verdict)
+    # Use the same session winners and original decay anchors as maturity.
+    recent = math.fsum(
+        term.weight if term.outcome == "helpful" else -policy.harmful_multiplier * term.weight
+        for term in rule.score.terms if as_of - term.observed_at <= timedelta(days=30))
+    if recent < 0:
+        low.append("net-negative recent outcomes")
+    if rule.maturity == "candidate":
+        caps.append("candidate")
+    if not rule.eligible:
+        caps.extend(rule.suppression_reasons)
+    if any(e.filed_at is None or e.authored_at_source == "unknown" for e in rule.events):
+        caps.append("date_unverified")
+    if low or caps:
+        return Confidence("low" if low else "medium", low + caps)
+    return Confidence("high", [f"reviewed within {policy.band_high_days} days", rule.maturity])
+
+
 def score_outcomes(outcomes: Iterable[ProceduralEvent], *, as_of: datetime,
                    policy: Policy) -> ScoreBreakdown:
     as_of = utc_datetime(as_of)
@@ -552,7 +644,7 @@ def score_outcomes(outcomes: Iterable[ProceduralEvent], *, as_of: datetime,
         if event.event_id in ids and ids[event.event_id] != event.digest:
             raise ValueError("conflicting event ID")
         ids[event.event_id] = event.digest
-        if event.payload.observed_at > as_of or event.recorded_at > as_of:
+        if event.payload.observed_at > as_of or _future_event(event, as_of, policy):
             raise ValueError("future outcome")
         sessions.setdefault(event.payload.source_session_id, []).append(event)
     terms = []
@@ -681,11 +773,12 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
     for index, event in enumerate(events):
         if index >= policy.max_events:
             return Projection((), (ProjectionError("event_limit", ()),))
-        event = parse_event(event_to_data(event), drawer_id=event.drawer_id)
+        event = parse_event(event_to_data(event), drawer_id=event.drawer_id,
+                            filed_at=event.filed_at, authored_at_source=event.authored_at_source)
         if event.drawer_id is not None:
             if isinstance(event.payload, (DreamVerdictPayload, DreamProposalPayload)):
                 dream_drawers.add(event.drawer_id)
-            if drawers.setdefault(event.drawer_id, event) != event:
+            if not event.same_drawer_snapshot(drawers.setdefault(event.drawer_id, event)):
                 raise ValueError("ambiguous event drawer_id")
         copies = by_event.setdefault(event.event_id, {})
         if event.digest in copies:
@@ -718,7 +811,7 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
     # Retain future adoptions for integrity diagnostics, not for heads or terminal effects.
     reviews_by_rule = {
         rid: [e for e in group if isinstance(e.payload, ReviewPayload)
-              and (e.payload.approval_ref is None or e.recorded_at <= as_of)]
+              and (e.payload.approval_ref is None or not _future_event(e, as_of, policy))]
         for rid, group in groups.items()}
     replacement_edges = {rid: {e.payload.replacement_rule_id for e in reviews
                                 if e.payload.replacement_rule_id is not None}
@@ -728,7 +821,7 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
     states = []
     for rid, group in sorted(groups.items()):
         suppressed = reasons[rid]
-        future = [e for e in group if e.recorded_at > as_of]
+        future = [e for e in group if _future_event(e, as_of, policy)]
         if future:
             suppressed.add("future_event")
             errors.append(ProjectionError("future_event", (rid,), tuple(e.event_id for e in future)))
@@ -762,9 +855,7 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
         approved = head is not None and head.payload.verdict == "approve"
         if not approved:
             suppressed.add("unapproved")
-        validation = head.payload.validation_packet.validated_at if head else None
-        if validation is not None and (as_of - validation).total_seconds() >= policy.stale_days * 86400:
-            suppressed.add("stale_validation")
+        validation = _validation_time(head) if head else None
         dispositions, disposition_conflict = _review_dispositions(reviews, head.event_id) if head else ((), False)
         if disposition_conflict:
             suppressed.add("disposition_conflict")
@@ -792,7 +883,8 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
         harmful = [e for e in outcomes if e.payload.outcome == "harmful"]
         if any(e.event_id not in dismissed or (head and e.recorded_at > head.recorded_at) for e in harmful):
             suppressed.add("unresolved_harm")
-        eligible_outcomes = [e for e in outcomes if e.event_id not in dismissed and e.recorded_at <= as_of]
+        eligible_outcomes = [e for e in outcomes if e.event_id not in dismissed
+                             and not _future_event(e, as_of, policy)]
         score = score_outcomes(eligible_outcomes, as_of=as_of, policy=policy)
         maturity: Maturity = "candidate"
         if score.effective_score > 0:

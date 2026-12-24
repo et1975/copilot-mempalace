@@ -148,12 +148,12 @@ def consent(context, witness, now, *, receipt=False):
         _require(witness["trials"] == "allow", "trial not authorized")
 
 
-def _guidance(data, context, now):
+def _guidance(data, context, now, *, archived=False):
     return validate_guidance((canonical_json(data) + "\n").encode("utf-8"),
-                             context["repository"], mode=context["mode"], as_of=now)
+                             context["repository"], mode=context["mode"], as_of=now, archived=archived)
 
 
-def validate_packet(packet, now):
+def validate_packet(packet, now, *, archived=False):
     _object(packet, PACKET_FIELDS, "packet")
     _require(type(packet["schema_version"]) is int and packet["schema_version"] == 1,
              "invalid packet schema_version")
@@ -161,7 +161,7 @@ def validate_packet(packet, now):
              "invalid delivery packet kind/status")
     _uuid(packet["request_id"], "request_id")
     context = validate_context(packet["context"])
-    _guidance(packet["guidance"], context, now)
+    _guidance(packet["guidance"], context, now, archived=archived)
     for key in ("context", "guidance"):
         _require(packet[key + "_digest"] == hash_data(packet[key]), "packet digest mismatch")
     _bounded(packet, MAX_PACKET_BYTES, "packet", newline=True)

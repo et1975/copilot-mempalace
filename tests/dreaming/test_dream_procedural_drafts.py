@@ -80,7 +80,7 @@ class StatusTests(DraftFixture):
         self.assertEqual(result["evidence_errors"], [])
         self.assertEqual(self.collection.rows, before)
 
-    def test_health_distinguishes_uncaptured_missing_drift_and_stale_conflicts(self):
+    def test_health_distinguishes_uncaptured_missing_drift_and_conflicts_from_age(self):
         from dream_procedural_palace import record_data
         body, metadata = record_data(self.proposal())
         self.collection.add("w", "procedural", body, "dream-procedure", metadata)
@@ -93,7 +93,8 @@ class StatusTests(DraftFixture):
         self.publish(self.proposal(), self.review())
         code, health, _ = self.run_command("status", at=NOW + timedelta(days=91))
         self.assertEqual(code, 0)
-        self.assertEqual(health["suppression_counts"]["stale_validation"], 1)
+        self.assertEqual(health["suppression_counts"], {})
+        self.assertEqual(health["rule_counts"]["eligible"], 1)
         body, metadata = record_data(self.review(3))
         self.collection.add("w", "procedural", body, "dream-procedure", metadata)
         self.assertEqual(self.run_command("status")[1]["suppression_counts"]["conflicted"], 1)

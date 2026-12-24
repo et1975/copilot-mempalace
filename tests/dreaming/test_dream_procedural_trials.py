@@ -37,7 +37,7 @@ def ranked(events, *, at=NOW, repository="owner/repo", include_candidates=True):
 
 
 @pytest.mark.parametrize("state", [
-    "unapproved", "stale", "conflicted", "retired", "harmful", "acknowledged_harm",
+    "unapproved", "conflicted", "retired", "harmful", "acknowledged_harm",
     "contradicted",
 ])
 def test_candidate_switch_never_overrides_policy_suppression(state):
@@ -45,9 +45,7 @@ def test_candidate_switch_never_overrides_policy_suppression(state):
     at = NOW
     if state != "unapproved":
         events.append(parsed("review", 2))
-    if state == "stale":
-        at += timedelta(days=90)
-    elif state == "conflicted":
+    if state == "conflicted":
         events.append(parsed("review", 3))
     elif state == "retired":
         events.append(parsed("review", 3, verdict="retire",
@@ -278,11 +276,19 @@ class InstalledTrialTests(GroundedFixture):
         self.assertNotEqual(code, 0, err)
         self.assertNotEqual(result.get("status"), "usable")
 
-    def test_cli_revalidates_stale_review_and_drifted_or_missing_original(self):
+    def test_cli_revalidates_aged_review_and_drifted_or_missing_original(self):
         self.approve()
-        _, args = self.offer()
-        code, result, err = self.guidance(candidates=True, at=NOW + timedelta(days=90))
-        self.assertEqual((code, result["status"]), (0, "no_eligible_rules"), err)
+        root, args = self.offer()
+        later = NOW + timedelta(days=90)
+        code, result, err = self.guidance(candidates=True, at=later)
+        self.assertEqual((code, result["status"]), (0, "ok"), err)
+        self.assertEqual(len(result["trials"]), 1)
+        for name in ("current.json", "permissions.json", "fit.json"):
+            witness = json.loads((root / name).read_text())
+            witness["checked_at"] = stamp(later)
+            (root / name).write_text(canonical_json(witness))
+        code, result, err = self.cli("use-check", *args, at=later)
+        self.assertEqual((code, result["status"]), (0, "usable"), err)
         collection = self.server._get_collection()
         for damage in ("drifted", "missing"):
             with self.subTest(damage=damage):
@@ -294,7 +300,7 @@ class InstalledTrialTests(GroundedFixture):
                 for command, extra in (("guidance", ["--repository", "owner/repo",
                         "--task", definition()["statement"], "--include-candidates", "--max-items", "1"]),
                         ("use-check", args)):
-                    code, result, err = self.cli(command, *extra)
+                    code, result, err = self.cli(command, *extra, at=later)
                     self.assertNotEqual(code, 0, err)
                     self.assertEqual(result["kind"], "evidence_unavailable")
                     self.assertNotEqual(result.get("status"), "usable")

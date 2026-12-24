@@ -83,7 +83,7 @@ class ChronologicalReplayTests(unittest.TestCase):
         self.assertEqual({s.definition.statement for s in projection.rules},
                          {useful["statement"], misleading["statement"], scoped["statement"]})
 
-    def test_concurrent_reviewers_require_join_and_stale_evidence_stays_withheld(self):
+    def test_concurrent_reviewers_require_join_and_aged_candidate_requires_trial(self):
         events = [parsed(), parsed("review", 2),
                   *[parsed("outcome", 10 + i) for i in range(4)]]
         self.assertEqual(deliver(events, NOW + timedelta(seconds=1))[2], [events[0].rule_id])
@@ -98,9 +98,11 @@ class ChronologicalReplayTests(unittest.TestCase):
                       parent_review_ids=[events[1].event_id, events[-1].event_id])
         events.append(join)
         self.assertEqual(deliver(events, NOW + timedelta(seconds=4))[2], [events[0].rule_id])
-        projection, _, ids = deliver(events, NOW + timedelta(days=90, seconds=3), trials=True)
-        self.assertEqual(ids, [])
-        self.assertIn("stale_validation", projection.rules[0].suppression_reasons)
+        later = NOW + timedelta(days=90, seconds=3)
+        projection, _, ids = deliver(events, later, trials=True)
+        self.assertEqual(ids, [events[0].rule_id])
+        self.assertEqual(projection.rules[0].maturity, "candidate")
+        self.assertEqual(deliver(events, later)[2], [])
 
     def test_reviewed_invalid_attribution_preserves_lineage_and_original_decay_anchors(self):
         old = NOW - timedelta(days=90)

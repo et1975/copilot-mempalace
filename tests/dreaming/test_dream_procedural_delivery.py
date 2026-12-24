@@ -52,7 +52,7 @@ def test_constraint_reordering_invalidates_exact_context_identity():
         use(packet, current, permission, guidance)
 
 
-@pytest.mark.parametrize("reason", ["harm", "retired", "review_conflict", "stale"])
+@pytest.mark.parametrize("reason", ["harm", "retired", "review_conflict"])
 def test_unchanged_context_always_refreshes_policy(reason):
     packet, current, permission, guidance = case()
     called = []
@@ -414,7 +414,7 @@ class DeliveryCommandTests(GroundedFixture):
         self.assertIn(context["task"], search.call_args.kwargs["query"])
         self.assertEqual(context["constraints"], ["x" * 500])
 
-    def test_actual_harm_retirement_conflict_and_staleness_invalidate_unchanged_task(self):
+    def test_harm_retirement_conflict_and_lost_maturity_invalidate_unchanged_task(self):
         from dream_procedural import parse_event
         from dream_procedural_palace import _record_body
         from dream_procedural import event_to_data

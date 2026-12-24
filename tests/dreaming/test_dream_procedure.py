@@ -27,6 +27,8 @@ import pytest
 @pytest.mark.parametrize("length", [None, 800])
 def test_chroma_end_to_end_propose_review_guidance(tmp_path, length):
     from datetime import datetime, timezone
+    from dream_procedural import utc_datetime
+    from dream_procedural_palace import read_events
     from test_dream_procedural_palace import review_event, seed_sessions, source_refs
     from dream_metadata import canonical_json
     path = tmp_path / "palace"
@@ -53,6 +55,7 @@ def test_chroma_end_to_end_propose_review_guidance(tmp_path, length):
         creation = event_data(rule=definition(statement=statement), origin_drawer_ids=[], evidence=refs)
         rid = creation["rule_id"]
         review = event_to_data(review_event())
+        review["actor_kind"] = "human"
         packet = review["payload"]["validation_packet"]
         review["rule_id"] = packet["rule_id"] = rid
         packet["queries"][0] = statement[:250].rstrip()
@@ -77,6 +80,17 @@ def test_chroma_end_to_end_propose_review_guidance(tmp_path, length):
                 hits = packet["validation_packet"]["evidence"]
                 assert hits and {hit["source_id"] for hit in hits} <= {ref["source_id"] for ref in refs}
         Path(sessions).unlink()
+        stored = read_events(str(path), "w")
+        assert [event_to_data(e) for e in stored] == [creation, review]
+        for event in stored:
+            row = server.tool_get_drawers(drawer_ids=[event.drawer_id])["results"][0]
+            assert event.filed_at == utc_datetime(row["metadata"]["filed_at"])
+            assert event.authored_at_source == "filed_at"
+        from dream_procedural import confidence_band
+        now = datetime.now(timezone.utc)
+        rule, = project_rules(stored, as_of=now, policy=Policy()).rules
+        assert confidence_band(rule, as_of=now, policy=Policy()).band == "medium"
+        assert confidence_band(rule, as_of=now + timedelta(days=40), policy=Policy()).band == "low"
         assert cli("status", "--repository", "owner/repo")["rule_counts"]["eligible"] == 1
         tool = server.TOOLS["mempalace_search"]
         handler = tool["handler"]
@@ -480,11 +494,10 @@ class GuidanceTests(unittest.TestCase):
         self.assertEqual([r["rule_id"] for r in trials.data["trials"]], [candidate[0].rule_id])
         self.assertEqual(trials.data["trials"][0]["delivery"], "approved_candidate_trial")
 
-    def test_stale_harm_conflict_retirement_replacement_are_never_delivered(self):
+    def test_harm_conflict_retirement_replacement_are_never_delivered(self):
         base = guidance_events()
         rid = base[0].rule_id
         variants = [
-            (base, NOW + timedelta(days=90)),
             (base + [parsed("outcome", 50, outcome="harmful")], NOW),
             (base + [parsed("review", 50)], NOW),
             (base + [parsed("review", 50, verdict="retire", parent_review_ids=[base[1].event_id])], NOW),

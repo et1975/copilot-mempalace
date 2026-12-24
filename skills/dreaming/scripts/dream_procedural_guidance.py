@@ -6,11 +6,11 @@ import math
 import re
 
 from dream_metadata import strict_json
-from dream_procedural import Policy, repository_key, utc_datetime
+from dream_procedural import load_policy, policy_version, repository_key, utc_datetime
 
 
 def validate_guidance(raw: bytes, repository: str, *, mode="established",
-                      as_of: datetime | None = None) -> dict:
+                      as_of: datetime | None = None, archived=False) -> dict:
     def require(condition, message):
         if not condition:
             raise ValueError(message)
@@ -28,7 +28,7 @@ def validate_guidance(raw: bytes, repository: str, *, mode="established",
     data = strict_json(serialized)
     fields = {"policy_version", "as_of", "repository", "status", "item_count", "omitted_count",
               "rules", "anti_patterns", "trials"}
-    # Historical v1 packets predate ranking provenance. Never accept half a pair.
+    # Ranking provenance is a pair; never accept half of it.
     ranked = fields | {"ranking_strategy", "embedder_fingerprint"}
     require(isinstance(data, dict) and data.keys() in (fields, ranked), "invalid guidance fields")
     if "ranking_strategy" in data:
@@ -38,7 +38,9 @@ def validate_guidance(raw: bytes, repository: str, *, mode="established",
     require(repository_key(repository) == repository and data["repository"] == repository,
             "guidance repository scope mismatch")
     require(mode in {"established", "approved_candidate_trial"}, "invalid guidance mode")
-    require(data["policy_version"] == Policy().version, "unsupported guidance policy")
+    # Historical receipt verification checks the original bytes, never a migrated packet.
+    if not (archived and data["policy_version"] == policy_version(1)):
+        load_policy(data)
     require(isinstance(data["as_of"], str), "invalid guidance time")
     generated_at = utc_datetime(data["as_of"])
     if as_of is not None:

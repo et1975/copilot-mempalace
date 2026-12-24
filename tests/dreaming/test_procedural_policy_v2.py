@@ -1,4 +1,4 @@
-"""Policy additions must not switch the guidance wire version."""
+"""Policy v2 guidance is distinct from the durable event schema."""
 import json
 
 import pytest
@@ -7,25 +7,37 @@ from dream_procedural import Policy, to_data
 from dream_procedural_guidance import validate_guidance
 
 
-def test_v1_policy_still_accepted():
-    policy = Policy()
-    assert policy.version == "procedural-v1"
-    assert policy.stale_days == 90
-    assert {policy: "default"}[Policy()] == "default"
-    with pytest.raises(ValueError, match="stale_days"):
-        Policy(stale_days=0)
-
-    packet = {"policy_version": "procedural-v1", "as_of": "2026-09-23T00:00:00Z",
+def packet_for(version):
+    return {"policy_version": version, "as_of": "2026-09-23T00:00:00Z",
               "repository": "owner/repo", "status": "no_rules", "item_count": 0,
               "omitted_count": 0, "rules": [], "anti_patterns": [], "trials": []}
+
+
+def test_guidance_pins_v2():
+    packet = packet_for("procedural-v2")
     raw = (json.dumps(packet) + "\n").encode()
     assert validate_guidance(raw, "owner/repo") == packet
+    from dream_procedural import load_policy
+    assert load_policy(packet) == Policy()
 
 
-def test_policy_v2_version_constant():
-    from dream_procedural import POLICY_V2_VERSION
+def test_v1_packet_rejected_unsupported_policy():
+    from dream_procedural import load_policy
+    packet = packet_for("procedural-v1")
+    with pytest.raises(ValueError, match="unsupported procedural policy"):
+        load_policy(packet)
+    with pytest.raises(ValueError, match="unsupported procedural policy"):
+        validate_guidance((json.dumps(packet) + "\n").encode(), "owner/repo")
 
-    assert POLICY_V2_VERSION == "procedural-v2"
+
+def test_policy_version_is_v2():
+    assert Policy().version == "procedural-v2"
+    with pytest.raises(ValueError, match="unsupported procedural policy"):
+        Policy(version="unknown")
+
+
+def test_policy_v2_has_no_stale_days():
+    assert "stale_days" not in to_data(Policy())
 
 
 def test_policy_v2_field_defaults():

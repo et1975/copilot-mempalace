@@ -133,6 +133,37 @@ def append(path, collection, record, permission, **kwargs):
         clock=lambda: NOW, **kwargs)
 
 
+@pytest.mark.parametrize("version", [1, 3])
+def test_only_known_archived_policy_replays_without_live_use_or_publication(store, version):
+    from delivery_fixtures import digest
+    from dream_procedural_delivery import validate_packet
+
+    path, collection = store
+    delivery, application, permission = receipts()
+    packet = delivery["payload"]["packet"]
+    packet["guidance"]["policy_version"] = f"procedural-v{version}"
+    packet["guidance_digest"] = digest(packet["guidance"])
+    delivery = resign(delivery)
+    with pytest.raises(ValueError, match="unsupported procedural policy"):
+        validate_packet(packet, NOW)
+    with pytest.raises(ValueError, match="unsupported procedural policy"):
+        append(path, collection, delivery, permission)
+    assert not collection.rows
+
+    for record in (delivery, application):
+        body, meta = core().record_data(record, "w")
+        collection.add("w", core().ROOM, body, core().AUTHOR, meta)
+    if version != 1:
+        with pytest.raises(ValueError, match="unsupported procedural policy"):
+            core().read_receipts(path, "w", now=NOW)
+        return
+    before = deepcopy(collection.rows)
+    assert core().read_receipts(path, "w", now=NOW) == {
+        delivery["receipt_id"]: delivery, application["receipt_id"]: application}
+    assert append(path, collection, delivery, None)["status"] == "already_exists"
+    assert collection.rows == before
+
+
 @pytest.mark.parametrize("native", [False, True])
 def test_exact_chunked_roundtrip_retry_and_conflict(store, native):
     path, collection = store

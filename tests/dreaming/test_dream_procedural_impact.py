@@ -85,7 +85,7 @@ class ImpactTests(GroundedFixture):
         self.assertEqual(summarize_impact(self.projection(), {delivery["receipt_id"]: delivery},
                          repository="another/repo", as_of=NOW), [])
 
-    def test_held_retired_and_stale_rules_are_reported_not_filtered_as_guidance(self):
+    def test_held_retired_and_aged_rules_are_reported_with_current_eligibility(self):
         from dream_procedural import Policy, project_rules
         from dream_procedural_impact import summarize_impact
         for verdict in ("hold", "retire", "approve"):
@@ -93,8 +93,8 @@ class ImpactTests(GroundedFixture):
             projection = project_rules([self.proposal(), self.review(verdict=verdict)],
                                        as_of=at, policy=Policy())
             rule, = summarize_impact(projection, {}, repository="owner/repo", as_of=at)
-            self.assertFalse(rule["current_rule"]["eligible"])
-            self.assertTrue(rule["current_rule"]["suppression_reasons"])
+            self.assertEqual(rule["current_rule"]["eligible"], verdict == "approve")
+            self.assertEqual(bool(rule["current_rule"]["suppression_reasons"]), verdict != "approve")
             self.assertEqual(rule["reading"]["occurrence_count"], 0)
 
     def test_supported_report_revalidates_sources_and_does_not_read_host_store(self):

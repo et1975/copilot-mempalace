@@ -20,7 +20,7 @@ from dream_metadata import canonical_json, is_procedural_record
 from dream_procedural_store import event_history, HubStore, original_drawer, store_for, StorageIntegrity
 from dream_procedural import (ProceduralEvent, Projection, Policy, ProposalPayload, ReviewPayload, RuleProjection,
                               DreamVerdictPayload, OutcomePayload, event_evidence, event_to_data, parse_event, project_rules,
-                              repository_key, to_data, utc_datetime)
+                              repository_key, to_data, utc_datetime, violates_filing_time)
 
 RECORD_HEADER = (
     "Procedural memory record; not an active instruction. Resolve current status with guidance/explain."
@@ -439,6 +439,12 @@ def _scope_check(event: ProceduralEvent, existing: list[ProceduralEvent]) -> Non
         raise ValueError("review repository scope mismatch")
 
 
+def _check_committed_time(events: Iterable[ProceduralEvent], event_id: str) -> None:
+    # Filing time is only observable after publication. Retain the event for diagnosis.
+    if any(e.event_id == event_id and violates_filing_time(e, policy=Policy()) for e in events):
+        raise StorageIntegrity(f"future_event in committed history: {event_id}")
+
+
 def append_event(palace: str | HubStore, wing: str, event: ProceduralEvent, *,
                  writer=None,
                  session_store: str | None = None,
@@ -462,6 +468,7 @@ def append_event(palace: str | HubStore, wing: str, event: ProceduralEvent, *,
     if prior:
         if any(e.digest != event.digest for e in prior):
             raise ValueError("event ID already has a different digest")
+        _check_committed_time(prior, event.event_id)
         keys = {e.drawer_id for e in prior}
         return AppendResult("already_exists", event.event_id,
                             tuple(pid for d in drawers if d.id in keys for pid in d.member_ids), projection)
@@ -489,5 +496,6 @@ def append_event(palace: str | HubStore, wing: str, event: ProceduralEvent, *,
             or not any(e.digest == event.digest and e.drawer_id == result.drawer_id for e in after.retained)):
         raise RuntimeError("procedural append readback failed; retry the same event artifact")
     projection = project_rules(after.events, as_of=as_of, policy=Policy())
+    _check_committed_time(after.retained, event.event_id)
     return AppendResult("appended" if result.created else "already_exists", event.event_id,
                         committed[0].member_ids, projection, warnings)

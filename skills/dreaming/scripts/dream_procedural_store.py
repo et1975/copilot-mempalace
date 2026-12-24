@@ -1,7 +1,8 @@
 """Read and append complete logical drawers through a MemPalace hub only."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from functools import partial
 import json
 import os
@@ -151,6 +152,17 @@ def _event(body, metadata, *, drawer_id=None):
     return event
 
 
+def _filing_time(value: str | None) -> datetime | None:
+    """A missing or unzoned legacy clock cannot establish a filing instant."""
+    if not isinstance(value, str):
+        return None
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return at.astimezone(timezone.utc) if at.tzinfo is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
 def _records(drawers):
     records = []
     by_id = {}
@@ -158,6 +170,8 @@ def _records(drawers):
         try:
             meta = decode_dream_metadata({"text": row.body, "metadata": row.metadata})
             event = _event(row.body, meta, drawer_id=row.id)
+            event = replace(event, filed_at=_filing_time(row.filed_at),
+                            authored_at_source=row.authored_at_source)
         except ValueError as exc:
             raise StorageIntegrity(f"invalid procedural drawer {row.id}: {exc}") from exc
         prior = by_id.setdefault(event.event_id, event)
@@ -490,8 +504,15 @@ class HubStore:
             original, chunks = _verify_group(row, parts) if "chunk_ids" in row else (None, ())
             digest = content_hash(body)
             _verify_hash(row, digest)
+            # Bulk reads return raw metadata, unlike the hub's search date projection.
+            # Mirror its disclosed fallback without treating filing as authorship.
+            source = meta.get("authored_at_source")
+            if source is None:
+                source = "authored_at" if "authored_at" in meta else "filed_at"
+                if not meta.get(source) or meta[source] == "unknown":
+                    source = "unknown"
             yield StoredDrawer(key, body, meta, meta.get("filed_at"), meta.get("authored_at"),
-                               meta.get("authored_at_source") or "unknown",
+                               source or "unknown",
                                meta.get("last_modified"), digest, original, chunks)
 
     def get(self, drawer_id: str) -> StoredDrawer:
@@ -595,7 +616,8 @@ class HubStore:
         scores = {}
         rows = list(self._fetch(list(matched)))
         for row, event in _records(self._drawers(rows)):
-            if event != expected[row.id] or row.metadata.get("added_by") != "dream-procedure":
+            if (not event.same_drawer_snapshot(expected[row.id])
+                    or row.metadata.get("added_by") != "dream-procedure"):
                 raise StorageIntegrity("search event changed")
             for hit in matched[row.id]:
                 score = hit.get("similarity")

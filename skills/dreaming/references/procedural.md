@@ -1,4 +1,4 @@
-# Opt-in procedural memory (procedural-v1)
+# Opt-in procedural memory (procedural-v2)
 
 Procedural advice is empirically reviewed guidance, not a deductive premise.
 Quote/hash checks establish provenance, not whether a conclusion follows or
@@ -300,7 +300,9 @@ Keep these guards when disabling receipt production or rolling back delivery.
 
 ### Task-bound delivery and cooperative use checks
 
-`guidance` retains its existing interface and v1 meaning. The additive
+`guidance` uses policy `procedural-v2`. Regenerate older packets before use.
+Existing event envelopes and historical receipts retain their original
+digests; reading an old receipt does not authorize using its packet. The
 `task-guidance` command offers complete eligible advice in a bounded packet;
 it is not acknowledgment, intention, application, helpfulness, enrollment or
 an authorization token. Ordinary recall and actual repository opt-in precede
@@ -452,7 +454,7 @@ Selected IDs must occur in both the packet and fresh result. Return
 `status=usable`, fresh full `items`, and `checked_at`; act on that text, not
 cached items/scores. Use-check responses carry `kind=procedural_use_check` and
 `authority=agent_reported`; successful mechanical checks do not verify semantic
-applicability. Harm, retirement, conflicting reviews, staleness or healthy
+applicability. Harm, retirement, conflicting reviews, lost maturity or healthy
 nonselection returns exit 0, `status=withheld`, no usable items.
 Missing/corrupt/drifted sources, unavailable models and storage failures remain
 nonzero errors, never a healthy empty result. Invalid contexts/witnesses are
@@ -559,7 +561,7 @@ record copies do not increase original-source counts or support. Errors retain
 source/event IDs and distinguish uncaptured or missing-session legacy evidence
 from missing original drawers, drift and corrupt captures. Storage envelopes
 that cannot be trusted return an error/nonzero exit, not partial healthy counts.
-Conflicts/stale reviews remain visible in suppression counts. Capacity uses the
+Conflicts remain visible in suppression counts. Capacity uses the
 same per-record limit and aggregate warning headroom as explicit capture.
 
 Health uses no embedding, host-session lookup, writer, capture, migration,
@@ -591,7 +593,7 @@ than return partial counts.
 On the supported SQLite-exact backend, `validated_history:"available"` uses the
 existing event projection, published-source validation and receipt readers.
 `rules` lists current definitions, maturity, eligibility and suppression reasons,
-including held/stale/retired rules and receipt-only rule IDs whose current
+including held, older or retired rules and receipt-only rule IDs whose current
 definition is unavailable. Reading lists delivery receipt IDs and occurrence
 counts: these receipts acknowledge `read_full_packet`, not merely an offered
 pointer. Application IDs distinguish `applied` and `not_applied`; repeated action
@@ -885,8 +887,8 @@ event remains visible. Counterevidence from a `hold` or any other prior verdict
 also persists: a later approval cannot restore eligibility by omitting it or
 relabeling it without explicit acknowledgment. `replacement_rule_id` is required only for `replace`,
 must refer to an existing proposal, and cannot create a cycle. Retired/replaced
-identities cannot be revived by later/concurrent approval. Review validation
-stales after 90 days; silence does not refresh it.
+identities cannot be revived by later/concurrent approval. Validation packets
+do not expire, but admission still checks current heads and original support.
 
 ### Explicit outcomes
 
@@ -1024,11 +1026,23 @@ sessions, `H >= 3`, and positive effective score; `proven` requires at least ten
 helpful sessions, `H >= 10`, and positive effective score. Because weights decay,
 exactly three/ten older observations are slightly below their numeric boundary:
 do not round them into maturity. More independent observations can cross it.
-Neutral contributes zero. These are uncalibrated `procedural-v1` constants,
+Neutral contributes zero. These are uncalibrated `procedural-v2` constants,
 not probabilities or logical proof. Every score is projected at explicit UTC
 time, never persisted as an active/proven badge.
 
-Maturity does not imply eligibility. Unapproved, stale (90 days), conflicted,
+Confidence grades recency and consistency, not truth or maturity. Its clock is
+the latest human approval (the earlier of validation and drawer filing) or
+the filing of a dream `holds` verdict. Established or proven advice with no
+unresolved adverse evidence is high through day 7. Beyond 30 days, without
+a review or `holds`, with a latest `weakened` or `needs_review` verdict, or
+with net-negative outcomes in the past 30 days, confidence is low. Otherwise
+it is medium. Missing filing dates or unknown date provenance add
+`date_unverified` and cap confidence at medium. Validation more than five
+minutes after filing, or outcome observation after filing, is an integrity
+error. Neither retrieval nor a dream verdict earns outcome credit.
+
+Age alone never withholds advice. Maturity does not imply eligibility.
+Unapproved, conflicted,
 retired, replaced, malformed or missing-source rules are withheld. Merely
 acknowledging **valid** harmful/contradictory evidence does not authorize a
 trial: harm/conflict remains suppressed until explicitly and groundingly
@@ -1107,7 +1121,7 @@ only strictly earlier events; each task's outcome is appended afterward.
 Default useful guidance is delivered on **2/6** tasks, with **4/6** abstentions;
 an unscored evidence-only baseline retrieves the source on **6/6** tasks.
 Six duplicate retry copies add zero credit. Other scenarios cover misleading
-correlation, harm, repository drift, stale reviews, mirrored generated text,
+correlation, harm, repository drift, aging reviews, mirrored generated text,
 concurrent reviewers and reviewed attribution corrections. Assertions require
 zero unsafe-rule deliveries, feedback inflation or serialized-budget violations.
 Storage integration separately compares application state across strict
