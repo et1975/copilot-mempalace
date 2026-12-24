@@ -365,23 +365,28 @@ _maintenance = ContextVar("maintenance_protection", default=None)
 
 
 @contextmanager
-def maintenance_protection(palace, store):
-    """Bind only protection reads, for the duration of exclusive admission."""
-    token = _maintenance.set((os.path.realpath(palace), store))
+def maintenance_protection(palace, store, server, lease):
+    """Freeze complete snapshot protection only for the lease that made the copy."""
+    protected = frozenset(live_protected_drawer_ids(store))
+    if lease is None or server._MCP_WRITER_LOCK_CM is not lease:
+        raise ProtectionUnavailable("maintenance writer lease changed")
+    token = _maintenance.set((os.path.realpath(palace), server, lease, protected))
     try:
         yield
     finally:
         _maintenance.reset(token)
 
 
-def live_protected_drawer_ids(store) -> set[str]:
+def live_protected_drawer_ids(store) -> set[str] | frozenset[str]:
     """Global retention includes losing creations and physical evidence siblings."""
     try:
         store = store_for(store)
         if binding := _maintenance.get():
-            if store.palace_path != binding[0]:
+            path, server, lease, protected = binding
+            if (store.palace_path != path or server._MCP_WRITER_LOCK_CM is not lease
+                    or os.path.realpath(os.path.expanduser(server._config.palace_path)) != path):
                 raise ProtectionUnavailable("maintenance palace binding changed")
-            store = binding[1]
+            return protected
         protected, groups, events = set(), {}, {}
         with store.inventory() as inventory:
             for key, row in inventory.items():

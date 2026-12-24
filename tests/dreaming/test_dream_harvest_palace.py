@@ -17,6 +17,56 @@ import pytest
 from fake_hub import fake_hub
 
 
+def test_inspection_server_keeps_interpreter_library_path(tmp_path, monkeypatch):
+    from dream_procedural_store import inspection_store
+
+    libraries = os.pathsep.join(filter(None, (os.getenv("LD_LIBRARY_PATH"), str(tmp_path / "lib"))))
+    monkeypatch.setenv("LD_LIBRARY_PATH", libraries)
+    with mock.patch.object(subprocess, "Popen", side_effect=OSError("launch stopped")) as launch:
+        with pytest.raises(OSError, match="launch stopped"):
+            with inspection_store(tmp_path / "snapshot", "sqlite_exact", "minilm"):
+                pytest.fail("unexpected launch")
+    assert launch.call_args.kwargs["env"].get("LD_LIBRARY_PATH") == libraries
+
+
+def test_exclusive_adoption_finishes_inspection_before_mutation(tmp_path, monkeypatch):
+    from dream_lib import ProtectionUnavailable
+    from dream_procedural_palace import live_protected_drawer_ids
+    from test_dream_procedural_palace import installed_palace
+
+    path = str(tmp_path)
+    with installed_palace(path):
+        writer = dream_palace.MempalaceWriter()
+        held = writer.add_drawer("w", "procedural-drafts", "retained draft")["drawer_id"]
+        ordinary = writer.add_drawer("w", "notes", "ordinary text")["drawer_id"]
+    with installed_palace(path) as server:
+        processes = []
+        popen = subprocess.Popen
+
+        def launch(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            processes.append(child)
+            return child
+
+        monkeypatch.setattr(subprocess, "Popen", launch)
+        with dream_palace.exclusive_adoption(path):
+            child, = processes
+            # Simulate expiry of the private server's lifetime watchdog.
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+            assert held in live_protected_drawer_ids(path)
+            writer = dream_palace.MempalaceWriter()
+            writer.delete_drawer(ordinary)
+            with pytest.raises(ValueError, match="protected"):
+                writer.delete_drawer(held)
+            with mock.patch.object(server, "_MCP_WRITER_LOCK_CM", object()):
+                with pytest.raises(ProtectionUnavailable):
+                    live_protected_drawer_ids(path)
+        later = writer.add_drawer("w", "procedural-drafts", "later draft")["drawer_id"]
+        assert live_protected_drawer_ids(path) == {held, later}
+
+
 @pytest.mark.parametrize("task", ["merge", "prune"])
 @pytest.mark.parametrize("backend", ["sqlite_exact", "chroma"])
 @pytest.mark.parametrize("explicit", [False, True], ids=["original-cli", "offline"])

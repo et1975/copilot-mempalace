@@ -1998,7 +1998,8 @@ def exclusive_adoption(path):
             db = root / f"{backend}.sqlite3"
             _maintenance_files(db)
             stack.enter_context(writer.mutation("mempalace_delete_drawer"))
-            if writer._server._MCP_WRITER_LOCK_CM is None:
+            lease = writer._server._MCP_WRITER_LOCK_CM
+            if lease is None:
                 raise RuntimeError("exclusive writer ownership not established")
             home = stack.enter_context(tempfile.TemporaryDirectory(prefix=".dream-maintenance-", dir=Path.home()))
             snapshot = Path(home, "palace")
@@ -2008,8 +2009,9 @@ def exclusive_adoption(path):
                 shutil.copyfile(source, snapshot / source.name)
             if files != _maintenance_files(db):
                 raise RuntimeError("maintenance database changed during copy")
-            store = stack.enter_context(inspection_store(snapshot, backend, config.embedding_model))
-            stack.enter_context(maintenance_protection(root, store))
+            # Finish all watchdog-bound reads before the first live mutation.
+            with inspection_store(snapshot, backend, config.embedding_model) as store:
+                stack.enter_context(maintenance_protection(root, store, writer._server, lease))
             stack.callback(_adoption_writer.reset, _adoption_writer.set(writer))
         except (RuntimeError, ValueError, OSError) as exc:
             raise ProtectionUnavailable(f"exclusive maintenance unavailable: {exc}") from exc

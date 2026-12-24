@@ -341,7 +341,7 @@ def inspection_store(snapshot, backend, model):
     """
     from mempalace.hub_client import tool_result
     home = str(snapshot.parent)
-    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR") if k in os.environ}
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "LD_LIBRARY_PATH") if k in os.environ}
     env.update(HOME=home, USERPROFILE=home, TMPDIR=home, TMP=home, TEMP=home,
                MEMPALACE_BACKEND_EXPLICIT=backend, MEMPALACE_PALACE_PATH=str(snapshot),
                MEMPALACE_EMBEDDING_MODEL=model, MEMPALACE_MCP_READ_ONLY="1",
