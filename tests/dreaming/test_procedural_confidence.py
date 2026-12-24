@@ -137,6 +137,25 @@ def test_duplicate_cannot_hide_invalid_review_or_outcome_date(fake_hub, index):
         assert not result.rules[0].eligible
     with pytest.raises(StorageIntegrity, match="future_event"):
         HubStore(fake_hub).append("project", "procedural", canonical_json(event), {})
+    with pytest.raises(StorageIntegrity, match="future_event"):
+        append_event(HubStore(fake_hub), "project", parse_event(event), clock=lambda: NOW)
+
+
+@pytest.mark.parametrize("invalid_id", ["!", "z"])
+def test_unrelated_invalid_filing_blocks_new_writes_but_not_exact_retries(fake_hub, invalid_id):
+    proposal, review, *_ = history(fake_hub)
+    fake_hub.seed(invalid_id, canonical_json(review), added_by="dream-procedure",
+                  filed_at=stamp(NOW - timedelta(minutes=6)))
+    store = HubStore(fake_hub)
+    fresh = event_data("outcome", 77)
+    with pytest.raises(StorageIntegrity, match="future_event"):
+        store.append("project", "procedural", canonical_json(fresh), {})
+    with pytest.raises(ValueError, match="invalid current projection"):
+        append_event(store, "project", parse_event(fresh), clock=lambda: NOW)
+    retry = append_event(store, "project", parse_event(proposal), clock=lambda: NOW)
+    assert retry.status == "already_exists"
+    assert not store.append("project", "procedural", canonical_json(proposal), {}).created
+    assert not any(tool == "mempalace_add_drawer" for tool, _ in fake_hub.calls)
 
 
 @pytest.mark.parametrize("metadata", [{}, {"filed_at": stamp(), "authored_at_source": "unknown"}])

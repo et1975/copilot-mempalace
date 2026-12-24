@@ -207,16 +207,19 @@ def _preflight(drawers, event, expected, author):
     reviews, parents = set(), set()
     retry = None
     policy = Policy()
-    for row, prior in _records(drawers):
+    records = _records(drawers)
+    # Retries attest only the committed copies. New writes require valid history.
+    matches = [(row, prior) for row, prior in records if prior.event_id == event.event_id]
+    for row, prior in matches or records:
         if violates_filing_time(prior, policy=policy):
             raise StorageIntegrity(f"future_event in committed history: {prior.event_id}")
-        if prior.event_id == event.event_id:
+        if matches:
             if prior.digest != event.digest:
                 raise StorageIntegrity("conflicting procedural event ID")
             if row.metadata.get("added_by") != author:
                 raise StorageIntegrity("procedural event author mismatch")
             retry = fold_event_copy(retry, prior) if retry else prior
-        if prior.rule_id == event.rule_id and isinstance(prior.payload, ReviewPayload):
+        elif prior.rule_id == event.rule_id and isinstance(prior.payload, ReviewPayload):
             reviews.add(prior.event_id)
             parents.update(prior.payload.parent_review_ids)
     if retry is not None:
