@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
@@ -86,10 +87,15 @@ def run(payload: Payload, config: dict, deadline: Deadline) -> str | None:
 
     context = None
 
+    def format_pointer(_event, message: str) -> bytes:
+        # Account for the dispatcher's tag, JSON escaping and newline before committing a receipt.
+        wire = json.dumps({"additionalContext": f"[procedural] {message}"}) + "\n"
+        adapter.require(len(wire.encode()) <= 1024, "packet pointer exceeds host output budget")
+        return message.encode()
+
     def publish(raw: bytes) -> None:
         nonlocal context
-        body = parse_json(raw)
-        context = body.get("hookSpecificOutput", body)["additionalContext"]
+        context = raw.decode()
 
     try:
         if "path" in config:
@@ -117,7 +123,8 @@ def run(payload: Payload, config: dict, deadline: Deadline) -> str | None:
         if payload.event == "post_tool_failure":
             data["error"] = True
         event = adapter.normalize(_MODES[payload.event], data)
-        adapter.handle(cfg, event, runner, publish=publish, validator=validate)
+        adapter.handle(cfg, event, runner, publish=publish, validator=validate,
+                       format_pointer=format_pointer)
         return context
     except (ValueError, OSError, RecursionError) as error:
         print(f"[procedural-context] unavailable: {error}", file=sys.stderr)

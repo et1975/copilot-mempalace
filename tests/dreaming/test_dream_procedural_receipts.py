@@ -142,6 +142,9 @@ def test_only_known_archived_policy_replays_without_live_use_or_publication(stor
     delivery, application, permission = receipts()
     packet = delivery["payload"]["packet"]
     packet["guidance"]["policy_version"] = f"procedural-v{version}"
+    if version == 1:
+        del packet["guidance"]["low_confidence_omitted_count"]
+        del packet["guidance"]["rules"][0]["confidence"]
     packet["guidance_digest"] = digest(packet["guidance"])
     delivery = resign(delivery)
     artifact = tmp_path / "delivery.json"

@@ -242,6 +242,38 @@ def test_strict_guidance_independently_checks_shape_count_and_policy(bad):
         validate_guidance((canonical_json(guidance) + "\n").encode(), "owner/repo", as_of=NOW)
 
 
+@pytest.mark.parametrize("change", [
+    lambda g: g.pop("low_confidence_omitted_count", None),
+    lambda g: g.update(low_confidence_omitted_count=False),
+    lambda g: g.update(low_confidence_omitted_count=1),
+    lambda g: g["rules"][0].pop("confidence", None),
+    lambda g: g["rules"][0].update(confidence={"band": "unknown", "reasons": ["unsupported"]}),
+    lambda g: g["rules"][0].update(confidence={"band": "low", "reasons": []}),
+    lambda g: g["rules"][0].update(confidence={"band": "low", "reasons": [" "]}),
+    lambda g: g["rules"][0].update(confidence={"band": "medium", "reasons": "reason"}),
+    lambda g: g["rules"][0].update(confidence={"band": "high", "reasons": ["ok"], "extra": True}),
+])
+def test_v2_requires_complete_confidence_and_consistent_omissions(change):
+    packet, _, _, guidance = case()
+    change(guidance)
+    packet["guidance_digest"] = digest(guidance)
+    with pytest.raises(ValueError):
+        delivery().validate_packet(packet, NOW)
+
+
+@pytest.mark.parametrize("relevance", [1., .5])
+def test_v2_checks_relevance_then_confidence_order(relevance):
+    packet, _, _, guidance = case()
+    first = guidance["rules"][0]
+    first["relevance"] = relevance
+    guidance["rules"].append(dict(first, rule_id="proc:" + "b" * 64, relevance=1.,
+                                  confidence={"band": "high", "reasons": ["recent review"]}))
+    guidance["item_count"] = 2
+    packet["guidance_digest"] = digest(guidance)
+    with pytest.raises(ValueError, match="order"):
+        delivery().validate_packet(packet, NOW)
+
+
 @pytest.mark.parametrize("section", ["rules", "anti_patterns", "trials"])
 def test_rule_ids_cannot_repeat_within_or_across_guidance_sections(section):
     from dream_procedural_guidance import validate_guidance

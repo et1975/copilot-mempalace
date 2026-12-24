@@ -15,6 +15,7 @@ def packet_for(version):
 
 def test_guidance_pins_v2():
     packet = packet_for("procedural-v2")
+    packet["low_confidence_omitted_count"] = 0
     raw = (json.dumps(packet) + "\n").encode()
     assert validate_guidance(raw, "owner/repo") == packet
     from dream_procedural import load_policy

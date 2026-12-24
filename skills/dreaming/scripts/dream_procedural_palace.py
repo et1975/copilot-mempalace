@@ -17,10 +17,11 @@ from typing import Callable, Iterable, Literal
 import dream_palace
 from dream_lib import ProtectionUnavailable
 from dream_metadata import canonical_json, is_procedural_record
+from dream_procedural_guidance import MAX_GUIDANCE_BYTES, presentation_order
 from dream_procedural_store import event_history, HubStore, original_drawer, store_for, StorageIntegrity
 from dream_procedural import (ProceduralEvent, Projection, Policy, ProposalPayload, ReviewPayload, RuleProjection,
                               DreamVerdictPayload, OutcomePayload, event_evidence, event_to_data, parse_event, project_rules,
-                              repository_key, to_data, utc_datetime, violates_filing_time)
+                              confidence_band, repository_key, to_data, utc_datetime, violates_filing_time)
 
 RECORD_HEADER = (
     "Procedural memory record; not an active instruction. Resolve current status with guidance/explain."
@@ -161,15 +162,30 @@ def get_task_guidance(projection: Projection, *, task: str, repository: str, sto
     eligible = [s for s in scoped if s.eligible and
                 (s.maturity in {"established", "proven"} or include_candidates)]
     ranked = rank(eligible, task, store=store, wing=wing, policy=policy)
-    selected = list(ranked.items[:limits.max_items])
+    confidence = {state.rule_id: confidence_band(state, as_of=as_of, policy=policy)
+                  for state, _ in ranked.items}
+
+    def display_order(pair):
+        state, relevance = pair
+        return presentation_order(relevance, confidence[state.rule_id].band)
+
+    def low(pair):
+        return confidence[pair[0].rule_id].band == "low"
+
+    # Stable sorts preserve rank's score/ID tie-breakers. Put low confidence
+    # last only for budget eviction, not for display.
+    selected = sorted(ranked.items, key=lambda pair: (low(pair), display_order(pair)))[:limits.max_items]
+    low_count = sum(map(low, ranked.items))
+    max_bytes = min(limits.max_bytes or MAX_GUIDANCE_BYTES, MAX_GUIDANCE_BYTES)
 
     def bundle(items):
         data = {"policy_version": policy.version, "as_of": to_data(as_of), "repository": repository,
                 "ranking_strategy": ranked.strategy, "embedder_fingerprint": ranked.embedder_fingerprint,
                 "status": "ok" if items else ("no_rules" if not scoped else "no_eligible_rules"),
                 "item_count": len(items), "omitted_count": len(scoped) - len(items),
+                "low_confidence_omitted_count": low_count - sum(map(low, items)),
                 "rules": [], "anti_patterns": [], "trials": []}
-        for state, relevance in items:
+        for state, relevance in sorted(items, key=display_order):
             definition = state.definition
             trial = state.maturity == "candidate"
             section = "trials" if trial else ("rules" if definition.rule_type == "rule" else "anti_patterns")
@@ -179,6 +195,7 @@ def get_task_guidance(projection: Projection, *, task: str, repository: str, sto
                 "statement": definition.statement, "applies_when": definition.applies_when,
                 "exceptions": list(definition.exceptions), "maturity": state.maturity,
                 "effective_score": state.score.effective_score, "relevance": relevance,
+                "confidence": to_data(confidence[state.rule_id]),
                 "latest_validation": to_data(state.latest_validation),
                 "evidence": [{"source_kind": kind, "source_id": source} for kind, source in refs[:3]],
                 "delivery": "approved_candidate_trial" if trial else "guidance",
@@ -188,8 +205,7 @@ def get_task_guidance(projection: Projection, *, task: str, repository: str, sto
     while True:
         data = bundle(selected)
         serialized = canonical_json(data) + "\n"
-        if len(serialized) <= limits.max_chars and (
-                limits.max_bytes is None or len(serialized.encode("utf-8")) <= limits.max_bytes):
+        if len(serialized) <= limits.max_chars and len(serialized.encode("utf-8")) <= max_bytes:
             return GuidanceResult(data, serialized)
         if not selected:
             raise ValueError("requested budget cannot contain the guidance envelope")

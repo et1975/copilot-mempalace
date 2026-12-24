@@ -6,10 +6,12 @@ import pytest
 
 from dream_metadata import canonical_json
 from dream_procedural import Policy, confidence_band, event_to_data, parse_event, project_rules
-from dream_procedural_palace import append_event, read_events, revalidate_sources
+from dream_procedural_guidance import validate_guidance
+from dream_procedural_palace import (GuidanceLimits, append_event, get_task_guidance, read_events,
+                                     revalidate_sources)
 from dream_procedural_store import HubStore, StorageIntegrity, event_history
-from fake_hub import fake_hub
-from test_dream_procedural import NOW, event_data, resign, sha, stamp
+from fake_hub import FixedSearch, fake_hub
+from test_dream_procedural import NOW, definition, event_data, resign, sha, stamp
 from test_dream_procedural_palace import sanctioned_writer
 from test_dream_procedural_validate import GroundedFixture
 from test_procedural_replay import deliver
@@ -38,6 +40,80 @@ def projection(hub, policy=Policy()):
 
 def confidence(rule, policy=Policy()):
     return confidence_band(rule, as_of=NOW, policy=policy)
+
+
+def test_item_has_band_and_reasons(fake_hub):
+    history(fake_hub, age=timedelta(days=40))
+    _, packet, _ = deliver(read_events(HubStore(fake_hub), "project"), NOW)
+    data = validate_guidance(packet.serialized.encode(), "owner/repo")
+    assert data["rules"][0]["confidence"] == {
+        "band": "low", "reasons": ["review older than 30 days"]}
+    assert data["low_confidence_omitted_count"] == 0
+
+
+def advice(base, days, *, helpful=3, **fields):
+    rule = definition(**fields)
+    then = NOW - timedelta(days=days)
+    review = event_data("review", base + 1, at=then, rule=rule)
+    review["actor_kind"] = "human"
+    records = [event_data(number=base, at=then, rule=rule), resign(review)]
+    records.extend(event_data("outcome", base + n + 2, rule=rule) for n in range(helpful))
+    return [parse_event(e, filed_at=then if n < 2 else NOW, authored_at_source="filed_at")
+            for n, e in enumerate(records)]
+
+
+def presented(events, scores, **limits):
+    return get_task_guidance(project_rules(events, as_of=NOW, policy=Policy()),
+        task="Fix defect", repository="owner/repo", store=FixedSearch(scores),
+        wing="project", as_of=NOW, limits=GuidanceLimits(**limits))
+
+
+def test_item_has_band_after_relevance_before_score():
+    low = advice(1, 40, statement="First by relevance.")
+    medium = advice(20, 15, helpful=4, statement="Higher score.")
+    high = advice(40, 3, statement="Fresher.")
+    scores = {group[0].rule_id: .8 for group in (medium, high)}
+    data = presented(low + medium + high, scores).data
+    assert [r["statement"] for r in data["rules"]] == [
+        "First by relevance.", "Fresher.", "Higher score."]
+    assert [r["confidence"]["band"] for r in data["rules"]] == ["low", "high", "medium"]
+
+
+def test_budget_drops_low_first_and_counts():
+    low = advice(1, 40, statement="Top match.")
+    low += advice(10, 35, statement="Second match.", rule_type="anti_pattern")
+    high = advice(20, 2, statement="More recent.", rule_type="anti_pattern")
+    excluded = advice(30, 40, helpful=0, statement="Excluded candidate.")
+    data = presented(low + high + excluded, {high[0].rule_id: .6}, max_items=1).data
+    assert [r["statement"] for r in data["anti_patterns"]] == ["More recent."]
+    assert data["item_count"] == 1 and data["omitted_count"] == 3
+    assert data["low_confidence_omitted_count"] == 2
+
+
+@pytest.mark.parametrize("limit", ["max_chars", "max_bytes"])
+def test_conditions_never_truncated(limit):
+    exception = '保留 "all"\\exceptions' * 12
+    when = "Only on original evidence."
+    high = advice(1, 1, applies_when=when, exceptions=[exception])
+    low = advice(10, 40, statement="High relevance, old review.")
+    scores = {high[0].rule_id: .5}
+    wire = presented(high + low, scores).serialized
+    size = len(wire if limit == "max_chars" else wire.encode())
+    assert presented(high + low, scores, **{limit: size}).serialized == wire
+    result = presented(high + low, scores, **{limit: size - 1})
+    item, = validate_guidance(result.serialized.encode(), "owner/repo")["rules"]
+    assert (item["applies_when"], item["exceptions"]) == (when, [exception])
+    assert result.data["low_confidence_omitted_count"] == 1
+
+
+@pytest.mark.parametrize("limits", [{}, {"max_bytes": 12000}])
+def test_budget_drops_low_before_default_utf8_ceiling(limits):
+    high = advice(1, 1, statement="甲" * 800, applies_when="乙" * 800)
+    low = advice(10, 40, statement="丙" * 800, applies_when="丁" * 800)
+    result = presented(high + low, {high[0].rule_id: .5}, **limits)
+    assert len(result.serialized.encode()) <= 8192
+    assert [item["statement"] for item in result.data["rules"]] == ["甲" * 800]
+    assert result.data["low_confidence_omitted_count"] == 1
 
 
 @pytest.mark.parametrize("days, seconds, expected", [

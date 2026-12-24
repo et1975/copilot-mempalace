@@ -36,10 +36,11 @@ def packet():
     return {
         "policy_version": "procedural-v2", "as_of": "2026-09-26T20:00:00Z",
         "repository": "owner/repo", "status": "ok", "item_count": 1,
-        "omitted_count": 0, "rules": [{
+        "omitted_count": 0, "low_confidence_omitted_count": 0, "rules": [{
             "rule_id": "proc:" + "a" * 64, "rule_type": "rule", "statement": "Keep original evidence.",
             "applies_when": "Changing memory adapters", "exceptions": ["Not generated lineage"],
             "maturity": "established", "effective_score": 1.0, "relevance": 0.8,
+            "confidence": {"band": "low", "reasons": ["never reviewed"]},
             "latest_validation": "2026-09-26T20:00:00Z",
             "evidence": [{"source_kind": "session_turn", "source_id": "original-one"}],
             "delivery": "guidance",
@@ -178,6 +179,17 @@ class AdapterTests(unittest.TestCase):
         self.invoke("before-tool", self.event("before-tool", dialect=dialect))
         return self.invoke("after-tool", self.event("after-tool", dialect=dialect))
 
+    def test_pointer_shows_band_and_only_budget_omissions(self):
+        data = packet()
+        data.update(omitted_count=3, low_confidence_omitted_count=2)
+        data["rules"][0]["confidence"] = {"band": "medium", "reasons": ["private reason"]}
+        self.result.write_text(encode(data))
+        result = self.deliver()
+        self.assertIn("confidence: medium", result.stdout)
+        self.assertIn("2 low-confidence items omitted; run explain", result.stdout)
+        self.assertNotIn("private reason", result.stdout)
+        self.assertEqual(json.loads(self.pointer(result).read_text()), data)
+
     def test_standalone_hook_uses_separately_configured_checkout_for_delivery_and_receipt(self):
         standalone = self.root / "standalone"
         standalone.mkdir()
@@ -273,6 +285,8 @@ class AdapterTests(unittest.TestCase):
                         or output["hookSpecificOutput"]["additionalContext"])
                 self.assertIn("offered; not read, intended, applied or helpful", text)
                 self.assertIn("Read fully; use task-guidance/use-check before advised action", text)
+                self.assertIn("confidence: low", text)
+                self.assertNotIn("items omitted", text)
                 self.assertEqual(json.loads(self.pointer(result).read_text()), packet())
         self.assertEqual([args[0] for args in self.recorded_calls()],
                          ["guidance", "guidance"])
@@ -1217,6 +1231,18 @@ def test_non_git_cwd_abstains(tmp_path, worktree, monkeypatch):
 class DispatchAdapterTests(AdapterTests):
     dispatched = True
 
+    def test_pointer_shows_band_only_if_encoded_dispatch_output_fits(self):
+        # The dispatcher escapes non-ASCII paths; raw UTF-8 size alone is insufficient.
+        self.state = self.state / ("界" * 70) / ("界" * 40)
+        self.state.mkdir(parents=True, mode=0o700)
+        self.settings["state_root"] = str(self.state)
+        self.write_config()
+        result = self.deliver()
+        self.assertIn("pointer exceeds", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.invoke("stop")
+        self.assertEqual([c[0] for c in self.recorded_calls()], ["guidance"])
+
     def test_exact_configuration_wins_over_conflicting_origin(self):
         git(self.repo, "init", "--quiet")
         git(self.repo, "remote", "add", "origin", "https://github.com/Other/Repo")
@@ -1534,6 +1560,8 @@ class CoreCliTests(unittest.TestCase):
                 guidance = json.loads(path.read_text())
                 self.assertEqual(guidance["item_count"], 1)
                 self.assertEqual(guidance["rules"][0]["maturity"], "established")
+                self.assertEqual(guidance["rules"][0]["confidence"]["band"], "low")
+                self.assertIn("never reviewed", guidance["rules"][0]["confidence"]["reasons"])
                 directory = directory or path.parent
                 self.assertEqual(path.parent, directory)
                 state = json.loads((directory / "state.json").read_text())

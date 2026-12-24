@@ -111,6 +111,8 @@ def test_chroma_end_to_end_propose_review_guidance(tmp_path, length):
         assert [rule["rule_id"] for rule in result["trials"]] == [rid]
         assert result["trials"][0]["statement"] == statement
         assert result["trials"][0]["relevance"] == max(scores)
+        assert result["trials"][0]["confidence"] == {"band": "medium", "reasons": ["candidate"]}
+        assert result["low_confidence_omitted_count"] == 0
         assert result["ranking_strategy"] == "embedder"
         assert result["embedder_fingerprint"] is None
 

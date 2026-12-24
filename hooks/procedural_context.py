@@ -645,6 +645,7 @@ def claim_draft(config: Config, store: State, snapshot: dict, validator: Validat
 
 def handle(config: Config, event: Event, runner: Runner = run_child, *,
            validator: Validator = validate_guidance,
+           format_pointer: Callable[[Event, str], bytes] = context_output,
            publish: Callable[[bytes], None] | None = None) -> bytes:
     store = State(config, event)
     snapshot = None
@@ -715,8 +716,14 @@ def handle(config: Config, event: Event, runner: Runner = run_child, *,
         raw = runner(argv, config.scope.root, MAX_PACKET)
         data = validator(raw, config.scope.repository, config.procedure)
         name = f"guidance-{snapshot['attempt']}.json"
-        output = context_output(
-            event, f"[procedural-context] {data['status']}; offered; not read, intended, applied or helpful. "
+        items = data["rules"] + data["anti_patterns"]
+        bands = ", ".join(item["confidence"]["band"] for item in items)
+        summary = f"confidence: {bands}; " if bands else ""
+        omitted = data["low_confidence_omitted_count"]
+        if omitted:
+            summary += f"{omitted} low-confidence items omitted; run explain. "
+        output = format_pointer(
+            event, f"[procedural-context] {data['status']}; {summary}offered; not read, intended, applied or helpful. "
             f"Read fully; use task-guidance/use-check before advised action. Complete packet: {store.path / name}")
         with store.locked(publish) as value:
             if value["disabled"] or any(value[key] != snapshot[key] for key in (
@@ -724,7 +731,7 @@ def handle(config: Config, event: Event, runner: Runner = run_child, *,
                 print("[procedural-context] unavailable: generation changed during guidance", file=sys.stderr)
                 return b""
             store.write(name, raw)
-            rule_ids = [item["rule_id"] for item in data["rules"] + data["anti_patterns"]]
+            rule_ids = [item["rule_id"] for item in items]
             value["receipt"] = {
                 "schema_version": 1, "repository": config.scope.repository,
                 "session_id": event.session_id, "generation": snapshot["generation"],
