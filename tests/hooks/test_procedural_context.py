@@ -186,8 +186,12 @@ class AdapterTests(unittest.TestCase):
         self.result.write_text(encode(data))
         result = self.deliver()
         self.assertIn("confidence: medium", result.stdout)
-        self.assertIn("2 low-confidence items omitted; run explain", result.stdout)
+        self.assertIn("2 low-confidence items omitted; run explain --rule-id ID", result.stdout)
+        self.assertIn("impact --repository REPO", result.stdout)
+        self.assertIn("rules[].rule_id", result.stdout)
+        self.assertIn("--palace P --wing W", result.stdout)
         self.assertNotIn("private reason", result.stdout)
+        self.assertNotIn(data["rules"][0]["statement"], result.stdout)
         self.assertEqual(json.loads(self.pointer(result).read_text()), data)
 
     def test_standalone_hook_uses_separately_configured_checkout_for_delivery_and_receipt(self):

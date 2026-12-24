@@ -721,7 +721,9 @@ def handle(config: Config, event: Event, runner: Runner = run_child, *,
         summary = f"confidence: {bands}; " if bands else ""
         omitted = data["low_confidence_omitted_count"]
         if omitted:
-            summary += f"{omitted} low-confidence items omitted; run explain. "
+            summary += (f"{omitted} low-confidence items omitted; run explain --rule-id ID. "
+                        "Find scoped IDs via impact --repository REPO (rules[].rule_id). "
+                        "Use dream_procedure.py with the same --palace P --wing W for both. ")
         output = format_pointer(
             event, f"[procedural-context] {data['status']}; {summary}offered; not read, intended, applied or helpful. "
             f"Read fully; use task-guidance/use-check before advised action. Complete packet: {store.path / name}")

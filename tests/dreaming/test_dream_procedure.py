@@ -115,6 +115,13 @@ def test_chroma_end_to_end_propose_review_guidance(tmp_path, length):
         assert result["low_confidence_omitted_count"] == 0
         assert result["ranking_strategy"] == "embedder"
         assert result["embedder_fingerprint"] is None
+        withheld = cli("guidance", "--repository", "owner/repo", "--include-candidates",
+                       "--task", statement, "--max-chars", "512")
+        assert withheld["item_count"] == 0 and withheld["omitted_count"] == 1
+        assert rid not in canonical_json(withheld)
+        assert cli("impact", "--repository", "owner/other")["rules"] == []
+        scoped, = cli("impact", "--repository", "owner/repo")["rules"]
+        assert cli("explain", "--rule-id", scoped["rule_id"])["rule"]["rule_id"] == rid
 
 
 class CommandTests(GroundedFixture):
