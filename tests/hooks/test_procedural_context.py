@@ -71,7 +71,7 @@ class AdapterTests(unittest.TestCase):
         self.result = self.root / "backend-result.json"
         self.result.write_text(encode(packet()), encoding="utf-8")
         self.calls = self.root / "calls.jsonl"
-        # The child double implements only the pinned read/draft seam, never core writes.
+        # The child double records the read/draft seam without an actual hub.
         self.backend.write_text(
             "import json, pathlib, sys\n"
             "base = pathlib.Path(__file__).parent\n"
@@ -81,15 +81,8 @@ class AdapterTests(unittest.TestCase):
             "if args[0] == 'guidance':\n"
             "    sys.stdout.write((base/'backend-result.json').read_text())\n"
             "else:\n"
-            "    receipt = json.loads(pathlib.Path(args[args.index('--input')+1]).read_text())\n"
-            "    draft = {key: receipt[key] for key in "
-            "('repository','session_id','task_digest','delivered_rule_ids')}\n"
-            "    draft.update(schema_version=1, kind='procedural_draft', "
-            "status='pending_original_evidence', original_references=[], "
-            "lineage_references=[], missing_requirements=['original evidence'])\n"
-            "    out = pathlib.Path(args[args.index('--out')+1])\n"
-            "    with out.open('x') as f: f.write(json.dumps(draft)+'\\n')\n"
-            "    print(json.dumps(draft))\n", encoding="utf-8")
+            "    assert '--file-in-palace' in args and '--out' not in args\n"
+            "    print(json.dumps({'status':'filed','drawer_id':'drawer_demo'}))\n", encoding="utf-8")
         self.backend.chmod(0o600)
         core = SCRIPT.parent.parent / "skills" / "dreaming" / "scripts"
         for name in ("dream_metadata", "dream_procedural", "dream_procedural_guidance"):
@@ -517,6 +510,9 @@ class AdapterTests(unittest.TestCase):
             "draft", "--palace", str(self.palace), "--wing", "wing_demo", "--repository", "owner/repo",
         ])
         self.assertEqual(draft_args[7], "--input")
+        self.assertEqual(draft_args[9:], ["--file-in-palace"])
+        self.assertEqual(Path(draft_args[8]).stat().st_mode & 0o777, 0o600)
+        self.assertFalse(list(self.state.rglob("draft-*.json")))
         receipt = json.loads(Path(draft_args[8]).read_text())
         self.assertEqual(receipt["schema_version"], 1)
         self.assertEqual(receipt["session_id"], "session-one")
@@ -630,7 +626,7 @@ class AdapterTests(unittest.TestCase):
         self.invoke("stop")
         self.assertEqual([c[0] for c in self.recorded_calls()], ["guidance", "guidance", "draft"])
 
-    def test_draft_passes_only_configured_original_store_not_host_transcript(self):
+    def test_palace_draft_passes_neither_original_store_nor_host_transcript(self):
         source = self.root / "original.db"
         source.touch(mode=0o600)
         self.settings["repositories"][0]["session_store"] = str(source)
@@ -638,7 +634,8 @@ class AdapterTests(unittest.TestCase):
         self.deliver()
         self.invoke("stop", self.event("stop", transcriptPath="/not-trusted/history.jsonl"))
         args = self.recorded_calls()[1]
-        self.assertEqual(args[7:9], ["--session-store", str(source)])
+        self.assertNotIn("--session-store", args)
+        self.assertNotIn(str(source), args)
         self.assertNotIn("/not-trusted/history.jsonl", args)
 
     def test_session_store_disappearance_preserves_pairing_guidance_and_draft_path(self):
@@ -671,7 +668,8 @@ class AdapterTests(unittest.TestCase):
         calls = self.recorded_calls()
         self.assertEqual([c[0] for c in calls], ["guidance", "draft"] * 4)
         for args in calls[1::2]:
-            self.assertEqual(args[7:9], ["--session-store", str(source)])
+            self.assertIn("--file-in-palace", args)
+            self.assertNotIn("--session-store", args)
 
     def test_session_store_lexical_errors_rejected_without_state_or_child(self):
         for source in ("relative.db", str(self.root / "a") + "/../sessions.db",
@@ -801,6 +799,10 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(json.loads(self.pointer(result).read_text()), data)
         self.assertIn("no_eligible_rules", result.stdout)
         self.assertEqual(result.stderr, "")
+        self.assertIsNone(json.loads((self.pointer(result).parent / "state.json").read_text())["receipt"])
+        self.invoke("stop")
+        self.invoke("compact")
+        self.assertEqual([call[0] for call in self.recorded_calls()], ["guidance"])
 
     def test_transport_failure_drains_old_start_without_publishing(self):
         self.invoke("prompt")
@@ -1014,14 +1016,12 @@ class AdapterTests(unittest.TestCase):
             wrapped.flush()
             self.assertEqual(output.getvalue(), b"")
 
-    def test_partial_or_invalid_child_draft_is_not_a_completed_review_artifact(self):
+    def test_partial_or_invalid_child_draft_is_not_acknowledged(self):
         self.deliver()
-        self.backend.write_text(
-            "import pathlib, sys\n"
-            "args = sys.argv[1:]\n"
-            "pathlib.Path(args[args.index('--out')+1]).write_text('{broken')\n"
-            "sys.exit(7)\n")
-        self.assertIn("unavailable", self.invoke("stop").stderr)
+        self.backend.write_text("print('{\"status\":\"filed\"}')\n")
+        result = self.invoke("stop")
+        self.assertIn("unavailable", result.stderr)
+        self.assertNotIn("review-only draft", result.stderr)
         self.assertEqual(list(self.state.rglob("draft-*.json")), [])
         self.assertEqual(list(self.state.rglob(".draft-stage-*")), [])
 
@@ -1427,6 +1427,7 @@ class CoreCliTests(unittest.TestCase):
         from dream_metadata import content_hash
         from dream_procedural import event_to_data, parse_event
         from dream_procedural_palace import append_event
+        from dream_procedural_store import store_for
         from test_dream_procedural import event_data, sha, stamp
         from test_dream_procedural_palace import installed_palace
         from test_dream_procedural_validate import GroundedFixture
@@ -1480,8 +1481,9 @@ class CoreCliTests(unittest.TestCase):
                 for event in events:
                     append_event(fixture.path, "w", event,
                                  session_store=fixture.store, clock=lambda: now)
-        before = {p.name: p.read_bytes() for p in adapter.palace.iterdir()
-                  if p.is_file() and not p.name.endswith("-shm")}
+        store = store_for(fixture.path)
+        before = {room: store.list_room("w", room)
+                  for room in ("procedural", "procedural-sources", "procedural-receipts")}
         saved = adapter.root / "saved-sessions.db"
         shutil.copy2(source, saved)
         child_cache = adapter.home / ".cache/chroma/onnx_models/all-MiniLM-L6-v2"
@@ -1494,7 +1496,7 @@ class CoreCliTests(unittest.TestCase):
         adapter.env.update(
             HOME=os.environ["HOME"],
             MEMPALACE_BACKEND="sqlite_exact", MEMPALACE_BACKEND_EXPLICIT="sqlite_exact",
-            MEMPALACE_PALACE_PATH=str(adapter.palace), MEMPALACE_MCP_READ_ONLY="1",
+            MEMPALACE_PALACE_PATH=str(adapter.palace), MEMPALACE_MCP_READ_ONLY="0",
             HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", ANONYMIZED_TELEMETRY="False")
         session = fixture.refs[0]["session_id"] if captured else pending_session
 
@@ -1521,9 +1523,24 @@ class CoreCliTests(unittest.TestCase):
                 self.assertEqual(path.parent, directory)
                 state = json.loads((directory / "state.json").read_text())
                 self.assertEqual(state["identity"]["session_store"], str(source))
-                result = invoke("stop")
+                existing = set(directory.glob("receipt-*.json"))
+                result = invoke("compact" if phase.startswith("missing") else "stop")
                 self.assertIn("review-only draft:", result.stderr)
-                draft_path = Path(result.stderr.strip().split("review-only draft: ", 1)[1])
+                key = result.stderr.strip().split("review-only draft: ", 1)[1]
+                row = store.get(key)
+                self.assertEqual((row.metadata["wing"], row.metadata["room"]), ("w", "procedural-drafts"))
+                self.assertNotIn(task, row.body)
+                self.assertNotIn(response, row.body)
+                self.assertFalse(list(directory.glob("draft-*.json")))
+                receipt, = set(directory.glob("receipt-*.json")) - existing
+                # A separate, explicit private export still resolves original evidence.
+                draft_path = adapter.root / f"{phase}.json"
+                exported = subprocess.run([
+                    sys.executable, adapter.settings["procedure_script"], "draft",
+                    "--palace", str(adapter.palace), "--wing", "w", "--repository", "owner/repo",
+                    "--input", str(receipt), "--session-store", str(source), "--out", str(draft_path),
+                ], env={**adapter.env, "MEMPALACE_MCP_READ_ONLY": "1"}, capture_output=True, timeout=35)
+                self.assertEqual(exported.returncode, 0, exported.stderr)
                 draft = json.loads(draft_path.read_text())
                 missing = phase.startswith("missing") and not captured
                 self.assertEqual(draft["status"],
@@ -1539,8 +1556,8 @@ class CoreCliTests(unittest.TestCase):
                 if phase.startswith("missing"):
                     self.assertFalse(source.exists())
         self.assertEqual(len(list(adapter.state.iterdir())), 1)
-        self.assertEqual({p.name: p.read_bytes() for p in adapter.palace.iterdir()
-                          if p.is_file() and not p.name.endswith("-shm")}, before)
+        self.assertEqual({room: store.list_room("w", room) for room in before}, before)
+        self.assertEqual(len(store.list_room("w", "procedural-drafts")), 4)
         self.assertEqual(source.read_bytes(), saved.read_bytes())
         self.assertFalse(adapter.calls.exists(), "the child double must not serve the core integration")
 

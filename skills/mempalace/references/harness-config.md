@@ -93,15 +93,19 @@ The optional session-store path is ingestion input, not an operational
 dependency for guidance/bookkeeping. Its configured absolute spelling remains
 stable when the file or parent directory disappears. Before drafting, existing
 components are checked for unsafe ownership, writable ancestors and symlinks;
-an existing store must be private, regular and singly linked. Missing input
-goes unchanged to core's pending-evidence/captured-source fallback.
+an existing store must be private, regular and singly linked. Automatic drafts
+do not read or pass this store. Only an explicit `draft --out` export can use
+it or fall back to captured sources.
 
 Only exact search names `mempalace_search` and `mempalace-mempalace_search` are
 recognized. Unknown wrappers or semantically failed search results abstain.
 Pre-tool bookkeeping preserves start-generation identity; post-tool output
 offers a bounded private-packet pointer, not an acknowledgment or replacement
-search result. Stop/precompact can prepare a nonpublishing draft without forcing
-another turn. Shared or ambiguous worker identity latches automatic delivery
+search result. For nonempty offers, Stop or PreCompact can file a review
+pointer in the configured wing's `procedural-drafts` room through the hub.
+The pointer carries rule IDs, a repository-based summary and session/generation
+reference, not prompts or turn quotes. The transport receipt stays in private
+state. Shared or ambiguous worker identity latches automatic delivery
 off; a new prompt does not prove older workers stopped. Manual commands remain
 available.
 

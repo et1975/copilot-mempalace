@@ -1,6 +1,7 @@
-"""Bounded receipt drafts. No publication, source capture or causal inference."""
+"""Review-only palace pointers and separate, nonpublishing grounded exports."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import sqlite3
@@ -12,11 +13,50 @@ from dream_procedural import EvidenceReference, repository_key, to_data, utc_dat
 MAX_RECEIPT_BYTES = 24576
 MAX_PACKET_BYTES = 65536
 MAX_FIELD_BYTES = 256 * 1024
+SESSION_ID = r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}"
 
 
 class SessionStoreInvalid(RuntimeError):
     """Present original input is invalid/unreadable, not absent evidence."""
     code = "session_store_invalid"
+
+
+@dataclass(frozen=True)
+class DraftPacket:
+    """Only structured delivery metadata crosses into the palace."""
+    repository: str
+    rule_ids: tuple[str, ...]
+    session_ref: str
+
+    @classmethod
+    def from_receipt(cls, receipt: dict) -> DraftPacket:
+        return cls(receipt["repository"], tuple(receipt["delivered_rule_ids"]),
+                   f'{receipt["session_id"]}:{receipt["generation"]}')
+
+    @property
+    def task_summary(self) -> str:
+        return f"Review guidance offered for {repository_key(self.repository)}."[:500]
+
+
+def write_draft(store, wing: str, packet: DraftPacket) -> str | None:
+    from dream_procedural_palace import ROOM_DRAFTS, _wing
+
+    _validate_ids(packet.rule_ids, (list, tuple))
+    if not packet.rule_ids:
+        return None
+    if not re.fullmatch(SESSION_ID + r":[0-9]+", packet.session_ref):
+        raise ValueError("invalid draft session reference")
+    metadata = {"schema_version": 1, "kind": "procedural_review_draft", "generated_summary": True}
+    body = canonical_json({**metadata, "status": "requires_review", "task_summary": packet.task_summary,
+                           "rule_ids": packet.rule_ids, "session_ref": packet.session_ref})
+    return store.append(_wing(wing), ROOM_DRAFTS, body, metadata).drawer_id
+
+
+def _validate_ids(ids, sequence_type):
+    if not isinstance(ids, sequence_type) or len(ids) > 5 or any(
+            not isinstance(rid, str) or not re.fullmatch(r"proc:[0-9a-f]{64}", rid) for rid in ids
+    ) or len(set(ids)) != len(ids):
+        raise ValueError("invalid delivered rule IDs")
 
 
 def read_receipt(path: str, repository: str) -> dict:
@@ -36,8 +76,7 @@ def validate_receipt(receipt: dict, repository: str) -> dict:
         raise ValueError("invalid receipt schema_version")
     if receipt["repository"] != repository_key(repository):
         raise ValueError("receipt repository mismatch")
-    if not isinstance(receipt["session_id"], str) or not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", receipt["session_id"]):
+    if not isinstance(receipt["session_id"], str) or not re.fullmatch(SESSION_ID, receipt["session_id"]):
         raise ValueError("invalid receipt session_id")
     if type(receipt["generation"]) is not int or receipt["generation"] < 0:
         raise ValueError("invalid receipt generation")
@@ -46,11 +85,7 @@ def validate_receipt(receipt: dict, repository: str) -> dict:
         raise ValueError("invalid receipt task")
     if receipt["task_digest"] != content_hash(task):
         raise ValueError("receipt task digest mismatch")
-    ids = receipt["delivered_rule_ids"]
-    if not isinstance(ids, list) or len(ids) > 5 or any(
-            not isinstance(rid, str) or not re.fullmatch(r"proc:[0-9a-f]{64}", rid) for rid in ids
-    ) or len(set(ids)) != len(ids):
-        raise ValueError("invalid delivered rule IDs")
+    _validate_ids(receipt["delivered_rule_ids"], list)
     if receipt["guidance_as_of"] is not None:
         utc_datetime(receipt["guidance_as_of"])
     return receipt

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional procedural advice; never permission decisions or durable publication.
+"""Optional procedural advice and review pointers, never permission decisions.
 
 POSIX only. Native payload schemas follow GitHub's hooks reference, not a claim
 of authenticated host validation. See the opt-in examples; no config is off.
@@ -580,42 +580,22 @@ def context_output(event: Event, message: str) -> bytes:
 
 
 def draft(config: Config, store: State, receipt: dict, runner: Runner) -> None:
+    if not receipt["delivered_rule_ids"]:
+        return
     if config.scope.session_store is not None:
         try:
             trusted_path(str(config.scope.session_store), private=True)
         except FileNotFoundError:
-            # Existing prefixes were checked; absence belongs to core's
-            # pending/captured fallback, without changing correlation identity.
+            # Preserve the configured path safety check without reading original turns.
             pass
-    nonce = uuid.uuid4().hex
-    input_name = f"receipt-{nonce}.json"
-    output_name = f"draft-{nonce}.json"
-    stage_name = f".draft-stage-{nonce}"
+    input_name = f"receipt-{uuid.uuid4().hex}.json"
     store.write(input_name, json_bytes(receipt))
-    argv = base_command(config, "draft")
-    if config.scope.session_store is not None:
-        argv += ["--session-store", str(config.scope.session_store)]
-    argv += ["--input", str(store.path / input_name), "--out", str(store.path / stage_name)]
-    try:
-        runner(argv, config.scope.root, 65536)
-        raw = store.read(stage_name)
-        require(len(raw) <= 65536, "draft exceeds byte budget")
-        result = parse_json(raw)
-        require(type(result.get("schema_version")) is int and result["schema_version"] == 1
-                and result.get("kind") == "procedural_draft"
-                and result.get("status") in ("requires_review", "pending_original_evidence"),
-                "invalid draft output")
-        require(all(result.get(key) == receipt[key] for key in (
-            "repository", "session_id", "task_digest", "delivered_rule_ids")), "draft scope mismatch")
-        require(all(isinstance(result.get(key), list) for key in (
-            "original_references", "lineage_references", "missing_requirements")), "invalid draft references")
-        store.write(output_name, raw)
-    finally:
-        try:
-            os.unlink(stage_name, dir_fd=store.fd)
-        except FileNotFoundError:
-            pass
-    print(f"[procedural-context] review-only draft: {store.path / output_name}", file=sys.stderr)
+    argv = base_command(config, "draft") + ["--input", str(store.path / input_name), "--file-in-palace"]
+    result = parse_json(runner(argv, config.scope.root, 4096))
+    key = result.get("drawer_id")
+    require(result.get("status") == "filed" and text(key) and re.fullmatch(r"drawer_[A-Za-z0-9_-]+", key),
+            "invalid draft acknowledgment")
+    print(f"[procedural-context] review-only draft: {key}", file=sys.stderr)
 
 
 def checked_receipt(config: Config, store: State, value: dict, validator: Validator) -> dict:
@@ -741,13 +721,14 @@ def handle(config: Config, event: Event, runner: Runner = run_child, *,
                 print("[procedural-context] unavailable: generation changed during guidance", file=sys.stderr)
                 return b""
             store.write(name, raw)
+            rule_ids = [item["rule_id"] for item in data["rules"] + data["anti_patterns"]]
             value["receipt"] = {
                 "schema_version": 1, "repository": config.scope.repository,
                 "session_id": event.session_id, "generation": snapshot["generation"],
                 "task": snapshot["task"], "task_digest": snapshot["task_digest"],
-                "delivered_rule_ids": [item["rule_id"] for item in data["rules"] + data["anti_patterns"]],
+                "delivered_rule_ids": rule_ids,
                 "guidance_as_of": data["as_of"],
-            }
+            } if rule_ids else None
             # Commit the receipt, then publish before releasing the CAS lock.
             store.publication = output
         return b""

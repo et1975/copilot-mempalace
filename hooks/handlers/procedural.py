@@ -1,4 +1,4 @@
-"""Configured procedural guidance and review-only drafts."""
+"""Route guidance and Stop/PreCompact review pointers through the configured CLI."""
 from __future__ import annotations
 
 from dataclasses import dataclass

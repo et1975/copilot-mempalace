@@ -20,7 +20,7 @@ New procedural commands support **existing SQLite-exact palaces only**, except
 [`impact` inventory-only diagnostics](#recorded-evidence-impact-report), which
 can inspect Chroma metadata read-only without validating procedural history or
 enabling advice. Strict
-read commands (`validate`, `guidance`, `task-guidance`, `use-check`, `explain`, `status`, `draft`,
+read commands (`validate`, `guidance`, `task-guidance`, `use-check`, `explain`, `status`, `draft --out`,
 `feedback-prepare`, `feedback-adjudicate`,
 `receipt-get`, `delivery-status`, and write-command preparation/
 dry-run) use WAL-aware read-only connections, including while a writer remains
@@ -187,8 +187,8 @@ For a procedure that could affect the next action:
 | Unknown receipt write outcome | Preserve and retry the exact immutable artifact/ID/digest. A new occurrence is not a retry; committed acknowledgment is not new permission. |
 
 Offered pointer ≠ full reading ≠ intention ≠ performed application ≠ helpfulness.
-The optional hook emits only the first; Stop may prepare a review-only draft,
-never automatic attribution. Manual delivery does not require authenticated
+The optional hook emits only the first; Stop or PreCompact may file a
+review-only pointer, never automatic attribution. Manual delivery does not require authenticated
 host certification. Automatic registration/enablement and stronger pinned-cache
 capabilities remain separate, unproven deployment decisions.
 
@@ -619,6 +619,18 @@ the procedural backend is enabled or the rules work. `unmeasured_stages`
 explicitly includes offered-only exposure, intention, actual usage, causal
 effect and efficiency. Receipts remain optional agent-reported history;
 outcomes remain explicit reviewed attributions, not measured causal benefit.
+
+### Review pointers in the palace
+
+For a nonempty offer, Stop or PreCompact uses `draft --input RECEIPT
+--file-in-palace` to file generated review metadata through the hub in the
+resolved wing's `procedural-drafts` room. The summary (at most 500 characters)
+comes from the repository name, not the prompt. Only the offered rule IDs
+and a session/generation reference accompany it. No original turns, prompt
+digests or quotes are included. The schema-1 transport receipt stays private.
+This is not support, a feedback submission, or a separately consented
+historical receipt. `--file-in-palace` cannot be combined with `--out` or
+`--session-store`.
 
 ### Nonpublishing grounded drafts
 

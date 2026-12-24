@@ -92,7 +92,10 @@ def _parser():
             sub.add_argument("--repository", required=True)
             if name == "draft":
                 sub.add_argument("--input", required=True)
-                sub.add_argument("--out", required=True)
+                destination = sub.add_mutually_exclusive_group(required=True)
+                destination.add_argument("--out", help="Export a private grounded draft to a new file")
+                destination.add_argument("--file-in-palace", action="store_true",
+                                         help="File only review metadata, without original evidence")
         elif name == "validate":
             sub.add_argument("--rule-id", required=True)
             sub.add_argument("--contrast-query", required=True)
@@ -211,7 +214,13 @@ def _execute(args):
         from dream_procedural_impact import impact_report
         return impact_report(palace, args.wing, args.repository, as_of=as_of)
     if args.command == "draft":
-        from dream_procedural_drafts import build_draft, read_receipt
+        from dream_procedural_drafts import DraftPacket, build_draft, read_receipt, write_draft
+        if args.file_in_palace:
+            if args.session_store is not None:
+                raise RequestError("--session-store is only for private draft exports")
+            packet = DraftPacket.from_receipt(read_receipt(args.input, args.repository))
+            key = write_draft(store_for(palace), args.wing, packet)
+            return {"status": "filed" if key else "empty", "drawer_id": key}
         if Path(args.out).expanduser().is_symlink():
             raise RequestError("draft output must be a new regular file, not a symlink")
         target = _artifact_path(args.out, palace)

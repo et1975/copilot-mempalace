@@ -417,8 +417,10 @@ class DraftTests(DraftFixture):
 
 
 class InstalledDraftTests(DraftFixture):
-    def test_real_cli_and_unmodified_hook_consumer_preserve_palace_and_scores(self):
+    def test_real_hook_files_only_review_metadata_and_preserves_scores(self):
+        from dream_metadata import split_dream_metadata
         from dream_procedural_palace import append_event, read_events
+        from dream_procedural_store import store_for
         from test_dream_procedural_palace import installed_palace
         self.storage_patch.stop()
         now = datetime.now(timezone.utc) - timedelta(seconds=1)
@@ -457,10 +459,14 @@ class InstalledDraftTests(DraftFixture):
                 for event in events:
                     append_event(self.path, "w", event, writer=writer,
                                  session_store=self.store, clock=lambda: now)
-            col = server._get_collection()
-            before_sql = tuple(col._handle.conn.iterdump())
-            before_files = {p.name: p.read_bytes() for p in Path(self.path).iterdir()
-                            if p.is_file() and not p.name.endswith("-shm")}
+            def snapshot():
+                # An HTTP mutation can replace the server's collection handle.
+                sql = tuple(server._get_collection()._handle.conn.iterdump())
+                files = {p.name: p.read_bytes() for p in Path(self.path).iterdir()
+                         if p.is_file() and not p.name.endswith("-shm")}
+                return sql, files
+
+            before_guidance = snapshot()
             task = self.refs[0]["quote"]
             def adapter(mode):
                 payload = {"sessionId": self.refs[0]["session_id"], "cwd": str(repo),
@@ -488,18 +494,36 @@ class InstalledDraftTests(DraftFixture):
             self.assertEqual(packet["rules"][0]["rule_id"], events[0].rule_id)
             self.assertLessEqual(len(raw), 8192)
             self.assertLessEqual(len(raw.decode("utf-8")), 6000)
-            adapter("stop")
-            drafts = list(state.glob("**/draft-*.json"))
-            self.assertEqual(len(drafts), 1)
-            draft = json.loads(drafts[0].read_text())
+            self.assertEqual(snapshot(), before_guidance)
+            store = store_for(self.path)
+            before = {room: store.list_room("w", room)
+                      for room in ("diary", "procedural", "procedural-sources", "procedural-receipts")}
+            result = adapter("stop")
+            row, = store.list_room("w", "procedural-drafts")
+            self.assertIn(row.id, result.stderr)
+            self.assertEqual({room: store.list_room("w", room) for room in before}, before)
+            self.assertFalse(list(state.glob("**/draft-*.json")))
+            self.assertNotIn(task, row.body)
+            draft = json.loads(split_dream_metadata(row.as_drawer())[0])
             self.assertEqual(draft["status"], "requires_review")
-            self.assertEqual(draft["delivered_rule_ids"], [events[0].rule_id])
-            self.assertEqual(draft["independent_sessions"], 1)
-            # Actual publishing commands must reject the non-event draft.
-            rejected = subprocess.run([sys.executable, str(procedure), "outcome",
-                "--palace", self.path, "--wing", "w", "--input", str(drafts[0]), "--dry-run"],
+            self.assertEqual(draft["rule_ids"], [events[0].rule_id])
+            self.assertNotIn("independent_sessions", draft)
+            after_filing = snapshot()
+            draft_path = Path(self.tmp.name, "pointer.json")
+            draft_path.write_text(canonical_json(draft))
+            receipt, = state.glob("**/receipt-*.json")
+            export_path = Path(self.tmp.name, "private.json")
+            exported = subprocess.run([sys.executable, str(procedure), "draft",
+                "--palace", self.path, "--wing", "w", "--repository", "owner/repo",
+                "--input", str(receipt), "--session-store", self.store, "--out", str(export_path)],
                 text=True, capture_output=True, timeout=90)
-            self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+            self.assertEqual(exported.returncode, 0, exported.stderr)
+            self.assertEqual(json.loads(export_path.read_text())["independent_sessions"], 1)
+            for path in (draft_path, export_path):
+                rejected = subprocess.run([sys.executable, str(procedure), "outcome",
+                    "--palace", self.path, "--wing", "w", "--input", str(path), "--dry-run"],
+                    text=True, capture_output=True, timeout=90)
+                self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
             Path(self.store).unlink()
             health = subprocess.run([sys.executable, str(procedure), "status",
                 "--palace", self.path, "--wing", "w", "--repository", "owner/repo"],
@@ -508,6 +532,4 @@ class InstalledDraftTests(DraftFixture):
             self.assertEqual(json.loads(health.stdout)["readiness"], "ready")
             self.assertCountEqual([event_to_data(e) for e in read_events(self.path, "w")],
                                   [event_to_data(e) for e in events])
-            self.assertEqual(tuple(col._handle.conn.iterdump()), before_sql)
-            self.assertEqual({p.name: p.read_bytes() for p in Path(self.path).iterdir()
-                              if p.is_file() and not p.name.endswith("-shm")}, before_files)
+            self.assertEqual(snapshot(), after_filing)
