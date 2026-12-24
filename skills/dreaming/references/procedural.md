@@ -41,14 +41,11 @@ their live procedural protection lookup reuses that backend and does not claim
 strict nonmutation. Legacy contemplation may reconcile provenance on premise
 loading and explicit ontology commands can write; it is not uniformly read-only.
 
-No packages/models are downloaded. The verified embedding path requires the
-palace's **already installed MiniLM** model, with a complete local ONNX cache.
-Remote embedding configurations and other unverified model loaders are refused.
-The read path calls the existing MiniLM forward pass, not its download bootstrap
-(HF offline flags alone do not disable that bootstrap). Configured/stored model
-identity is checked by the palace backend; procedural embedding also rejects
-unknown stored identity and dimension mismatches. Unavailable/invalid embeddings
-are explicit errors. A separate local
+Guidance uses the selected MemPalace hub's configured embedder through
+`mempalace_search`. The client does not load or download a local model.
+Search may update salience on the server, including for hits later excluded
+from guidance. The client never changes those settings or uses salience or
+access counts as scores, eligibility, evidence or feedback. A separate local
 Copilot session store supplies original repository/session authority **at
 acquisition**, opened read-only without creating a missing file. Published
 evidence resolves from the selected palace and wing, not from that host store.
@@ -447,7 +444,10 @@ Legacy v1 records need no new annotation migration.
 
 Every use check executes fresh `read_events → project_rules(now) →
 revalidate_sources(EvidenceReader) → get_task_guidance`, even when context is
-unchanged. Ranking input is canonical `{"task": ..., "constraints": [...]}`.
+unchanged. Ranking input is canonical `{"task": ..., "constraints": [...]}`
+when it fits the hub's 250-character query limit. Otherwise the query uses
+the task alone, bounded to 250 characters. The packet and applicability
+checks still bind the complete task and all constraints.
 Selected IDs must occur in both the packet and fresh result. Return
 `status=usable`, fresh full `items`, and `checked_at`; act on that text, not
 cached items/scores. Use-check responses carry `kind=procedural_use_check` and
@@ -953,7 +953,8 @@ After ordinary evidence recall, explicitly opt into repository-scoped advice:
   --session-store "$STORE" --rule-id 'proc:SHA256'
 ```
 
-Guidance returns `policy_version`, `as_of`, `repository`, `status`,
+Guidance returns `policy_version`, `ranking_strategy` (`embedder`),
+`embedder_fingerprint` (`null` when undisclosed), `as_of`, `repository`, `status`,
 `item_count`, `omitted_count`, `rules`, `anti_patterns`, and `trials`. Items
 include immutable ID/type/statement, applicability, **all** exceptions,
 maturity, effective score, cosine relevance, latest validation and up to three
@@ -963,10 +964,14 @@ review heads, dispositions, score terms/decay anchors, duplicate count,
 suppression reasons and live source diagnostics. It is not a historical
 snapshot query: missing live evidence is reported even for retired rules.
 
-Exact repository matching and eligibility precede embedding/ranking. Results
-sort by cosine descending, then effective score descending, then rule ID;
-cosine must be at least 0.25. Similarity is not usefulness. No valid embedding
-means an error, not an invented confidence. Default delivery excludes
+Exact repository matching and eligibility precede ranking. Search requests
+up to 100 vector hits in the selected wing's `procedural` room. Only verified
+proposal IDs and exact stored text or chunks can contribute a score. Reviews,
+outcomes and `also_in` references cannot supply matches. Results sort by best
+raw similarity descending, then effective score descending, then rule ID.
+Only a disclosed fingerprint with a configured threshold applies a cutoff
+(`all-MiniLM-L6-v2`: 0.25). Similarity is not usefulness. An unavailable
+vector search is an error, not a healthy empty result. Default delivery excludes
 candidates. `--include-candidates` admits only eligible, explicitly approved
 candidates into labeled trials, never unsafe/unapproved rules.
 
@@ -984,8 +989,8 @@ filters withhold all items). Scoped missing/drifted sources produce exit 1
 `evidence_unavailable`, never success-shaped empty guidance. Explain still
 returns lineage and source diagnostics with that nonzero exit.
 
-Read paths perform no drawer/KG/schema/reconciliation writes, persistent
-score cache or automatic feedback. They load complete bounded history:
+Apart from possible server-side salience updates on search, guidance performs
+no writes, persistent score caching or automatic feedback. It loads complete bounded history:
 5,000 event drawers per wing, 100 rule definitions, 32 KiB encoded event/
 record. Overflow, malformed encodings and incomplete history fail explicitly.
 Source availability is rechecked, including evidence later dismissed or from a

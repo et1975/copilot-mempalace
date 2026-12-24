@@ -1,7 +1,8 @@
-"""Read-only task-bound procedural delivery and cooperative current-use checks.
+"""Task-bound procedural delivery and cooperative current-use checks.
 
 Witnesses are caller observations, not authenticated host facts or durable grants.
 This module neither captures sources nor enrolls rules nor publishes receipts.
+Hub search may update server-side salience.
 """
 from __future__ import annotations
 
@@ -17,9 +18,10 @@ from dream_metadata import canonical_json, content_hash, strict_json
 from dream_procedural import Policy, project_rules, repository_key, utc_datetime
 from dream_procedural_guidance import validate_guidance
 from dream_procedural_palace import (
-    GuidanceLimits, _wing, embed_texts, get_task_guidance,
+    GuidanceLimits, _wing, get_task_guidance,
     read_events, revalidate_sources,
 )
+from dream_procedural_store import HUB_QUERY_CHARS, store_for
 
 MAX_CONTEXT_BYTES = 20 * 1024
 MAX_CURRENT_BYTES = 21 * 1024
@@ -287,10 +289,12 @@ def refresh_guidance(palace, context, now):
     projection, _ = revalidate_sources(
         projection, evidence_reader=EvidenceReader(palace, context["wing"]),
         as_of=now, repository=context["repository"])
+    # Canonical key ordering puts constraints first; never let them crowd out the task.
+    query = canonical_json({"task": context["task"], "constraints": context["constraints"]})
     result = get_task_guidance(projection,
-        task=canonical_json({"task": context["task"], "constraints": context["constraints"]}),
+        task=query if len(query) <= HUB_QUERY_CHARS else context["task"],
         repository=context["repository"], as_of=now,
         include_candidates=context["mode"] == "approved_candidate_trial",
         limits=GuidanceLimits(max_bytes=8192),
-        embedder=lambda texts: embed_texts(None, texts))
+        store=store_for(palace), wing=context["wing"])
     return _guidance(result.data, context, now)

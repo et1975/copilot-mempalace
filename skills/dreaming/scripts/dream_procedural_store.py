@@ -20,6 +20,9 @@ from dream_metadata import (assemble_exact_chunks, canonical_json, content_hash,
 from dream_procedural import ProceduralEvent, ReviewPayload, parse_event
 
 
+HUB_QUERY_CHARS = 250
+
+
 @dataclass(frozen=True)
 class StoredDrawer:
     id: str
@@ -31,6 +34,7 @@ class StoredDrawer:
     last_modified: str | None
     sha256: str
     original_text: str | None = None
+    chunk_texts: tuple[str, ...] = ()
 
     @property
     def member_ids(self):
@@ -64,11 +68,18 @@ class EventHistory:
     retained: tuple[ProceduralEvent, ...]
 
 
+@dataclass(frozen=True)
+class SearchScores:
+    by_rule: dict[str, float]
+    embedder_fingerprint: str | None
+
+
 class ProceduralStore(Protocol):
     def list_room(self, wing: str, room: str, *, page_size: int = 200) -> list[StoredDrawer]: ...
     def iter_room(self, wing: str, room: str) -> Iterable[StoredDrawer]: ...
     def inventory(self, wing: str | None = None) -> ContextManager[dict]: ...
     def members(self, wing: str, room: str) -> dict[str, tuple[str, ...]]: ...
+    def search(self, wing: str, room: str, query: str, events: Iterable[ProceduralEvent]) -> SearchScores: ...
     def search_evidence(self, wing, query, limit, *, room=None, exclude=()) -> list[tuple[str, dict]]: ...
     def get(self, drawer_id: str) -> StoredDrawer: ...
     def health(self) -> StoreHealth: ...
@@ -109,7 +120,7 @@ def _text(value):
 
 def hub_query(text):
     """The HTTP schema counts Unicode characters, not bytes."""
-    return unicodedata.normalize("NFC", text.strip())[:250].rstrip()
+    return unicodedata.normalize("NFC", text.strip())[:HUB_QUERY_CHARS].rstrip()
 
 
 def _content(body, metadata):
@@ -272,7 +283,7 @@ def _verify_group(row, parts):
     # Historical mined evidence hashes included a newline between physical
     # records. Keep that convention separate from exact procedural bodies.
     from dream_palace import _reassemble_chunk_text
-    return _reassemble_chunk_text(row["drawer_id"], members)
+    return _reassemble_chunk_text(row["drawer_id"], members), tuple(m["text"] for m in members)
 
 
 def store_for(palace, writer=None):
@@ -470,12 +481,12 @@ class HubStore:
         parts = self._fetch(members)
         for row in rows:
             key, body, meta = row["drawer_id"], row["content"], row["metadata"]
-            original = _verify_group(row, parts) if "chunk_ids" in row else None
+            original, chunks = _verify_group(row, parts) if "chunk_ids" in row else (None, ())
             digest = content_hash(body)
             _verify_hash(row, digest)
             yield StoredDrawer(key, body, meta, meta.get("filed_at"), meta.get("authored_at"),
                                meta.get("authored_at_source") or "unknown",
-                               meta.get("last_modified"), digest, original)
+                               meta.get("last_modified"), digest, original, chunks)
 
     def get(self, drawer_id: str) -> StoredDrawer:
         row, = self._fetch([drawer_id])
@@ -543,6 +554,51 @@ class HubStore:
         if not _text(wing) or not _text(room):
             raise ValueError("explicit wing and room required")
         return {key: _chunk_ids(row) or (key,) for key, row in self._listing(wing, room, 100).items()}
+
+    def search(self, wing, room, query, events):
+        """Join raw vector similarities only to previously admitted event drawers."""
+        if not all(map(_text, (wing, room, query))):
+            raise ValueError("explicit wing, room and query required")
+        expected = {event.drawer_id: event for event in events}
+        if None in expected:
+            raise StorageIntegrity("missing event drawer identity")
+        response = self._read("mempalace_search", {
+            "wing": wing, "room": room, "query": hub_query(query),
+            "limit": 100, "candidate_strategy": "vector"})
+        if response.get("vector_disabled"):
+            raise StoreUnavailable("hub vector search unavailable")
+        hits = response.get("results")
+        if not isinstance(hits, list) or len(hits) > 100:
+            raise StorageIntegrity("invalid vector search response")
+        # A separate status probe cannot attest which model served this search.
+        fingerprint = response.get("embedder_fingerprint", response.get("embedder"))
+        if fingerprint is not None and not _text(fingerprint):
+            raise StorageIntegrity("invalid hub embedder identity")
+        matched = {}
+        for hit in hits:
+            if (not isinstance(hit, dict) or not _text(hit.get("drawer_id"))
+                    or not _text(hit.get("wing")) or hit.get("room") != room
+                    or hit["wing"] not in wing_aliases(wing, known=[hit["wing"]])):
+                raise StorageIntegrity("invalid vector search scope")
+            key = hit["drawer_id"]
+            if key in expected:
+                matched.setdefault(key, []).append(hit)
+
+        # The hub returns logical IDs but scores physical chunks. Verify membership
+        # and text in bulk; a nearby drawer in `also_in` has no score of its own.
+        scores = {}
+        rows = list(self._fetch(list(matched)))
+        for row, event in _records(self._drawers(rows)):
+            if event != expected[row.id] or row.metadata.get("added_by") != "dream-procedure":
+                raise StorageIntegrity("search event changed")
+            for hit in matched[row.id]:
+                score = hit.get("similarity")
+                if (hit["wing"] != row.metadata["wing"] or room != row.metadata["room"]
+                        or hit.get("text") not in (row.chunk_texts or (row.body,))
+                        or type(score) not in (int, float) or not -1 <= score <= 1):
+                    raise StorageIntegrity("invalid vector search match")
+                scores[event.rule_id] = max(score, scores.get(event.rule_id, -1))
+        return SearchScores(scores, fingerprint)
 
     def search_evidence(self, wing, query, limit, *, room=None, exclude=()):
         args = {"wing": wing, "query": hub_query(query), "limit": limit}

@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import dream_palace
+from fake_hub import FixedSearch
 from dream_procedural import event_to_data, parse_event
 from test_dream_procedural import NOW, event_data, resign, sha, stamp
 from test_dream_procedural_palace import installed_palace, sanctioned_writer
@@ -14,13 +15,11 @@ from test_dream_procedural_validate import GroundedFixture
 from test_dream_procedural import definition, parsed
 from dream_procedural import Policy, project_rules
 from datetime import timedelta
-import math
 import unittest
 import os
 import sys
 import sqlite3
 import subprocess
-from types import SimpleNamespace
 import pytest
 
 
@@ -67,8 +66,11 @@ def test_chroma_end_to_end_propose_review_guidance(tmp_path, length):
                               ("review", resign(review))):
             artifact = tmp_path / (command + ".json")
             artifact.write_text(canonical_json(data))
-            assert cli(command, "--input", str(artifact), "--session-store", sessions)["status"] == "appended"
+            appended = cli(command, "--input", str(artifact), "--session-store", sessions)
+            assert appended["status"] == "appended"
             if command == "propose":
+                first = server.tool_get_drawers(drawer_ids=appended["drawer_ids"])["results"][0]
+                proposal_id = first["metadata"].get("parent_drawer_id", first["drawer_id"])
                 packet = cli("validate", "--rule-id", rid, "--session-store", sessions,
                              "--contrast-query", "When does this fail?", "--out", str(tmp_path / "packet.json"))
                 assert packet["validation_packet"]["queries"][0] == statement[:250].rstrip()
@@ -76,10 +78,27 @@ def test_chroma_end_to_end_propose_review_guidance(tmp_path, length):
                 assert hits and {hit["source_id"] for hit in hits} <= {ref["source_id"] for ref in refs}
         Path(sessions).unlink()
         assert cli("status", "--repository", "owner/repo")["rule_counts"]["eligible"] == 1
-        result = cli("guidance", "--repository", "owner/repo", "--include-candidates",
-                     "--task", statement)
+        tool = server.TOOLS["mempalace_search"]
+        handler = tool["handler"]
+        searches = []
+
+        def observe(**args):
+            response = handler(**args)
+            searches.append((args, response))
+            return response
+
+        with patch.dict(tool, handler=observe):
+            result = cli("guidance", "--repository", "owner/repo", "--include-candidates",
+                         "--task", statement)
+        (args, response), = searches
+        assert (args["wing"], args["room"], args["candidate_strategy"]) == ("w", "procedural", "vector")
+        assert args["query"] == statement[:250].rstrip()
+        scores = [h["similarity"] for h in response["results"] if h["drawer_id"] == proposal_id]
         assert [rule["rule_id"] for rule in result["trials"]] == [rid]
         assert result["trials"][0]["statement"] == statement
+        assert result["trials"][0]["relevance"] == max(scores)
+        assert result["ranking_strategy"] == "embedder"
+        assert result["embedder_fingerprint"] is None
 
 
 class CommandTests(GroundedFixture):
@@ -246,7 +265,6 @@ class CommandTests(GroundedFixture):
             return {"ids": [ids], "documents": [[self.collection.rows[i]["text"] for i in ids]],
                     "metadatas": [[self.collection.rows[i]["metadata"] for i in ids]]}
         self.collection.query = query
-        self.collection.embedding_function = lambda texts: [[1., 0.] for t in texts]
         out = Path(self.tmp.name, "packet.json")
         code, result, err = self.invoke("validate", None, "--rule-id", self.proposal().rule_id,
                                       "--contrast-query", "When does this fail?", "--out", str(out))
@@ -337,7 +355,6 @@ class CommandTests(GroundedFixture):
         from dream_procedure import main
         self.invoke("propose", self.proposal())
         self.invoke("review", self.review())
-        self.collection.embedding_function = lambda texts: [[1., 0.] for t in texts]
         before = deepcopy(self.collection.rows)
         out = StringIO()
         with patch.object(dream_palace, "MempalaceWriter", side_effect=AssertionError("writer")), \
@@ -377,30 +394,17 @@ class CommandTests(GroundedFixture):
         review = self.review(dispositions=[])
         self.collection.add("w", "procedural", _record_body(review), "dream-procedure",
             {"kind": "procedural_event", "schema_version": 1, "event": event_to_data(review)})
-        self.collection.embedding_function = lambda texts: [[1., 0.] for t in texts]
         code, result, err = self.invoke("guidance", None, "--repository", "owner/repo",
                                        "--task", "regression", "--include-candidates")
         self.assertEqual((code, result["kind"]), (1, "evidence_unavailable"), err)
 
-    def test_missing_local_model_fails_without_bootstrap_or_remote_embedder(self):
-        from dream_procedural_palace import local_embedder
-        with patch("mempalace.embedding.current_model_name", return_value="openai-compat"), \
-             patch("mempalace.embedding.get_embedding_function", side_effect=AssertionError("remote")):
-            with self.assertRaisesRegex(RuntimeError, "installed minilm"):
-                local_embedder()
-        with patch("mempalace.embedding.current_model_name", return_value="minilm"), \
-             patch("chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2.ONNXMiniLM_L6_V2.DOWNLOAD_PATH",
-                   Path(self.tmp.name, "absent-cache")), \
-             patch("mempalace.embedding.get_embedding_function", side_effect=AssertionError("bootstrap")):
-            with self.assertRaisesRegex(RuntimeError, "never download"):
-                local_embedder()
-
-    def test_unknown_palace_embedding_identity_cannot_be_invented(self):
-        from mempalace.backends.embedding_wrapper import EmbeddingCollection
-        from dream_procedural_palace import embed_texts
-        inner = SimpleNamespace(get_stored_embedder_identity=lambda: None)
-        with self.assertRaisesRegex(RuntimeError, "identity"):
-            embed_texts(EmbeddingCollection(inner), ["some task"])
+    def test_guidance_never_resolves_local_model_or_invents_identity(self):
+        self.publish(self.proposal(), self.review())
+        with patch("mempalace.embedding.get_embedding_function", side_effect=AssertionError("local model")):
+            code, packet, err = self.invoke("guidance", None, "--repository", "owner/repo",
+                                            "--task", "regression", "--include-candidates")
+        self.assertEqual((code, packet["item_count"]), (0, 1), err)
+        self.assertIsNone(packet["embedder_fingerprint"])
 
     def test_dry_run_rejects_oversized_record_body_like_real_append(self):
         self.invoke("propose", self.proposal())
@@ -443,37 +447,34 @@ class GuidanceTests(unittest.TestCase):
         from dream_procedural_palace import GuidanceLimits
         events = guidance_events(definition(statement="漢字" * 180, exceptions=["Never omit this exception."]))
         events += guidance_events(definition(statement="Second instruction.", rule_type="anti_pattern"), 50)
-        embedder = lambda texts: [[1., 0.] if text != "Second instruction." else [.8, .6] for text in texts]
-        default = self.guidance(events, embedder=embedder)
+        store = FixedSearch({events[-1].rule_id: .8})
+        default = self.guidance(events, store=store)
         wire = len(default.serialized.encode("utf-8"))
         self.assertGreater(wire, len(default.serialized))
-        exact = self.guidance(events, embedder=embedder, limits=GuidanceLimits(max_bytes=wire))
+        exact = self.guidance(events, store=store, limits=GuidanceLimits(max_bytes=wire))
         self.assertEqual(exact, default)
-        smaller = self.guidance(events, embedder=embedder, limits=GuidanceLimits(max_bytes=wire - 1))
+        smaller = self.guidance(events, store=store, limits=GuidanceLimits(max_bytes=wire - 1))
         self.assertEqual(smaller.data["item_count"], 1)
         self.assertEqual(smaller.data["rules"][0]["exceptions"], ["Never omit this exception."])
         self.assertLessEqual(len(smaller.serialized.encode("utf-8")), wire - 1)
         self.assertLessEqual(len(smaller.serialized), 6000)
 
-    def guidance(self, events, *, embedder=None, at=NOW, **kwargs):
+    def guidance(self, events, *, store=None, at=NOW, **kwargs):
         from dream_procedural_palace import get_task_guidance, GuidanceLimits
         limits = kwargs.pop("limits", GuidanceLimits())
         return get_task_guidance(project_rules(events, as_of=at, policy=Policy()),
             task="Fix regression", repository="owner/repo",
-            embedder=embedder or (lambda texts: [[1., 0.] for t in texts]),
+            store=store or FixedSearch(), wing="w",
             limits=limits, as_of=at, **kwargs)
 
     def test_exact_scope_and_maturity_filter_before_embedding(self):
         good = guidance_events()
         wrong = guidance_events(definition(scope={"kind": "repository", "key": "owner/repo2"}), 10)
         candidate = guidance_events(definition(statement="Candidate advice."), 20, 0)
-        seen = []
-        def embed(texts):
-            seen.extend(texts)
-            return [[1., 0.] for t in texts]
-        result = self.guidance(good + wrong + candidate, embedder=embed)
+        store = FixedSearch()
+        result = self.guidance(good + wrong + candidate, store=store)
         self.assertEqual([r["rule_id"] for r in result.data["rules"]], [good[0].rule_id])
-        self.assertEqual(len(seen), 2)
+        self.assertEqual(store.seen, [good[0]])
         self.assertEqual(result.data["trials"], [])
         trials = self.guidance(good + wrong + candidate, include_candidates=True)
         self.assertEqual([r["rule_id"] for r in trials.data["trials"]], [candidate[0].rule_id])
@@ -497,16 +498,8 @@ class GuidanceTests(unittest.TestCase):
                 result = self.guidance(events, at=at, include_candidates=True)
                 self.assertEqual(result.data["item_count"], 0)
 
-    def test_cosine_boundary_stable_ties_and_invalid_vectors(self):
+    def test_stable_ties(self):
         base = guidance_events()
-        self.assertEqual(self.guidance(base,
-            embedder=lambda texts: [[1., 0.], [1., math.sqrt(15)]]).data["item_count"], 1)
-        self.assertEqual(self.guidance(base,
-            embedder=lambda texts: [[1., 0.], [.249, math.sqrt(1 - .249 ** 2)]]).data["item_count"], 0)
-        for vectors in ([], [[0., 0.], [1., 0.]], [[1., 0.], [float("nan"), 0.]],
-                        [[1., 0.], [1.]], [[1., 0.], [float("inf"), 1.]]):
-            with self.subTest(vectors=vectors), self.assertRaises(RuntimeError):
-                self.guidance(base, embedder=lambda texts: vectors)
         other = guidance_events(definition(statement="Another rule."), 20)
         result = self.guidance(list(reversed(base + other)))
         self.assertEqual([r["rule_id"] for r in result.data["rules"]], sorted([base[0].rule_id, other[0].rule_id]))
@@ -583,7 +576,6 @@ class SelfContainedCommandTests(GroundedFixture):
                              self.collection.rows["source-1"]["text"])
             code, result, err = self.invoke("explain", None, "--rule-id", proposal.rule_id)
             self.assertEqual((code, result["status"]), (0, "ok"), err)
-            self.collection.embedding_function = lambda texts: [[1., 0.] for _ in texts]
             code, result, err = self.invoke("guidance", None, "--repository", "owner/repo",
                 "--task", "regression", "--include-candidates")
             self.assertEqual((code, result.get("item_count")), (0, 1), err)
@@ -918,7 +910,6 @@ class SelfContainedCommandTests(GroundedFixture):
         self.collection.query = lambda **kwargs: {
             "ids": [["source-1"]], "documents": [[self.refs[0]["quote"]]],
             "metadatas": [[self.collection.rows["source-1"]["metadata"]]]}
-        self.collection.embedding_function = lambda texts: [[1., 0.] for _ in texts]
         code, result, err = self.invoke("validate", None, "--rule-id", self.proposal().rule_id,
             "--contrast-query", "When does this fail?", "--out", str(Path(self.tmp.name, "corrupt-packet.json")))
         self.assertEqual((code, result.get("code")), (1, "corrupt_capture"), err)

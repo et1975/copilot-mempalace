@@ -45,13 +45,6 @@ class GroundedFixture(unittest.TestCase):
         self.storage_patch = hub_patch(self.path, self.collection)
         self.storage_patch.start()
         self.addCleanup(self.storage_patch.stop)
-        from dream_procedural_palace import local_embedder
-        from types import SimpleNamespace
-        def embedder():
-            if hasattr(self.collection, "embedding_function"):
-                return SimpleNamespace(_forward=self.collection.embedding_function)
-            return local_embedder()
-        self.enterContext(patch("dream_procedural_palace.local_embedder", side_effect=embedder))
         p = patch.dict(os.environ, {"COPILOT_SESSION_STORE": self.store})
         p.start()
         self.addCleanup(p.stop)
@@ -207,7 +200,6 @@ class GroundingTests(GroundedFixture):
         self.collection.query = lambda **kwargs: {
             "ids": [ids], "documents": [[self.collection.rows[i]["text"] for i in ids]],
             "metadatas": [[self.collection.rows[i]["metadata"] for i in ids]]}
-        self.collection.embedding_function = lambda texts: [[1., 0.] for _ in texts]
         os.unlink(self.store)
         before = deepcopy(self.collection.rows)
         with patch("dream_procedural_validate._session_repository", side_effect=AssertionError("host")):

@@ -360,7 +360,6 @@ class DeliveryCommandTests(GroundedFixture):
         for number, ref in enumerate(self.refs[:3], 10):
             self.publish(parse_event(event_data("outcome", number,
                 source_session_id=ref["session_id"], evidence=[ref])))
-        self.collection.embedding_function = lambda texts: [[1., 0.] for _ in texts]
 
     def offer(self, mode="established"):
         root, args, request = self.inputs(mode)
@@ -374,6 +373,8 @@ class DeliveryCommandTests(GroundedFixture):
         self.establish()
         before = deepcopy(self.collection.rows)
         root, args, packet = self.offer()
+        self.assertEqual(packet["guidance"]["ranking_strategy"], "embedder")
+        self.assertIsNone(packet["guidance"]["embedder_fingerprint"])
         items = packet["guidance"]["rules"]
         fit = applicability(packet["context"], items)
         (root / "fit.json").write_text(canonical_json(fit))
@@ -401,6 +402,17 @@ class DeliveryCommandTests(GroundedFixture):
         code, result, err = self.invoke_delivery("use-check", *args,
             "--packet", str(root / "packet.json"), "--rule-id", packet["guidance"]["rules"][0]["rule_id"])
         self.assertEqual((code, result["status"], result["items"]), (0, "withheld", []), err)
+
+    def test_long_constraints_do_not_push_task_out_of_hub_query(self):
+        from unittest.mock import patch
+        self.establish()
+        context = case()[1]["context"]
+        context["constraints"] = ["x" * 500]
+        with patch.object(self.collection, "search", wraps=self.collection.search) as search:
+            guidance = delivery().refresh_guidance(self.path, context, NOW)
+        self.assertEqual(guidance["item_count"], 1)
+        self.assertIn(context["task"], search.call_args.kwargs["query"])
+        self.assertEqual(context["constraints"], ["x" * 500])
 
     def test_actual_harm_retirement_conflict_and_staleness_invalidate_unchanged_task(self):
         from dream_procedural import parse_event
@@ -451,7 +463,6 @@ class DeliveryCommandTests(GroundedFixture):
 
     def test_candidates_require_both_explicit_mode_and_trial_consent(self):
         self.publish(self.proposal(), self.review())
-        self.collection.embedding_function = lambda texts: [[1., 0.] for _ in texts]
         root, args, packet = self.offer()
         self.assertEqual(packet["guidance"]["item_count"], 0)
         (root / "packet.json").unlink()

@@ -547,7 +547,7 @@ class InstalledFeedbackTests(FeedbackFixture):
                          patch.object(dream_palace, "ensure_firewall_schema", side_effect=AssertionError("schema")), \
                          patch("dream_sessions.default_store_path", side_effect=AssertionError("host")), \
                          patch("dream_procedural_validate._session_repository", side_effect=AssertionError("host")), \
-                         patch("dream_procedural_palace.local_embedder", side_effect=AssertionError("embedder")):
+                         patch("dream_procedural_store.HubStore.search", side_effect=AssertionError("ranking")):
                         for label, ref in (("raw", raw_ref), ("witness", self.refs[1])):
                             code, result, error = self.feedback_cli(f"{label}-{suffix}.json",
                                 selection=self.selection([ref]), store=False)

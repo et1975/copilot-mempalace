@@ -191,7 +191,14 @@ class DrawerCollection:
     def __init__(self, rows=None):
         self.rows = rows if rows is not None else {}
 
-    def search(self, *, wing, query, limit, room=None):
+    def search(self, *, wing, query, limit, room=None, candidate_strategy=None):
+        if candidate_strategy == "vector":
+            return {"results": [
+                {"drawer_id": row["metadata"].get("parent_drawer_id", key),
+                 "text": row["text"], "wing": wing, "room": room, "similarity": 1.}
+                for key, row in self.rows.items()
+                if row["metadata"].get("wing") == wing and row["metadata"].get("room") == room
+            ][:limit]}
         if hasattr(self, "query"):
             result = self.query(where={"$and": [{"wing": wing}, {"room": room}]},
                                 n_results=limit, query_texts=[query])

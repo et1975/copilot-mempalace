@@ -28,7 +28,13 @@ def validate_guidance(raw: bytes, repository: str, *, mode="established",
     data = strict_json(serialized)
     fields = {"policy_version", "as_of", "repository", "status", "item_count", "omitted_count",
               "rules", "anti_patterns", "trials"}
-    require(isinstance(data, dict) and data.keys() == fields, "invalid guidance fields")
+    # Historical v1 packets predate ranking provenance. Never accept half a pair.
+    ranked = fields | {"ranking_strategy", "embedder_fingerprint"}
+    require(isinstance(data, dict) and data.keys() in (fields, ranked), "invalid guidance fields")
+    if "ranking_strategy" in data:
+        require(data["ranking_strategy"] == "embedder" and
+                (data["embedder_fingerprint"] is None or text(data["embedder_fingerprint"])),
+                "invalid guidance ranking provenance")
     require(repository_key(repository) == repository and data["repository"] == repository,
             "guidance repository scope mismatch")
     require(mode in {"established", "approved_candidate_trial"}, "invalid guidance mode")
@@ -69,6 +75,8 @@ def validate_guidance(raw: bytes, repository: str, *, mode="established",
                     "invalid rule exceptions")
             require(all(type(item[k]) in (int, float) and math.isfinite(item[k])
                         for k in ("effective_score", "relevance")), "invalid guidance scores")
+            if "ranking_strategy" in data:
+                require(-1 <= item["relevance"] <= 1, "invalid vector similarity")
             require(isinstance(item["latest_validation"], str)
                     and utc_datetime(item["latest_validation"]) <= generated_at,
                     "future or unavailable guidance validation")

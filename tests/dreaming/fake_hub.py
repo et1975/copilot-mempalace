@@ -11,7 +11,19 @@ from unittest.mock import patch
 import pytest
 
 from dream_hub import HubResult
-from dream_procedural_store import HubStore
+from dream_procedural_store import HubStore, SearchScores
+
+
+class FixedSearch:
+    """Deterministic search boundary for isolated projection/replay tests."""
+
+    def __init__(self, scores=None):
+        self.scores = scores or {}
+        self.seen = []
+
+    def search(self, wing, room, query, events):
+        self.seen.extend(events)
+        return SearchScores({e.rule_id: self.scores.get(e.rule_id, 1.) for e in events}, None)
 
 
 def _server():

@@ -12,6 +12,7 @@ from uuid import UUID
 import pytest
 
 import dream_palace
+from fake_hub import FixedSearch
 from delivery_fixtures import applicability, case
 from dream_metadata import canonical_json
 from dream_procedural import Policy, event_to_data, parse_event, project_rules
@@ -29,7 +30,7 @@ def ranked(events, *, at=NOW, repository="owner/repo", include_candidates=True):
     return get_task_guidance(
         project_rules(events, as_of=at, policy=Policy()),
         task="Fix a reproducible defect with a focused regression test.",
-        repository=repository, embedder=lambda texts: [[1.0, 0.0] for _ in texts],
+        repository=repository, store=FixedSearch(), wing="w",
         limits=GuidanceLimits(max_items=1), as_of=at,
         include_candidates=include_candidates,
     ).data
@@ -95,7 +96,7 @@ def test_foreign_proven_support_never_becomes_target_trial_or_target_credit():
 
 
 class InstalledTrialTests(GroundedFixture):
-    """Real CLI, source admission, SQLite storage, handlers and offline MiniLM."""
+    """Real CLI, source admission, handlers and isolated hub ranking."""
 
     def setUp(self):
         super().setUp()

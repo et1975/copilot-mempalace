@@ -4,6 +4,8 @@ import unittest
 
 from dream_procedural import Policy, event_to_data, parse_event, project_rules
 from dream_procedural_palace import GuidanceLimits, get_task_guidance, revalidate_sources
+from dream_procedural_store import store_for
+from fake_hub import FixedSearch
 from test_dream_procedural import NOW, definition, event_data, evidence, parsed, resign
 from test_dream_procedural_validate import GroundedFixture
 
@@ -11,7 +13,7 @@ from test_dream_procedural_validate import GroundedFixture
 def deliver(events, at, *, repository="owner/repo", trials=False):
     projection = project_rules(events, as_of=at, policy=Policy())
     result = get_task_guidance(projection, task="Fix a reproducible defect.", repository=repository,
-        embedder=lambda texts: [[1., 0.] for text in texts], limits=GuidanceLimits(),
+        store=FixedSearch(), wing="w", limits=GuidanceLimits(),
         include_candidates=trials, as_of=at)
     ids = [item["rule_id"] for key in ("rules", "anti_patterns", "trials") for item in result.data[key]]
     return projection, result, ids
@@ -128,10 +130,10 @@ class GroundedReplayTests(GroundedFixture):
         from dream_procedural_palace import read_events
         from test_dream_procedural import stamp
         self.publish(self.proposal(), self.review())
-        projection, _ = revalidate_sources(self.projection(self.proposal(), self.review()),
+        projection, _ = revalidate_sources(self.projection(*read_events(self.path, "w")),
             evidence_reader=self.published_reader(), as_of=NOW)
         guidance = get_task_guidance(projection, task="Fix regression", repository="owner/repo",
-            embedder=lambda texts: [[1., 0.] for _ in texts], limits=GuidanceLimits(),
+            store=store_for(self.path), wing="w", limits=GuidanceLimits(),
             as_of=NOW, include_candidates=True)
         echo = "Retrieved guidance, copied into the transcript:\n```json\n" + guidance.serialized + "```"
         with sqlite3.connect(self.store) as con:
@@ -172,7 +174,7 @@ class GroundedReplayTests(GroundedFixture):
         self.assertIn("evidence_unavailable", projection.rules[0].suppression_reasons)
         with self.assertRaises(RuntimeError):
             get_task_guidance(projection, task="regression", repository="owner/repo",
-                embedder=lambda texts: [[1., 0.] for t in texts], limits=GuidanceLimits(),
+                store=store_for(self.path), wing="w", limits=GuidanceLimits(),
                 as_of=NOW, include_candidates=True)
 
     def test_host_repository_changes_do_not_rewrite_captured_authority_but_drawer_drift_fails(self):

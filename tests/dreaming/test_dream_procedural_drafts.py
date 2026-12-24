@@ -72,7 +72,7 @@ class StatusTests(DraftFixture):
         before = deepcopy(self.collection.rows)
         with patch("dream_procedural_validate._session_repository", side_effect=AssertionError("host")), \
              patch.object(dream_palace, "MempalaceWriter", side_effect=AssertionError("writer")), \
-             patch("dream_procedural_palace.local_embedder", side_effect=AssertionError("embedder")):
+             patch("dream_procedural_store.HubStore.search", side_effect=AssertionError("ranking")):
             code, result, error = self.run_command("status")
         self.assertEqual(code, 0, error)
         self.assertEqual((result["schema_version"], result["readiness"]), (1, "no_rules"))

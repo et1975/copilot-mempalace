@@ -12,15 +12,13 @@ from datetime import datetime, timezone
 from html import escape
 import os
 import re
-import math
-from pathlib import Path
 from typing import Callable, Iterable, Literal
 
 import dream_palace
 from dream_lib import ProtectionUnavailable
 from dream_metadata import canonical_json, is_procedural_record
 from dream_procedural_store import event_history, HubStore, original_drawer, store_for, StorageIntegrity
-from dream_procedural import (ProceduralEvent, Projection, Policy, ProposalPayload, ReviewPayload,
+from dream_procedural import (ProceduralEvent, Projection, Policy, ProposalPayload, ReviewPayload, RuleProjection,
                               DreamVerdictPayload, OutcomePayload, event_evidence, event_to_data, parse_event, project_rules,
                               repository_key, to_data, utc_datetime)
 
@@ -41,66 +39,33 @@ RECORD_MARKERS = {
 }
 
 
-def embed_texts(collection, texts: list[str]) -> list[list[float]]:
-    """Existing palace embedding space, offline only; reject unusable vectors."""
-    # Set before lazy embedder resolution. No fallback model or installation.
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    dimension = None
-    try:
-        from mempalace.backends.embedding_wrapper import EmbeddingCollection
-        if collection is None:
-            vectors = local_embedder()._forward(texts)
-        elif isinstance(collection, EmbeddingCollection):
-            identity = collection.get_stored_embedder_identity()
-            if identity is None or identity.model_name != "minilm":
-                raise RuntimeError("palace embedding identity is unknown or unsupported")
-            dimension = identity.dimension or None
-            embedder = local_embedder()
-            # MiniLM's __call__ includes a download/extract path even with HF
-            # offline set. Use its existing forward pass, never that bootstrap.
-            vectors = embedder._forward(texts)
-        else:
-            vectors = dream_palace._resolve_embed_fn(collection)(texts)
-    except Exception as exc:
-        raise RuntimeError(f"installed palace embedder unavailable: {exc}") from exc
-    vectors = checked_vectors(vectors, len(texts))
-    if dimension is not None and len(vectors[0]) != dimension:
-        raise RuntimeError("palace embedding identity dimension mismatch")
-    return vectors
+@dataclass(frozen=True)
+class Ranked:
+    items: tuple[tuple[RuleProjection, float], ...]
+    strategy: Literal["embedder"]
+    embedder_fingerprint: str | None
 
 
-def local_embedder():
-    """Require the verified installed local MiniLM cache; no remote fallback."""
-    from mempalace.embedding import current_model_name, get_embedding_function
-    if current_model_name() != "minilm":
-        raise RuntimeError("procedural offline embedding supports installed minilm only")
-    from chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2 import ONNXMiniLM_L6_V2
-    root = Path(ONNXMiniLM_L6_V2.DOWNLOAD_PATH) / ONNXMiniLM_L6_V2.EXTRACTED_FOLDER_NAME
-    required = ("config.json", "model.onnx", "special_tokens_map.json", "tokenizer_config.json",
-                "tokenizer.json", "vocab.txt")
-    if not all((root / name).is_file() for name in required):
-        raise RuntimeError("installed minilm cache incomplete; procedural commands never download models")
-    return get_embedding_function()
-
-
-def checked_vectors(vectors, count):
-    try:
-        vectors = [list(map(float, v)) for v in vectors]
-    except (ValueError, TypeError, OverflowError) as exc:
-        raise RuntimeError("invalid embedding values") from exc
-    if len(vectors) != count or not vectors or not vectors[0] or any(
-            len(v) != len(vectors[0]) or not all(math.isfinite(x) for x in v)
-            or not math.isfinite(math.hypot(*v)) or math.hypot(*v) == 0 for v in vectors):
-        raise RuntimeError("invalid embedding dimensions, values or norm")
-    return vectors
+def rank(rules, query, *, store, wing, policy) -> Ranked:
+    """Rank verified definitions, not the outcomes or reviews attached to them."""
+    eligible = [rule for rule in rules if rule.eligible]
+    if not eligible:
+        return Ranked((), "embedder", None)
+    proposals = [event for rule in eligible for event in rule.events
+                 if isinstance(event.payload, ProposalPayload)]
+    scores = store.search(_wing(wing), ROOM_EVENTS, query, proposals)
+    threshold = policy.min_similarity.get(scores.embedder_fingerprint)
+    items = [(rule, scores.by_rule[rule.rule_id]) for rule in eligible
+             if rule.rule_id in scores.by_rule and
+             (threshold is None or scores.by_rule[rule.rule_id] >= threshold)]
+    items.sort(key=lambda item: (-item[1], -item[0].score.effective_score, item[0].rule_id))
+    return Ranked(tuple(items), "embedder", scores.embedder_fingerprint)
 
 
 @dataclass(frozen=True)
 class GuidanceLimits:
     max_items: int = 5
     max_chars: int = 6000
-    min_similarity: float = .25
     max_bytes: int | None = None
 
     def __post_init__(self):
@@ -108,8 +73,6 @@ class GuidanceLimits:
             raise ValueError("guidance max_items must be between one and five")
         if type(self.max_chars) is not int or not 512 <= self.max_chars <= 6000:
             raise ValueError("guidance max_chars must be between 512 and 6000")
-        if not math.isfinite(self.min_similarity) or not .25 <= self.min_similarity <= 1:
-            raise ValueError("guidance similarity threshold must be between .25 and one")
         if self.max_bytes is not None and (type(self.max_bytes) is not int or self.max_bytes < 512):
             raise ValueError("guidance max_bytes must be at least 512")
 
@@ -178,9 +141,9 @@ def revalidate_sources(projection: Projection, *, evidence_reader, as_of: dateti
     return replace(projection, rules=tuple(states)), diagnostics
 
 
-def get_task_guidance(projection: Projection, *, task: str, repository: str, embedder,
+def get_task_guidance(projection: Projection, *, task: str, repository: str, store, wing: str,
                       limits: GuidanceLimits, as_of: datetime,
-                      include_candidates: bool = False) -> GuidanceResult:
+                      include_candidates: bool = False, policy: Policy = Policy()) -> GuidanceResult:
     """Rank a source-revalidated projection; count and budget the actual JSON."""
     from dream_procedural_validate import EvidenceUnavailable
     repository = repository_key(repository)
@@ -197,25 +160,12 @@ def get_task_guidance(projection: Projection, *, task: str, repository: str, emb
         raise EvidenceUnavailable("scoped rule source integrity/availability failed; inspect explain")
     eligible = [s for s in scoped if s.eligible and
                 (s.maturity in {"established", "proven"} or include_candidates)]
-    ranked = []
-    if eligible:
-        texts = [task, *[s.definition.statement for s in eligible]]
-        try:
-            vectors = checked_vectors(embedder(texts), len(texts))
-        except Exception as exc:
-            raise RuntimeError(f"guidance embedding unavailable: {exc}") from exc
-        query = vectors[0]
-        qnorm = math.hypot(*query)
-        for state, vector in zip(eligible, vectors[1:]):
-            norm = math.hypot(*vector)
-            relevance = math.fsum((a / qnorm) * (b / norm) for a, b in zip(query, vector))
-            if relevance >= limits.min_similarity:
-                ranked.append((state, relevance))
-    ranked.sort(key=lambda item: (-item[1], -item[0].score.effective_score, item[0].rule_id))
-    selected = ranked[:limits.max_items]
+    ranked = rank(eligible, task, store=store, wing=wing, policy=policy)
+    selected = list(ranked.items[:limits.max_items])
 
     def bundle(items):
-        data = {"policy_version": Policy().version, "as_of": to_data(as_of), "repository": repository,
+        data = {"policy_version": policy.version, "as_of": to_data(as_of), "repository": repository,
+                "ranking_strategy": ranked.strategy, "embedder_fingerprint": ranked.embedder_fingerprint,
                 "status": "ok" if items else ("no_rules" if not scoped else "no_eligible_rules"),
                 "item_count": len(items), "omitted_count": len(scoped) - len(items),
                 "rules": [], "anti_patterns": [], "trials": []}

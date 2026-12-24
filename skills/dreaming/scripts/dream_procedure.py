@@ -289,7 +289,7 @@ def _execute(args):
         return result
     from dream_procedural import repository_key
     from dream_procedural_palace import (
-        GuidanceLimits, embed_texts, explain_rule, get_task_guidance, revalidate_sources,
+        GuidanceLimits, explain_rule, get_task_guidance, revalidate_sources,
     )
     repository = repository_key(args.repository) if args.command == "guidance" else None
     projection, diagnostics = revalidate_sources(projection, evidence_reader=reader,
@@ -297,7 +297,7 @@ def _execute(args):
     if args.command == "explain":
         return explain_rule(projection, args.rule_id, as_of=as_of, source_diagnostics=diagnostics)
     result = get_task_guidance(projection, task=args.task, repository=repository,
-        embedder=lambda texts: embed_texts(None, texts),
+        store=store_for(palace), wing=args.wing,
         limits=GuidanceLimits(args.max_items, args.max_chars, max_bytes=args.max_bytes), as_of=as_of,
         include_candidates=args.include_candidates)
     return result.data

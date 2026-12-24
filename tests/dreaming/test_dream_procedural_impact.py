@@ -34,7 +34,7 @@ class ImpactTests(GroundedFixture):
     def test_empty_report_distinguishes_recorded_absence_from_unmeasured_usage(self):
         before = deepcopy(self.collection.rows)
         with patch.object(dream_palace, "MempalaceWriter", side_effect=AssertionError("writer")), \
-             patch("dream_procedural_palace.local_embedder", side_effect=AssertionError("embedder")), \
+             patch("dream_procedural_store.HubStore.search", side_effect=AssertionError("ranking")), \
              patch("dream_procedural_validate._session_repository", side_effect=AssertionError("host")):
             code, result, err = invoke(self.path)
         self.assertEqual(code, 0, err)
@@ -222,7 +222,7 @@ def test_real_chroma_inventory_reads_live_wal_and_rejects_invalid_history(chroma
         with patch.object(dream_palace, "procedural_collection", side_effect=AssertionError("advice backend")), \
              patch.object(dream_palace, "MempalaceWriter", side_effect=AssertionError("writer")), \
              patch("chromadb.PersistentClient", side_effect=AssertionError("persistent client")), \
-             patch("dream_procedural_palace.local_embedder", side_effect=AssertionError("embedder")):
+             patch("dream_procedural_store.HubStore.search", side_effect=AssertionError("ranking")):
             inventory = _inventory(store_for(path), "w")
             code, result, err = invoke(path)
         assert inventory["events"] == {"physical": 2, "logical": 1}

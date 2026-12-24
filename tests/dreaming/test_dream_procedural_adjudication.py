@@ -473,7 +473,7 @@ class FeedbackFlowTests(AdjudicationFixture):
         with patch("dream_procedural_validate.AdmissionReader.persist",
                    side_effect=AssertionError("capture persistence")), \
              patch("dream_palace.ensure_firewall_schema", side_effect=AssertionError("schema")), \
-             patch("dream_procedural_palace.local_embedder", side_effect=AssertionError("embedding")):
+             patch("dream_procedural_store.HubStore.search", side_effect=AssertionError("ranking")):
             self.assertEqual(self.adjudicate_cli(packet)[0], 0)
         self.assertEqual(self.collection.rows, before)
 
@@ -693,7 +693,7 @@ class InstalledAdjudicationTests(AdjudicationFixture):
                          patch.object(dream_palace, "ensure_firewall_schema", side_effect=AssertionError("schema")), \
                          patch("dream_sessions.default_store_path", side_effect=AssertionError("hidden host")), \
                          patch("dream_procedural_validate._session_repository", side_effect=AssertionError("host")), \
-                         patch("dream_procedural_palace.local_embedder", side_effect=AssertionError("embedding")):
+                         patch("dream_procedural_store.HubStore.search", side_effect=AssertionError("ranking")):
                         for label, ref in (("raw", raw_ref), ("witness", self.refs[1])):
                             code, packet, error = self.cli("feedback-prepare",
                                 "--input", self.artifact("selected.json", self.selection([ref])),
