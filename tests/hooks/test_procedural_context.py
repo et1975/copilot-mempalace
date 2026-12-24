@@ -1764,6 +1764,28 @@ def test_zero_config_resume_invalidates_unfinished_search(automatic):
     assert [args[0] for args in hook.recorded_calls()] == ["precheck"]
 
 
+def test_discovery_timeout_reserves_cleanup_and_revokes_pending_search(automatic, monkeypatch):
+    from handlers import procedural
+
+    for mode in ("start", "prompt", "before-tool"):
+        automatic.invoke(mode, config=False)
+    for key, value in automatic.env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.chdir(automatic.repo)
+    timeouts = []
+
+    def stalled_git(*args, timeout):
+        timeouts.append(timeout)
+        raise TimeoutError
+
+    monkeypatch.setattr(procedural.adapter, "run_child", stalled_git)
+    payload = procedural.Payload.parse(encode(automatic.event("prompt")).encode(), "user_prompt")
+    assert procedural.run(payload, {}, procedural.Deadline(300)) is None
+    assert len(timeouts) == 1 and 0 < timeouts[0] <= .15
+    assert not automatic.invoke("after-tool", config=False).stdout
+    assert [args[0] for args in automatic.recorded_calls()] == ["precheck"]
+
+
 def test_cold_start_no_pointer_no_draft(automatic):
     hook = automatic
     hook.env["COPILOT_MEMPALACE_HOOKS_DISABLE"] = "save"

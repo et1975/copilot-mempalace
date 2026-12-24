@@ -39,16 +39,19 @@ _GITHUB_ORIGIN = re.compile(
     r"([a-z0-9]+(?:-[a-z0-9]+)*)/([a-z0-9_.-]+)", re.ASCII | re.IGNORECASE)
 
 
-def derive_repository(cwd: Path) -> RepoScope | Abstain:
+def derive_repository(cwd: Path, deadline: Deadline | None = None) -> RepoScope | Abstain:
     """Zero-config fallback only; configured worktrees keep their explicit scope."""
-    deadline = Deadline(1000)
+    discovery = Deadline(1000)
 
     def git(*args: str) -> bytes:
         # Discover the worktree from cwd, but preserve Git's configured URL rewrites.
         command = ["env", "-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_COMMON_DIR",
                    "-u", "GIT_CONFIG",
                    "git", "--no-pager", *args]
-        return adapter.run_child(command, cwd, 16384, timeout=deadline.remaining_ms() / 1000)
+        remaining = discovery.remaining_ms()
+        if deadline is not None:
+            remaining = min(remaining, deadline.remaining_ms() - 150)
+        return adapter.run_child(command, cwd, 16384, timeout=remaining / 1000)
 
     try:
         root = Path(os.fsdecode(git("rev-parse", "--show-toplevel").removesuffix(b"\n")))
@@ -355,7 +358,7 @@ def _automatic(event: adapter.Event, deadline: Deadline) -> adapter.Config | Non
         return None
 
     cwd = Path(event.payload.get("cwd") or Path.cwd())
-    scope = derive_repository(cwd)
+    scope = derive_repository(cwd, deadline)
     if isinstance(scope, Abstain) or Path.cwd() not in (scope.root, cwd.resolve()):
         _latch(path, event, "no_repo")
         return None
