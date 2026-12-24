@@ -48,6 +48,10 @@ from _hooklib.payload import MAX_INPUT, Payload, normalize_event, parse_json
 
 
 HANDLER_MODULES = ("reflex", "steering", "procedural", "save")
+LEGACY_REGISTRATIONS = {
+    "reflex": "palace-reflex.json", "steering": "task-steering.json",
+    "procedural": "procedural-context.json", "save": "mempalace-save.json",
+}
 CONTEXT_LIMIT = 8192
 # The tightest default slot (user_prompt) leaves 200 ms for startup and exit.
 EXIT_RESERVE_MS = 100
@@ -102,9 +106,11 @@ def _settings(data: dict, error: str | None = None) -> DispatchConfig:
         entry = entries.get(name, {})
         if not isinstance(entry, dict) or set(entry) - {"enabled", "budget_ms", "config"}:
             raise ValueError("invalid handler settings")
-        config = entry.get("config", {})
-        enabled = entry.get("enabled", name in ("reflex", "save") or
-                            (name == "procedural" and bool(config)))
+        base = defaults.DEFAULT_HANDLERS[name]
+        config = entry.get("config", base.get("config", {}).copy())
+        enabled = entry.get("enabled", base["enabled"])
+        if error and name in ("procedural", "steering"):
+            enabled = False
         budgets = entry.get("budget_ms", {})
         if not isinstance(config, dict) or not isinstance(enabled, bool) or not isinstance(budgets, dict):
             raise ValueError("invalid handler options")
@@ -124,33 +130,33 @@ def _settings(data: dict, error: str | None = None) -> DispatchConfig:
 
 def load_config(path: Path | None = None) -> DispatchConfig:
     """Read an optional private JSON file; never trust a public or linked config."""
+    explicit = path is not None or "COPILOT_MEMPALACE_HOOKS_CONFIG" in os.environ
     try:
         if path is None:
-            home = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
-            path = Path(os.environ.get("COPILOT_MEMPALACE_HOOKS_CONFIG")
-                        or home / "hooks" / "mempalace-hooks.config.json")
+            path = (Path(os.environ["COPILOT_MEMPALACE_HOOKS_CONFIG"]) if explicit else
+                    defaults.copilot_home() / "hooks" / "mempalace-hooks.config.json")
         data = parse_json(state.read_private(path.absolute()))
         if "version" not in data:
             raise ValueError("missing configuration version")
         return _settings(data)
     except FileNotFoundError:
-        return _settings({})
+        return _settings({}, "FileNotFoundError" if explicit else None)
     except (OSError, ValueError, KeyError, RuntimeError, AttributeError) as exc:
         return _settings({}, type(exc).__name__)
 
 
-def _warn_once(root: Path | None, error: str) -> None:
+def _warn_once(root: Path | None, kind: str, error: str, message: str) -> None:
     if root is None:
         return
     try:
         with state.locked_state(root, "dispatch-warnings.json") as warnings:
-            if warnings.get("invalid_config"):
+            if warnings.get(kind):
                 return
-            warnings["invalid_config"] = True
+            warnings[kind] = True
     except (OSError, ValueError):
         return
-    diagnostics.record(root, "dispatch", "invalid_config", error)
-    print("mempalace: invalid hooks config; steering and procedural disabled", file=sys.stderr)
+    diagnostics.record(root, "dispatch", kind, error)
+    print(f"mempalace: {message}", file=sys.stderr)
 
 
 def _child(channel, handler: Handler, payload: Payload, config: dict, deadline: Deadline) -> None:
@@ -218,8 +224,16 @@ def _route(payload: Payload, settings: DispatchConfig, handlers: Sequence[Handle
     event = payload.event
     root = defaults.state_root(payload.session_id)
     if settings.error:
-        _warn_once(root, settings.error)
+        _warn_once(root, "invalid_config", settings.error,
+                   "invalid hooks config; steering and procedural disabled")
     disabled = {s.strip() for s in os.environ.get("COPILOT_MEMPALACE_HOOKS_DISABLE", "").split(",")}
+    directory = Path(os.environ.get("COPILOT_HOOK_DIR") or Path(__file__).parent)
+    legacy = {name: file for name, file in LEGACY_REGISTRATIONS.items() if (directory / file).is_file()}
+    if legacy:
+        disabled.update(legacy)
+        files = ", ".join(legacy.values())
+        _warn_once(root, "legacy_registration", files,
+                   f"remove legacy registrations ({files}); skipping duplicate handlers")
     supplied = {h.name: h for h in handlers} if handlers is not None else None
     blocks = []
     used = 0

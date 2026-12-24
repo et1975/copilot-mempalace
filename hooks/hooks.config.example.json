@@ -1,6 +1,9 @@
 {
   "version": 1,
   "handlers": {
+    "reflex": {"enabled": true},
+    "save": {"enabled": true},
+    "procedural": {"enabled": true, "config": {"mode": "guidance_drafts"}},
     "steering": {
       "enabled": false,
       "budget_ms": {

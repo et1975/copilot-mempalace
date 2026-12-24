@@ -1,6 +1,7 @@
-"""Route guidance and Stop/PreCompact review pointers through the configured CLI."""
+"""Discover a scoped CLI on session start or use an explicit legacy mapping."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -175,6 +176,12 @@ def _guard_path(event: adapter.Event) -> Path:
     return root / f"procedural-{adapter.digest(event.session_id)}.json"
 
 
+def _unavailable_path(event: adapter.Event) -> Path:
+    # Never put prompts or pairing data outside the session on discovery failure.
+    return (defaults.copilot_home() / "hooks-state/mempalace" /
+            f"unavailable-{adapter.digest(event.session_id)}.json")
+
+
 def _revoke_pairing(guard: dict, event: adapter.Event) -> None:
     path = adapter.trusted_path(guard.get("pairing"), directory=True, private=True)
     value = parse_json(state.read_private(path / "state.json"))
@@ -188,42 +195,64 @@ def _revoke_pairing(guard: dict, event: adapter.Event) -> None:
                 print("procedural: latched off (shared session)", file=sys.stderr)
 
 
-def session_store(cfg: adapter.Config, event: adapter.Event) -> adapter.State | None:
+def session_store(cfg: adapter.Config, event: adapter.Event,
+                  discovery: str | None = None) -> adapter.State | None:
     """Pin one pairing ledger per host session, independently of configured state roots."""
     path = _guard_path(event)
     scope = cfg.scope
     binding = adapter.digest([str(cfg.state_root), str(scope.root), scope.repository,
                               str(scope.palace), scope.wing, str(scope.session_store)])
     with state.locked_bytes(path.parent, path.name) as (raw, write):
-        if raw is None:
+        guard = {} if raw is None else parse_json(raw)
+        if guard.get("disabled") or _unavailable_path(event).exists():
+            return None
+        if guard.get("discovery") != discovery or guard.get("binding", binding) != binding:
+            # Never let switching back resurrect an old search, receipt or probe.
+            write(adapter.json_bytes({"disabled": True}))
+            if "pairing" in guard:
+                _revoke_pairing(guard, event)
+            return None
+        if "binding" not in guard:
             store = adapter.State(cfg, event)
             try:
-                write(adapter.json_bytes({"binding": binding, "pairing": str(store.path)}))
+                write(adapter.json_bytes({**guard, "binding": binding, "pairing": str(store.path)}))
             except BaseException:
                 store.close()
                 raise
             return store
-        guard = parse_json(raw)
-        if guard.get("disabled"):
-            return None
-        if guard.get("binding") == binding:
-            return adapter.State(cfg, event)
+        return adapter.State(cfg, event)
 
-        # Never let switching back resurrect an old search, receipt or probe.
-        write(adapter.json_bytes({"disabled": True}))
+
+def _revoke_on_contention(event: adapter.Event) -> bool:
+    # The guard is atomically replaced, never rebound. Even when its lock
+    # is busy the last published pairing is safe to revoke.
+    try:
+        guard = parse_json(state.read_private(_guard_path(event)))
+    except FileNotFoundError:
+        return False
+    if not guard.get("disabled") and "pairing" in guard:
         _revoke_pairing(guard, event)
-        return None
+        return True
+    return False
 
 
-def _active(cfg: adapter.Config, event: adapter.Event, deadline: Deadline) -> bool:
-    scope = cfg.scope
-    request = Precheck(cfg.python, cfg.procedure, RepoScope(scope.root, scope.repository),
-                       scope.palace, scope.wing)
+def _active(cfg: adapter.Config, event: adapter.Event, deadline: Deadline,
+            discovery: str | None = None) -> bool:
     store = None
     try:
-        store = session_store(cfg, event)
+        store = session_store(cfg, event, discovery)
         if store is None or store.uncertain():
             return False
+        if discovery is not None:
+            # Discovery has already checked eligibility. Resume still cancels
+            # pending searches and receipts in the resolved pairing ledger.
+            if event.mode == "start":
+                with store.locked() as value:
+                    adapter.invalidate(value)
+            return True
+        scope = cfg.scope
+        request = Precheck(cfg.python, cfg.procedure, RepoScope(scope.root, scope.repository),
+                           scope.palace, scope.wing)
         if event.mode == "start" or shared_session(event):
             result = session_precheck(request, event, deadline, store.locked)
         else:
@@ -240,18 +269,10 @@ def _active(cfg: adapter.Config, event: adapter.Event, deadline: Deadline) -> bo
     except (ValueError, OSError, RecursionError) as error:
         if shared_session(event) or event.mode in ("before-tool", "prompt", "start", "compact"):
             if store is None and isinstance(error, state.StateUnavailable):
-                # The guard is atomically replaced, never rebound. Even when its
-                # lock is busy the last published pairing is safe to revoke.
-                try:
-                    guard = parse_json(state.read_private(_guard_path(event)))
-                except FileNotFoundError:
-                    pass
-                else:
-                    if not guard.get("disabled"):
-                        _revoke_pairing(guard, event)
-                    if shared_session(event):
-                        return False
-                    raise
+                _revoke_on_contention(event)
+                if shared_session(event):
+                    return False
+                raise
             if store is None:
                 store = adapter.State(cfg, event)
             store.mark_uncertain()
@@ -261,8 +282,87 @@ def _active(cfg: adapter.Config, event: adapter.Event, deadline: Deadline) -> bo
             store.close()
 
 
+def _latch(path: Path, event: adapter.Event, reason: str) -> None:
+    with state.locked_bytes(path.parent, path.name) as (raw, write):
+        guard = parse_json(raw) if raw is not None else {}
+        if guard.get("disabled"):
+            return
+        write(adapter.json_bytes({"disabled": True, "latch": reason}))
+        if "pairing" in guard:
+            _revoke_pairing(guard, event)
+            if shared_session(event):
+                return
+        print(f"procedural: latched off ({reason})", file=sys.stderr)
+
+
+def _automatic(event: adapter.Event, deadline: Deadline) -> adapter.Config | None:
+    marker = _unavailable_path(event)
+    if marker.exists():
+        return None
+    root = defaults.state_root(event.session_id)
+    if root is None:
+        _latch(marker, event, "no_state_root")
+        return None
+    path = _guard_path(event)
+    try:
+        guard = parse_json(state.read_private(path))
+    except FileNotFoundError:
+        guard = {}
+    if guard.get("disabled"):
+        return None
+    if shared_session(event):
+        _latch(path, event, "shared session")
+        return None
+    if event.mode != "start" and not guard:
+        return None
+
+    python = defaults.resolve_python()
+    procedure = defaults.resolve_procedure_script()
+    try:
+        if python is None:
+            raise ValueError
+        adapter.trusted_path(str(python.resolve(strict=True)))
+    except (OSError, ValueError):
+        _latch(path, event, "no_mempalace_python")
+        return None
+    try:
+        procedure = adapter.trusted_path(str(procedure))
+    except (OSError, ValueError):
+        _latch(path, event, "no_procedure_script")
+        return None
+
+    cwd = Path(event.payload.get("cwd") or Path.cwd())
+    scope = derive_repository(cwd)
+    if isinstance(scope, Abstain) or Path.cwd() not in (scope.root, cwd.resolve()):
+        _latch(path, event, "no_repo")
+        return None
+    discovery = adapter.digest([str(scope.root), scope.repository, os.getenv("MEMPALACE_PALACE_PATH"),
+                                str(python), str(procedure)])
+    request = Precheck(python, procedure, scope)
+
+    @contextmanager
+    def locked():
+        with state.locked_state(root, path.name) as value:
+            if value and value.get("discovery") != discovery and not value.get("disabled"):
+                value["disabled"] = True
+                if "pairing" in value:
+                    _revoke_pairing(value, event)
+            value.setdefault("discovery", discovery)
+            yield value
+
+    if event.mode == "start" or guard.get("discovery") != discovery:
+        result = session_precheck(request, event, deadline, locked)
+    else:
+        result = request.cached(guard)
+    if not result or not result["has_rules"]:
+        return None
+    resolved = adapter.Scope(scope.root, scope.repository, Path(result["palace"]), result["wing"], None)
+    cfg = adapter.Config(python, procedure, root, resolved)
+    return cfg if _active(cfg, event, deadline, discovery) else None
+
+
 def run(payload: Payload, config: dict, deadline: Deadline) -> str | None:
-    if not config or config.get("mode") == "off" or not state.HAVE_FCNTL:
+    if config.get("mode") == "off" or not state.HAVE_FCNTL or not payload.session_id:
         return None
 
     def runner(argv: list[str], cwd: Path, limit: int, *, stdin: bytes = b"") -> bytes:
@@ -284,15 +384,37 @@ def run(payload: Payload, config: dict, deadline: Deadline) -> str | None:
         context = raw.decode()
 
     try:
-        if "path" in config:
-            adapter.require(len(config) == 1 and adapter.text(config["path"]),
-                            "invalid legacy configuration reference")
-            cfg = adapter.load_config(config["path"], payload.cwd)
+        # Payload already checked the event name against both host dialects.
+        data = dict(payload.data)
+        data.pop("hook_event_name", None)
+        if payload.event == "post_tool_failure":
+            data["error"] = True
+        event = adapter.normalize(_MODES[payload.event], data)
+        if not config or config == {"mode": "guidance_drafts"}:
+            try:
+                cfg = _automatic(event, deadline)
+            except state.StateUnavailable:
+                revoked = _revoke_on_contention(event)
+                if shared_session(event):
+                    # A blocked discovery guard may not have a pairing yet.
+                    if not revoked:
+                        _latch(_unavailable_path(event), event, "shared session")
+                    return None
+                raise
         else:
-            cfg = adapter.config_from_dict(config, payload.cwd)
-        if cfg is None:
+            if "path" in config:
+                adapter.require(len(config) == 1 and adapter.text(config["path"]),
+                                "invalid legacy configuration reference")
+                cfg = adapter.load_config(config["path"], payload.cwd)
+            else:
+                cfg = adapter.config_from_dict(config, payload.cwd)
+            if cfg is None:
+                return None
+            adapter.require(Path.cwd() == cfg.scope.root, "actual hook cwd does not match configured scope")
+            if not _active(cfg, event, deadline):
+                return None
+        if cfg is None or event.mode == "start":
             return None
-        adapter.require(Path.cwd() == cfg.scope.root, "actual hook cwd does not match configured scope")
 
         def validate(raw: bytes, repository: str, procedure: Path) -> dict:
             adapter.require(len(raw) <= adapter.MAX_PACKET, "guidance exceeds byte budget")
@@ -302,15 +424,6 @@ def run(payload: Payload, config: dict, deadline: Deadline) -> str | None:
             adapter.require(result.get("valid") is True, result.get("error", "invalid guidance"))
             return parse_json(raw)
 
-        # Payload already checked the event name against both host dialects.
-        data = dict(payload.data)
-        data.pop("hook_event_name", None)
-        # Failure is authoritative even if the result resembles a success.
-        if payload.event == "post_tool_failure":
-            data["error"] = True
-        event = adapter.normalize(_MODES[payload.event], data)
-        if not _active(cfg, event, deadline) or event.mode == "start":
-            return None
         adapter.handle(cfg, event, runner, publish=publish, validator=validate,
                        format_pointer=format_pointer)
         return context

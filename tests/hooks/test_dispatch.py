@@ -46,14 +46,14 @@ def cli(directory, *args, raw=PRE, event="preToolUse"):
     return json.loads(result.stdout), result.stderr
 
 
-def install_handler(directory, name="reflex", *, body="return 'ok'", kind="inline"):
+def install_handler(directory, name="reflex", *, body="return 'ok'", kind="inline", event="pre_tool"):
     (directory / f"handlers/{name}.py").write_text(f"""
 from dispatch import Handler
 
 def run(payload, config, deadline):
     {body}
 
-HANDLER = Handler({name!r}, frozenset({{"pre_tool"}}), None, {{"pre_tool": 300}}, {kind!r}, run)
+HANDLER = Handler({name!r}, frozenset({{{event!r}}}), None, {{{event!r}: 300}}, {kind!r}, run)
 """)
 
 
@@ -201,12 +201,49 @@ def test_config_path_resolution_flag_env_default(installed, tmp_path, monkeypatc
     assert cli(installed, "--config", flag)[0]["hookSpecificOutput"]["additionalContext"] == "[reflex] flag"
 
 
-def test_missing_config_uses_defaults(tmp_path):
-    cfg = load_config(tmp_path / "absent")
+def test_missing_default_config_enables_procedural_not_steering():
+    cfg = load_config()
     assert cfg.error is None
     assert cfg.handlers["reflex"].enabled and cfg.handlers["save"].enabled
     assert not cfg.handlers["steering"].enabled
+    assert cfg.handlers["procedural"].enabled
+    assert cfg.handlers["procedural"].config == {"mode": "guidance_drafts"}
+
+
+@pytest.mark.parametrize("source", ["flag", "environment"])
+def test_missing_explicit_config_is_not_a_default(tmp_path, monkeypatch, source):
+    path = tmp_path / "absent"
+    if source == "environment":
+        monkeypatch.setenv("COPILOT_MEMPALACE_HOOKS_CONFIG", str(path))
+    cfg = load_config(path if source == "flag" else None)
+    assert cfg.error and cfg.handlers["reflex"].enabled and cfg.handlers["save"].enabled
+    assert not cfg.handlers["steering"].enabled
     assert not cfg.handlers["procedural"].enabled
+
+
+@pytest.mark.parametrize(("name", "legacy"), [
+    ("reflex", "palace-reflex.json"), ("save", "mempalace-save.json"),
+    ("steering", "task-steering.json"), ("procedural", "procedural-context.json"),
+])
+def test_legacy_registration_files_warn_once_and_do_not_double_fire(
+        installed, tmp_path, monkeypatch, name, legacy):
+    monkeypatch.setenv("COPILOT_HOOK_DIR", str(installed))
+    (installed / legacy).write_text("{}")
+    (installed / "fsx.json").write_text("{}")
+    path = write_config(tmp_path / "config", **{name: {"enabled": True}})
+    # Exercise each real event slot, including handlers with no pre-tool registration.
+    event, canonical = {"save": ("agentStop", "agent_stop"),
+                        "steering": ("userPromptSubmitted", "user_prompt")}.get(
+                            name, ("preToolUse", "pre_tool"))
+    install_handler(installed, name, event=canonical, body="open(__file__ + '.ran', 'w').close()")
+    marker = installed / "handlers" / f"{name}.py.ran"
+    _, warning = cli(installed, "--config", path, event=event)
+    assert len(warning.splitlines()) == 1 and legacy.encode() in warning
+    assert cli(installed, "--config", path, event=event)[1] == b""
+    assert not marker.exists()
+    (installed / legacy).unlink()
+    assert cli(installed, "--config", path, event=event)[1] == b""
+    assert marker.exists()
 
 
 def test_explicit_procedural_config_passes_legacy_path_unchanged(tmp_path):

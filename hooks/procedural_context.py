@@ -2,7 +2,8 @@
 """Optional procedural advice and review pointers, never permission decisions.
 
 POSIX only. Native payload schemas follow GitHub's hooks reference, not a claim
-of authenticated host validation. See the opt-in examples; no config is off.
+of authenticated host validation. The dispatcher supplies installed defaults;
+this standalone legacy entry point still requires explicit configuration.
 Only guidance/draft subprocesses run here. Packet pointers are bookkeeping, not
 evidence that the agent read or benefited from a rule.
 """

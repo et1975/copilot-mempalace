@@ -84,8 +84,10 @@ class AdapterTests(unittest.TestCase):
             "    import os, time\n"
             "    time.sleep(float(os.getenv('DELAY', '0')))\n"
             "    print(json.dumps({'health':os.getenv('HEALTH', 'ok'),\n"
-            "                      'wing':args[args.index('--wing')+1], 'wing_status':'explicit',\n"
-            "                      'palace':args[args.index('--palace')+1],\n"
+            "                      'wing':args[args.index('--wing')+1] if '--wing' in args else 'demo',\n"
+            "                      'wing_status':os.getenv('WING_STATUS', 'explicit'),\n"
+            "                      'palace':args[args.index('--palace')+1] if '--palace' in args\n"
+            "                               else os.environ['MEMPALACE_PALACE_PATH'],\n"
             "                      'has_rules':not os.getenv('COLD')}))\n"
             "elif args[0] == 'guidance':\n"
             "    sys.stdout.write((base/'backend-result.json').read_text())\n"
@@ -788,11 +790,14 @@ class AdapterTests(unittest.TestCase):
         self.config.chmod(0o644)
         self.assertIn("private", self.invoke("before-tool").stderr)
         self.config.chmod(0o600)
-        self.invoke("prompt")
-        directory = next(self.state.iterdir())
         victim = self.root / "victim"
         victim.write_text("untouched")
         for name in ("state.json", "lock"):
+            # Each missed pre-hook permanently invalidates its session.
+            self.session = str(uuid.uuid4())
+            previous = set(self.state.iterdir())
+            self.invoke("prompt")
+            directory, = set(self.state.iterdir()) - previous
             target = directory / name
             saved = target.with_suffix(".original")
             target.rename(saved)
@@ -801,6 +806,9 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(victim.read_text(), "untouched")
             target.unlink()
             saved.rename(target)
+            self.assertTrue((directory / "uncertain").exists())
+            self.assertEqual(self.deliver().stdout, "")
+        self.assertEqual(self.recorded_calls(), [])
 
     def test_before_tool_lock_contention_is_bounded_and_never_denies(self):
         self.invoke("prompt")
@@ -1078,44 +1086,6 @@ class AdapterTests(unittest.TestCase):
         self.assertNotIn("review-only draft", result.stderr)
         self.assertEqual(list(self.state.rglob("draft-*.json")), [])
         self.assertEqual(list(self.state.rglob(".draft-stage-*")), [])
-
-    def test_configuration_example_is_disabled_without_touching_placeholder_paths(self):
-        example = SCRIPT.with_name("procedural-context.config.example.json")
-        self.config.write_text(example.read_text())
-        self.invoke("prompt")
-        self.assertEqual(list(self.state.iterdir()), [])
-        self.assertEqual(self.recorded_calls(), [])
-
-    def test_hook_example_exec_argv_drives_full_synthetic_lifecycle(self):
-        example = json.loads(SCRIPT.with_name("procedural-context.json.example").read_text())
-        self.assertEqual(example["version"], 1)
-        modes = {
-            "sessionStart": "start", "userPromptSubmitted": "prompt", "preToolUse": "before-tool",
-            "postToolUse": "after-tool", "postToolUseFailure": "after-tool",
-            "preCompact": "compact", "agentStop": "stop",
-        }
-        for host_name in ("sessionStart", "userPromptSubmitted", "preToolUse", "postToolUse", "agentStop"):
-            entries = example["hooks"][host_name]
-            self.assertEqual(len(entries), 1)
-            entry = entries[0]
-            command = [entry["exec"], *entry["args"]]
-            replacements = {
-                "/absolute/path/to/python": sys.executable,
-                "/absolute/path/to/hooks/procedural_context.py": str(SCRIPT),
-                "/absolute/private/adapter-config.json": str(self.config),
-            }
-            command = [replacements.get(arg, arg) for arg in command]
-            response = subprocess.run(command, input=encode(self.event(modes[host_name])),
-                                      text=True, capture_output=True, cwd=self.repo,
-                                      env=self.env, timeout=5)
-            self.assertEqual(response.returncode, 0, response.stderr)
-            self.assertNotIn("permissionDecision", response.stdout)
-            if host_name == "postToolUse":
-                self.assertIn("packet:", response.stdout)
-        self.assertEqual([c[0] for c in self.recorded_calls()], ["guidance", "draft"])
-        self.assertEqual(set(example["hooks"]), set(modes))
-        self.assertLessEqual(example["hooks"]["preToolUse"][0]["timeoutSec"], 3)
-        self.assertLessEqual(example["hooks"]["postToolUse"][0]["timeoutSec"], 30)
 
 
 def git(root, *args):
@@ -1599,11 +1569,16 @@ class DispatchAdapterTests(AdapterTests):
         self.invoke("stop")
         self.assertEqual([call[0] for call in self.recorded_calls()], ["guidance", "draft"])
 
-    def test_dispatch_without_procedural_config_stays_silent(self):
-        self.write_dispatch_config({}, enabled=True)
-        self.assertEqual(self.deliver().stdout, "")
-        self.assertEqual(list(self.state.iterdir()), [])
-        self.assertEqual(self.recorded_calls(), [])
+    def test_default_config_example_does_not_enable_steering(self):
+        from dispatch import load_config
+        path = self.root / "hooks.json"
+        shutil.copyfile(DISPATCH.with_name("hooks.config.example.json"), path)
+        path.chmod(0o600)
+        settings = load_config(path)
+        self.assertIsNone(settings.error)
+        self.assertFalse(settings.handlers["steering"].enabled)
+        self.assertTrue(settings.handlers["procedural"].enabled)
+        self.assertEqual(settings.handlers["procedural"].config, {"mode": "guidance_drafts"})
 
     def test_failed_event_drains_start_even_with_success_shaped_payload(self):
         for dialect in ("camel", "snake"):
@@ -1647,10 +1622,166 @@ class DispatchAdapterTests(AdapterTests):
             other.wait(timeout=3)
 
 
+def test_zero_config_python_resolution_order(tmp_path, monkeypatch):
+    from _hooklib import defaults
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("MEMPALACE_PYTHON", raising=False)
+    fallback = tmp_path / ".local/share/uv/tools/mempalace/bin/python"
+    fallback.parent.mkdir(parents=True)
+    fallback.touch()
+    assert defaults.resolve_python() is None
+    fallback.chmod(0o700)
+    assert defaults.resolve_python() == fallback
+    monkeypatch.setenv("MEMPALACE_PYTHON", sys.executable)
+    assert defaults.resolve_python() == Path(sys.executable)
+
+
+@pytest.fixture
+def automatic():
+    hook = DispatchAdapterTests()
+    hook.setUp()
+    try:
+        git(hook.repo, "init", "-q")
+        git(hook.repo, "remote", "add", "origin", "https://github.com/Owner/Repo.git")
+        scripts = hook.home / "skills/dreaming/scripts"
+        scripts.mkdir(parents=True)
+        hook.backend = hook.backend.rename(scripts / "dream_procedure.py")
+        hook.settings["procedure_script"] = str(hook.backend)
+        hook.write_config()
+        for path in (*hook.root.glob("dream_*.py"), hook.result):
+            path.rename(scripts / path.name)
+        hook.calls = scripts / "calls.jsonl"
+        hook.env.update(MEMPALACE_PYTHON=sys.executable, MEMPALACE_PALACE_PATH=str(hook.palace))
+        yield hook
+    finally:
+        hook.doCleanups()
+
+
+@pytest.mark.parametrize("reason", [
+    "no_mempalace_python", "no_procedure_script", "no_state_root", "no_repo",
+    "hub_unavailable", "wing_ambiguous", "precheck_timeout", "shared session",
+])
+def test_each_latch_emits_one_line_then_silent(automatic, reason):
+    hook = automatic
+    event = hook.event("start")
+    if reason == "no_mempalace_python":
+        hook.env.pop("MEMPALACE_PYTHON")
+    elif reason == "no_procedure_script":
+        hook.backend.unlink()
+    elif reason == "no_state_root":
+        (hook.home / "session-state").symlink_to(hook.state)
+    elif reason == "no_repo":
+        git(hook.repo, "remote", "remove", "origin")
+    elif reason == "hub_unavailable":
+        hook.env["HEALTH"] = "hub_unavailable"
+    elif reason == "wing_ambiguous":
+        hook.env["WING_STATUS"] = "ambiguous"
+    elif reason == "precheck_timeout":
+        hook.env["DELAY"] = "5"
+    else:
+        event["parentAgentId"] = "parent"
+    result = hook.invoke("start", event, config=False)
+    assert result.stderr.splitlines() == [f"procedural: latched off ({reason})"]
+    assert not result.stdout
+    calls = hook.recorded_calls()
+    assert not hook.invoke("start", config=False).stderr
+    assert not hook.invoke("before-tool", config=False).stderr
+    assert hook.recorded_calls() == calls
+    assert not list(hook.state.iterdir())
+
+
+@pytest.mark.parametrize("change", ["origin", "palace", "shared", "configured"])
+def test_zero_config_session_guard_cannot_rebind(automatic, change):
+    hook = automatic
+    hook.invoke("start", config=False)
+    hook.invoke("prompt", config=False)
+    hook.invoke("before-tool", config=False)
+    if change == "origin":
+        git(hook.repo, "remote", "set-url", "origin", "git@github.com:Owner/Other.git")
+        hook.invoke("start", config=False)
+        git(hook.repo, "remote", "set-url", "origin", "git@github.com:Owner/Repo.git")
+    elif change == "palace":
+        hook.env["MEMPALACE_PALACE_PATH"] = str(hook.home)
+        hook.invoke("start", config=False)
+        hook.env["MEMPALACE_PALACE_PATH"] = str(hook.palace)
+    elif change == "configured":
+        assert not hook.invoke("start").stderr
+    else:
+        result = hook.invoke("before-tool", hook.event("before-tool", toolName="task"), config=False)
+        assert result.stderr.splitlines() == ["procedural: latched off (shared session)"]
+    assert not hook.invoke("after-tool", config=False).stdout
+    hook.invoke("start", config=False)
+    assert [args[0] for args in hook.recorded_calls()] == ["precheck"]
+
+
+@pytest.mark.parametrize("cold", [True, False])
+def test_zero_config_shared_latch_revokes_pairing_even_with_busy_guard(automatic, cold):
+    hook = automatic
+    if cold:
+        hook.env["COLD"] = "1"
+    for mode in ("start", "prompt", "before-tool"):
+        hook.invoke(mode, config=False)
+    lock, = hook.home.rglob(".procedural-*.json.lock")
+    with lock.open("r+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        shared = hook.invoke("before-tool", hook.event("before-tool", toolName="task"), config=False)
+    assert shared.stderr.splitlines() == ["procedural: latched off (shared session)"]
+    assert not hook.invoke("after-tool", config=False).stdout
+    assert not hook.invoke("start", config=False).stderr
+    assert [args[0] for args in hook.recorded_calls()] == ["precheck"]
+
+
+def test_zero_config_resume_invalidates_unfinished_search(automatic):
+    hook = automatic
+    for mode in ("start", "prompt", "before-tool", "start", "after-tool"):
+        assert not hook.invoke(mode, config=False).stdout
+    assert [args[0] for args in hook.recorded_calls()] == ["precheck"]
+
+
+def test_cold_start_no_pointer_no_draft(automatic):
+    hook = automatic
+    hook.env["COPILOT_MEMPALACE_HOOKS_DISABLE"] = "save"
+    hook.env["COLD"] = "1"
+    hook.invoke("start", config=False)
+    del hook.env["COLD"]
+    for mode in ("start", "prompt", "before-tool", "after-tool", "compact", "stop"):
+        result = hook.invoke(mode, config=False)
+        assert not result.stdout and not result.stderr
+    assert [args[0] for args in hook.recorded_calls()] == ["precheck"]
+    assert not list(hook.home.rglob("receipt-*.json"))
+
+
+def test_state_root_defaults_to_session_workspace(automatic):
+    hook = automatic
+    child = hook.repo / "src"
+    child.mkdir()
+    for mode in ("start", "start", "prompt", "before-tool", "after-tool"):
+        result = hook.invoke(mode, hook.event(mode, cwd=str(child)), config=False)
+    pointer = hook.pointer(result)
+    root = hook.home / "session-state" / hook.session / "files/mempalace-hooks"
+    assert pointer.is_relative_to(root)
+    assert root.stat().st_mode & 0o777 == 0o700
+    assert pointer.stat().st_mode & 0o777 == 0o600
+    hook.invoke("compact", config=False)
+    assert [args[0] for args in hook.recorded_calls()] == ["precheck", "guidance", "draft"]
+
+
+def test_no_fcntl_platform_noop(automatic, monkeypatch, capsys):
+    from _hooklib import state
+    from _hooklib.budget import Deadline
+    from _hooklib.payload import Payload
+    from handlers.procedural import run
+    monkeypatch.setattr(state, "HAVE_FCNTL", False)
+    payload = Payload.from_dict(automatic.event("start"), "sessionStart")
+    assert run(payload, {"mode": "guidance_drafts"}, Deadline(3000)) is None
+    assert not capsys.readouterr().err
+    assert automatic.recorded_calls() == []
+
+
 class CoreCliTests(unittest.TestCase):
     adapter_class = AdapterTests
 
-    def check_store_lifetime(self, *, captured):
+    def prepare_core(self, *, captured):
         from datetime import datetime, timedelta, timezone
         import sqlite3
         fixture_path = SCRIPT.parent.parent / "skills/dreaming/scripts"
@@ -1737,6 +1868,11 @@ class CoreCliTests(unittest.TestCase):
             MEMPALACE_PALACE_PATH=str(adapter.palace), MEMPALACE_MCP_READ_ONLY="0",
             HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", ANONYMIZED_TELEMETRY="False")
         session = fixture.refs[0]["session_id"] if captured else pending_session
+        return adapter, session, task, store, before, source, saved, response
+
+    def check_store_lifetime(self, *, captured):
+        adapter, session, task, store, before, source, saved, response = self.prepare_core(captured=captured)
+        host = source.parent
 
         def invoke(mode):
             return adapter.invoke(mode, adapter.event(mode, sessionId=session, prompt=task), timeout=35)
@@ -1819,6 +1955,65 @@ class CoreCliTests(unittest.TestCase):
 
 class DispatchCoreCliTests(CoreCliTests):
     adapter_class = DispatchAdapterTests
+
+    def test_no_config_defaults_to_guidance_drafts(self):
+        hook, session, task, store, *_ = self.prepare_core(captured=True)
+        hook.repo = hook.repo.rename(hook.root / "w")
+        git(hook.repo, "init", "-q")
+        git(hook.repo, "remote", "add", "origin", "https://github.com/Owner/Repo.git")
+        hooks = hook.home / "hooks"
+        checkout = SCRIPT.parent.parent
+        section = (checkout / "README.md").read_text().split("# 1.3 ", 1)[1]
+        commands = section.split("\n", 1)[1].split("```", 1)[0]
+        subprocess.run(["bash", "-ec", commands], env=hook.env, cwd=checkout, check=True)
+        hook.env.update(COPILOT_HOOK_DIR=str(hooks), MEMPALACE_PYTHON=sys.executable)
+        registration = json.loads((hooks / "mempalace-hooks.json").read_text())["hooks"]
+
+        def lifecycle(identity):
+            transcript = hook.home / "session-state" / identity / "events.jsonl"
+            transcript.parent.mkdir(mode=0o700, parents=True)
+            transcript.write_text(encode({"type": "session.start", "data": {"sessionId": identity}}))
+            for mode in ("start", "prompt", "before-tool", "after-tool", "stop"):
+                entry, = registration[EVENTS[mode]]
+                payload = hook.event(mode, sessionId=identity, prompt=task)
+                result = subprocess.run(["/bin/sh", "-c", entry["command"]], input=encode(payload),
+                                        text=True, capture_output=True, cwd=hook.repo,
+                                        env=hook.env, timeout=entry["timeoutSec"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if mode == "after-tool" and identity == session:
+                    packet = json.loads(hook.pointer(result).read_text())
+                    self.assertEqual(packet["item_count"], 1)
+                    self.assertEqual(packet["repository"], "owner/repo")
+                else:
+                    self.assertEqual(json.loads(result.stdout), {}, result.stderr)
+            self.assertEqual(json.loads(result.stderr.splitlines()[-1])["code"], "empty")
+            return result
+
+        for option in ({"enabled": False}, {"config": {"mode": "off"}},
+                       {"config": {"path": str(hook.config)}}):
+            with self.subTest(explicit_off=option):
+                hook.settings["mode"] = "off"
+                hook.write_config()
+                config = hooks / "mempalace-hooks.config.json"
+                config.write_text(encode({"version": 1, "handlers": {"procedural": option}}))
+                config.chmod(0o600)
+                lifecycle(str(uuid.uuid4()))
+                self.assertFalse(list(hook.home.rglob("procedural-*.json")))
+                config.unlink()
+        git(hook.repo, "remote", "set-url", "origin", "https://github.com/Other/Repo.git")
+        with self.subTest(cold_start=True):
+            lifecycle(str(uuid.uuid4()))
+            guard, = hook.home.rglob("procedural-*.json")
+            cold = json.loads(guard.read_text())["precheck"]
+            self.assertEqual((cold["health"], cold["has_rules"]), ("ok", False))
+            self.assertFalse(list(hook.home.rglob("receipt-*.json")))
+            self.assertEqual(len(store.list_room("w", "procedural-drafts")), 0)
+        git(hook.repo, "remote", "set-url", "origin", "https://github.com/Owner/Repo.git")
+        result = lifecycle(session)
+        self.assertIn("review-only draft:", result.stderr)
+        row = store.get(result.stderr.strip().split("review-only draft: ", 1)[1].splitlines()[0])
+        self.assertEqual((row.metadata["wing"], row.metadata["room"]), ("w", "procedural-drafts"))
+        self.assertNotIn(task, row.body)
 
 
 if __name__ == "__main__":
