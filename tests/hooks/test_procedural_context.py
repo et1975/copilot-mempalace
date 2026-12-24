@@ -50,6 +50,7 @@ def packet():
 
 class AdapterTests(unittest.TestCase):
     dispatched = False
+    session = "session-one"
 
     def setUp(self):
         # Fail closed rather than allowing tempfile's fallback to the user's HOME or /tmp.
@@ -117,7 +118,7 @@ class AdapterTests(unittest.TestCase):
         self.config.chmod(0o600)
 
     def event(self, mode, *, dialect="camel", **overrides):
-        payload = {"sessionId": "session-one", "cwd": str(self.repo), "timestamp": 1790443200000}
+        payload = {"sessionId": self.session, "cwd": str(self.repo), "timestamp": 1790443200000}
         if mode == "prompt":
             payload["prompt"] = "Implement evidence adapter"
         if mode in ("before-tool", "after-tool"):
@@ -319,6 +320,7 @@ class AdapterTests(unittest.TestCase):
     def test_core_wing_spellings_are_preserved_in_state_and_both_commands(self):
         for wing in ("copilot-mempalace", "Team_ALPHA-2", "wing_demo"):
             with self.subTest(wing=wing):
+                self.session = str(uuid.uuid4())
                 self.settings["repositories"][0]["wing"] = wing
                 self.write_config()
                 result = self.deliver()
@@ -337,6 +339,7 @@ class AdapterTests(unittest.TestCase):
             ("Kowner/Repo", "kowner/repo"),
         ):
             with self.subTest(repository=configured):
+                self.session = str(uuid.uuid4())
                 self.settings["repositories"][0]["repository"] = configured
                 self.write_config()
                 value = packet()
@@ -1274,8 +1277,79 @@ class DispatchAdapterTests(AdapterTests):
         self.settings["repositories"][0]["wing"] = "new_wing"
         self.write_config()
         self.invoke("start")
+        self.assertEqual(self.deliver().stdout, "")
+        self.assertEqual([c[0] for c in self.recorded_calls()], ["precheck"])
+        self.session = "new-session"
+        self.invoke("start")
         self.assertEqual(json.loads(self.pointer(self.deliver()).read_text()), packet())
         self.assertEqual([c[0] for c in self.recorded_calls()], ["precheck", "precheck", "guidance"])
+
+    def test_precheck_scope_drift_mid_session_never_pairs_or_reprobes(self):
+        self.invoke("prompt")
+        self.invoke("before-tool")
+        self.settings["repositories"][0]["wing"] = "other"
+        self.write_config()
+        self.assertEqual(self.deliver().stdout, "")
+        self.invoke("start")
+        self.settings["repositories"][0]["wing"] = "wing_demo"
+        self.write_config()
+        self.assertEqual(self.invoke("after-tool").stdout, "")
+        self.assertEqual(self.recorded_calls(), [])
+        self.assertEqual(len(list(self.state.iterdir())), 1)
+
+    def test_precheck_shared_event_in_another_scope_revokes_inflight_pairing(self):
+        self.block_backend()
+        self.invoke("prompt")
+        self.invoke("before-tool")
+        process = self.start_hook()
+        self.wait_ready()
+        self.settings["repositories"][0]["wing"] = "other"
+        self.write_config()
+        shared = self.invoke("before-tool", self.event("before-tool", toolName="functions.task"))
+        self.assertIn("latched off (shared session)", shared.stderr)
+        (self.root / "release").touch()
+        stdout, _ = process.communicate(timeout=3)
+        self.assertEqual(stdout, "{}\n")
+        self.settings["repositories"][0]["wing"] = "wing_demo"
+        self.write_config()
+        self.assertEqual(self.invoke("start").stderr, "")
+        self.assertEqual(self.deliver().stdout, "")
+        self.assertEqual([c[0] for c in self.recorded_calls()], ["guidance"])
+        self.assertFalse(list(self.state.rglob("guidance-*.json")))
+
+    def test_precheck_shared_latch_survives_configured_state_root_change(self):
+        first = self.invoke("prompt", self.event("prompt", agentId="child"))
+        self.assertIn("latched off (shared session)", first.stderr)
+        other = self.root / "other-state"
+        other.mkdir(mode=0o700)
+        self.settings["state_root"] = str(other)
+        self.write_config()
+        self.assertEqual(self.invoke("start").stderr, "")
+        self.assertEqual(self.deliver().stdout, "")
+        self.assertEqual(self.recorded_calls(), [])
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_precheck_guard_contention_cannot_mispair_an_old_search(self):
+        self.invoke("prompt")
+        self.invoke("before-tool")
+        lock, = self.home.rglob(".procedural-*.json.lock")
+        with lock.open("r+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertIn("lock busy", self.invoke("before-tool").stderr)
+        self.assertEqual(self.invoke("after-tool").stdout, "")
+        self.assertEqual(self.recorded_calls(), [])
+
+    def test_precheck_guard_rejects_an_unrelated_pairing_directory(self):
+        self.invoke("prompt")
+        path, = self.home.rglob("procedural-*.json")
+        guard = json.loads(path.read_text())
+        guard["pairing"] = str(self.palace)
+        path.write_text(encode(guard))
+        self.settings["repositories"][0]["wing"] = "other"
+        self.write_config()
+        self.invoke("start")
+        self.assertEqual(list(self.palace.iterdir()), [])
+        self.assertEqual(self.recorded_calls(), [])
 
     def test_precheck_timeout_latches(self):
         self.env["DELAY"] = "5"
@@ -1286,6 +1360,9 @@ class DispatchAdapterTests(AdapterTests):
         self.assertLess(elapsed, 3.0)
         self.assertIn("precheck_timeout", result.stderr)
         self.env.pop("DELAY")
+        self.assertEqual(self.invoke("start").stderr, "")
+        self.settings["repositories"][0]["wing"] = "other"
+        self.write_config()
         self.assertEqual(self.invoke("start").stderr, "")
         self.assertEqual(self.deliver().stdout, "")
         self.assertEqual([c[0] for c in self.recorded_calls()], ["precheck"])

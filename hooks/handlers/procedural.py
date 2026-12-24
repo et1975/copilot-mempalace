@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sys
 
-from _hooklib import state
+from _hooklib import defaults, state
 from _hooklib.budget import Deadline
 from _hooklib.payload import Payload, parse_json
 from dispatch import BUDGET_MS, Handler
@@ -164,12 +164,58 @@ def session_precheck(request: Precheck, event: adapter.Event, deadline: Deadline
         return result
 
 
+def session_store(cfg: adapter.Config, event: adapter.Event) -> adapter.State | None:
+    """Pin one pairing ledger per host session, independently of configured state roots."""
+    try:
+        state.check_name(event.session_id)
+        root = defaults.state_root(event.session_id)
+    except ValueError:
+        # Legacy session IDs are opaque strings, not necessarily path components.
+        root = defaults.state_root(None)
+    adapter.require(root is not None, "no_state_root")
+    name = f"procedural-{adapter.digest(event.session_id)}.json"
+    scope = cfg.scope
+    binding = adapter.digest([str(cfg.state_root), str(scope.root), scope.repository,
+                              str(scope.palace), scope.wing, str(scope.session_store)])
+    with state.locked_bytes(root, name) as (raw, write):
+        if raw is None:
+            store = adapter.State(cfg, event)
+            try:
+                write(adapter.json_bytes({"binding": binding, "pairing": str(store.path)}))
+            except BaseException:
+                store.close()
+                raise
+            return store
+        guard = parse_json(raw)
+        if guard.get("disabled"):
+            return None
+        if guard.get("binding") == binding:
+            return adapter.State(cfg, event)
+
+        # Never let switching back resurrect an old search, receipt or probe.
+        write(adapter.json_bytes({"disabled": True}))
+        path = adapter.trusted_path(guard.get("pairing"), directory=True, private=True)
+        value = parse_json(state.read_private(path / "state.json"))
+        identity = value.get("identity")
+        adapter.require(isinstance(identity, dict) and identity.get("session_id") == event.session_id
+                        and path.name == adapter.digest(identity), "mismatched pairing directory")
+        with state.locked_bytes(path, "uncertain") as (marker, mark):
+            if marker is None:
+                mark(b"")
+        if shared_session(event) and not value.get("disabled"):
+            print("procedural: latched off (shared session)", file=sys.stderr)
+        return None
+
+
 def _active(cfg: adapter.Config, event: adapter.Event, deadline: Deadline) -> bool:
     scope = cfg.scope
     request = Precheck(cfg.python, cfg.procedure, RepoScope(scope.root, scope.repository),
                        scope.palace, scope.wing)
-    store = adapter.State(cfg, event)
+    store = None
     try:
+        store = session_store(cfg, event)
+        if store is None:
+            return False
         if event.mode == "start" or shared_session(event):
             result = session_precheck(request, event, deadline, store.locked)
         else:
@@ -185,10 +231,13 @@ def _active(cfg: adapter.Config, event: adapter.Event, deadline: Deadline) -> bo
         return bool(result and result["has_rules"])
     except (ValueError, OSError, RecursionError):
         if shared_session(event) or event.mode in ("before-tool", "prompt", "start", "compact"):
+            if store is None:
+                store = adapter.State(cfg, event)
             store.mark_uncertain()
         raise
     finally:
-        store.close()
+        if store is not None:
+            store.close()
 
 
 def run(payload: Payload, config: dict, deadline: Deadline) -> str | None:
