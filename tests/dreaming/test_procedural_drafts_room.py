@@ -9,7 +9,7 @@ from dream_metadata import (GeneratedTransportEvidence, content_hash, is_generat
 from dream_procedure import main
 from dream_procedural_drafts import DraftPacket, write_draft
 from dream_procedural_palace import live_protected_drawer_ids, read_events
-from dream_procedural_store import HubStore
+from dream_procedural_store import HubStore, StorageIntegrity
 from fake_hub import fake_hub
 
 
@@ -53,6 +53,27 @@ def test_zero_items_no_draft(fake_hub):
     packet = DraftPacket.from_receipt(receipt([]))
     assert write_draft(HubStore(fake_hub), "project", packet) is None
     assert not fake_hub.calls
+
+
+def test_draft_verifies_only_acknowledged_drawer(fake_hub):
+    fake_hub.seed("older", "unrelated", wing="existing_wing", room="procedural-drafts")
+    key = write_draft(HubStore(fake_hub), "Existing-Wing", DraftPacket.from_receipt(receipt([RULE])))
+    assert [tool for tool, _ in fake_hub.calls] == ["mempalace_add_drawer", "mempalace_get_drawers"]
+    assert fake_hub.calls[-1][1]["drawer_ids"] == [key]
+
+
+@pytest.mark.parametrize("field", ["drawer_id", "wing", "room", "content", "added_by"])
+def test_draft_rejects_mismatched_acknowledged_drawer(fake_hub, field):
+    row = {"drawer_id": "claimed", "wing": "existing_wing", "room": "procedural-drafts",
+           "content": "review only", "added_by": "dream-procedure-draft"}
+    row[field] = "existing-wing" if field == "wing" else "different"
+    row["metadata"] = {key: row[key] for key in ("wing", "room", "added_by")}
+    fake_hub.responses["mempalace_add_drawer"].append(dream_hub.HubResult(
+        True, {"success": True, "drawer_id": "claimed"}, False))
+    fake_hub.responses["mempalace_get_drawers"].append(dream_hub.HubResult(
+        True, {"results": [row], "count": 1, "errors": 0}, False))
+    with pytest.raises(StorageIntegrity):
+        HubStore(fake_hub).append("existing_wing", "procedural-drafts", "review only", {})
 
 
 def test_rule_ids_cannot_carry_unreviewed_text(fake_hub):

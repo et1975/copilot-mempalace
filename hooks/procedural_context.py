@@ -649,6 +649,7 @@ def handle(config: Config, event: Event, runner: Runner = run_child, *,
     store = State(config, event)
     snapshot = None
     draft_snapshot = None
+    pairing_pending = event.mode in ("before-tool", "prompt", "start", "compact")
     try:
         with store.locked() as value:
             if event.shared or dispatch(event.tool, event.args):
@@ -702,6 +703,8 @@ def handle(config: Config, event: Event, runner: Runner = run_child, *,
             receipt = claim_draft(config, store, draft_snapshot, validator,
                                   compact=event.mode == "compact")
             if receipt is not None and not store.uncertain():
+                # Compaction already committed. Filing failure cannot undo pairing.
+                pairing_pending = False
                 draft(config, store, receipt, runner)
         if snapshot is None:
             return b""
@@ -733,7 +736,7 @@ def handle(config: Config, event: Event, runner: Runner = run_child, *,
             store.publication = output
         return b""
     except (ValueError, OSError, UnicodeError):
-        if event.mode in ("before-tool", "prompt", "start", "compact"):
+        if pairing_pending:
             store.mark_uncertain()
         raise
     finally:

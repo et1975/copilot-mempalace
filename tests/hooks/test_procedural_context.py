@@ -626,6 +626,21 @@ class AdapterTests(unittest.TestCase):
         self.invoke("stop")
         self.assertEqual([c[0] for c in self.recorded_calls()], ["guidance", "guidance", "draft"])
 
+    def test_failed_filing_after_compact_keeps_receipt_and_next_guidance(self):
+        directory = self.pointer(self.deliver()).parent
+        backend = self.backend.read_text()
+        self.backend.write_text("raise SystemExit(1)\n")
+        result = self.invoke("compact")
+        self.assertIn("unavailable", result.stderr)
+        self.assertNotIn("review-only draft:", result.stderr)
+        receipt, = directory.glob("receipt-*.json")
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(receipt.read_text())["delivered_rule_ids"], ["proc:" + "a" * 64])
+        self.assertIsNone(json.loads((directory / "state.json").read_text())["task"])
+        self.assertFalse((directory / "uncertain").exists())
+        self.backend.write_text(backend)
+        self.assertEqual(json.loads(self.pointer(self.deliver()).read_text()), packet())
+
     def test_palace_draft_passes_neither_original_store_nor_host_transcript(self):
         source = self.root / "original.db"
         source.touch(mode=0o600)

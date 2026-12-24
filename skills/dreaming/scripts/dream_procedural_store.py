@@ -11,7 +11,7 @@ from threading import Timer
 import unicodedata
 from typing import ContextManager, Iterable, Protocol
 
-from mempalace.config import sanitize_name, wing_aliases
+from mempalace.config import canonical_wing, sanitize_name, wing_aliases
 from mempalace._env import env_bool
 
 import dream_hub
@@ -397,10 +397,16 @@ class HubStore:
                 key = value.get("drawer_id")
                 if not _text(key) or value.get("partial") or value.get("sqlite_integrity_failed"):
                     raise StorageIntegrity("invalid append reply")
-                # Source bodies may each approach 4 MiB. Check full membership
-                # but hydrate only the just-acknowledged source for readback.
-                rows = (list(self.iter_room(wing, room, only=key)) if room == "procedural-sources"
-                        else self.list_room(wing, room))
+                if room == "procedural-drafts":
+                    draft = self.get(key)
+                    if draft.metadata["wing"] != canonical_wing(wing) or draft.metadata["room"] != room:
+                        raise StorageIntegrity("draft readback outside requested scope")
+                    rows = [draft]
+                elif room == "procedural-sources":
+                    # Check full membership but hydrate only the acknowledged source.
+                    rows = list(self.iter_room(wing, room, only=key))
+                else:
+                    rows = self.list_room(wing, room)
                 if not any(row.id == key and row.body == content and row.metadata.get("added_by") == author
                            for row in rows):
                     raise StorageIntegrity("append readback missing or changed")
