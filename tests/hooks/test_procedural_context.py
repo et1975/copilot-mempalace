@@ -1071,7 +1071,12 @@ def git(root, *args):
 
 
 @pytest.fixture
-def worktree(tmp_path):
+def worktree(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(tmp_path / "gitconfig"))
+    monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
     root = tmp_path / "unrelated folder name"
     root.mkdir()
     git(root, "init", "--quiet")
@@ -1128,6 +1133,27 @@ def test_rewritten_origin_abstains(worktree, source):
 
     git(worktree, "remote", "add", "origin", source + "Repo")
     git(worktree, "config", "url.https://github.com/Other/.insteadOf", source)
+    assert isinstance(procedural.derive_repository(worktree), procedural.Abstain)
+
+
+@pytest.mark.parametrize("config", [".gitconfig", "gitconfig"])
+@pytest.mark.parametrize("setting", [
+    '[url "https://github.com/Other/"]\n    insteadOf = https://github.com/Owner/\n',
+    '[remote "origin"]\n    url = https://github.com/Other/Repo\n',
+])
+def test_effective_origin_disagreement_abstains(worktree, tmp_path, config, setting, capfd):
+    from handlers import procedural
+
+    git(worktree, "remote", "add", "origin", "https://github.com/Owner/Repo")
+    (tmp_path / config).write_text(setting)
+    assert isinstance(procedural.derive_repository(worktree), procedural.Abstain)
+    assert capfd.readouterr() == ("", "")
+
+
+def test_global_only_origin_abstains(worktree, tmp_path):
+    from handlers import procedural
+
+    (tmp_path / ".gitconfig").write_text('[remote "origin"]\n    url = https://github.com/Other/Repo\n')
     assert isinstance(procedural.derive_repository(worktree), procedural.Abstain)
 
 

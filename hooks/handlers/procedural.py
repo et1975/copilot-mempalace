@@ -42,9 +42,9 @@ def derive_repository(cwd: Path) -> RepoScope | Abstain:
     deadline = Deadline(1000)
 
     def git(*args: str) -> bytes:
-        # Neither inherited GIT_DIR nor user-wide remotes identify this worktree.
-        command = ["env", "-i", f"PATH={os.environ.get('PATH', os.defpath)}",
-                   "GIT_CONFIG_NOSYSTEM=1", f"GIT_CONFIG_GLOBAL={os.devnull}",
+        # Discover the worktree from cwd, but preserve Git's configured URL rewrites.
+        command = ["env", "-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_COMMON_DIR",
+                   "-u", "GIT_CONFIG",
                    "git", "--no-pager", *args]
         return adapter.run_child(command, cwd, 16384, timeout=deadline.remaining_ms() / 1000)
 
@@ -52,9 +52,9 @@ def derive_repository(cwd: Path) -> RepoScope | Abstain:
         root = Path(os.fsdecode(git("rev-parse", "--show-toplevel").removesuffix(b"\n")))
         if not root.is_absolute() or not cwd.resolve().is_relative_to(root):
             return Abstain("invalid_worktree")
-        # Compare the entire NUL-delimited config with Git's effective fetch
-        # URL. Extra values and insteadOf rewrites must not select a scope.
-        raw = git("config", "--null", "--get-all", "remote.origin.url").removesuffix(b"\0")
+        # A local origin must agree with the full effective fetch configuration,
+        # including system/global URLs and insteadOf rewrites.
+        raw = git("config", "--local", "--null", "--get-all", "remote.origin.url").removesuffix(b"\0")
         if git("remote", "get-url", "--all", "origin") != raw + b"\n":
             return Abstain("ambiguous_origin")
         url = raw.decode("ascii")
