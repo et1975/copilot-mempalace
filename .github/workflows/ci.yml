@@ -33,10 +33,10 @@ jobs:
     steps:
       - name: Verify preprovisioned PR-inclusive MemPalace wheel
         run: |
-          wheel="$MEMPALACE_WHEEL_DIR/mempalace-3.12.0-py3-none-any.whl"
+          wheel="$MEMPALACE_WHEEL_DIR/mempalace-3.13.0-py3-none-any.whl"
           test -f "$wheel" || { echo "::error::Runner must preprovision $wheel"; exit 1; }
           printf '%s  %s\n' \
-            a53edd7e9ebf602b66c71295c884b9a8b53aa005ab0267ca59c3a6bfb2c27e0a \
+            e1d5ffa458f3b4884d19ad89c3ef9b80d4da4dc09cb015431c161e37535f3e6a \
             "$wheel" | sha256sum --check --strict
 
       - name: Create isolated storage

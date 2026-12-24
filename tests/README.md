@@ -168,24 +168,24 @@ execution: tests share process-global module and environment state.
 ## MemPalace wheel
 
 Use **only the maintainer's PR-inclusive build**, even for offline testing or
-lock regeneration. `3.12.0` is a version baseline, not provenance. The public
+lock regeneration. A version number alone is not provenance. The public
 distribution is not a substitute, even from a local package cache. Dreaming
 requires the fork's `drawer_salience` and `tool_find_duplicates` APIs. Results
 from other builds are comparison baselines, not release evidence.
 
-The approved `mempalace-3.12.0-py3-none-any.whl` corresponds to source
-`f7f382b5384f6f5629f2a35d778b624a898e1f3b` (same tree as fork commit
-`b3b635e0734f4ee4f80122a933febcd38d1f330b`). Have the operator preprovision
+The approved `mempalace-3.13.0-py3-none-any.whl` corresponds to source
+`da20b921c6930c072fba7e24252f9bfbdec6bb56`, combining the salience and
+duplicate-finder changes on `develop` at `e4f8db7b`. Have the operator preprovision
 that exact wheel outside the checkout. Set `MEMPALACE_WHEEL_DIR` to its
 absolute local directory, **not** a URL. Do not download, vendor or replace
 it with a version-only dependency. On Linux, verify before provisioning or
 regenerating the lock:
 
 ```bash
-wheel="${MEMPALACE_WHEEL_DIR:?Set the absolute local wheel directory}/mempalace-3.12.0-py3-none-any.whl"
+wheel="${MEMPALACE_WHEEL_DIR:?Set the absolute local wheel directory}/mempalace-3.13.0-py3-none-any.whl"
 [[ "$wheel" = /* && -f "$wheel" ]] &&
   printf '%s  %s\n' \
-    a53edd7e9ebf602b66c71295c884b9a8b53aa005ab0267ca59c3a6bfb2c27e0a \
+    e1d5ffa458f3b4884d19ad89c3ef9b80d4da4dc09cb015431c161e37535f3e6a \
     "$wheel" | sha256sum --check --strict || exit 1
 export MEMPALACE_WHEEL_DIR
 ```

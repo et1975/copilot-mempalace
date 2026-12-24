@@ -9,7 +9,7 @@ from packaging.utils import parse_wheel_filename
 
 
 ROOT = Path(__file__).resolve().parents[1]
-APPROVED_SHA256 = "a53edd7e9ebf602b66c71295c884b9a8b53aa005ab0267ca59c3a6bfb2c27e0a"
+APPROVED_SHA256 = "e1d5ffa458f3b4884d19ad89c3ef9b80d4da4dc09cb015431c161e37535f3e6a"
 
 
 @pytest.mark.parametrize("filename", ["requirements-ci.txt", "requirements-ci.lock"])
@@ -34,7 +34,7 @@ def test_only_approved_local_wheel_can_satisfy_mempalace(filename):
     assert requirement.url, "a version pin permits the official distribution"
     url = urlsplit(requirement.url)
     assert url.scheme == "file" and not url.netloc
-    assert url.path == "/opt/wheels/mempalace-3.12.0-py3-none-any.whl"
+    assert url.path == "/opt/wheels/mempalace-3.13.0-py3-none-any.whl"
     assert not url.fragment
     assert {value.strip() for value in hashes} == {"sha256:" + APPROVED_SHA256}
 

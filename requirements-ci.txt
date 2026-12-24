@@ -3,8 +3,8 @@
 -r requirements-test.txt
 -r sidecar/requirements.lock
 
-mempalace @ file://${MEMPALACE_WHEEL_DIR}/mempalace-3.12.0-py3-none-any.whl \
-    --hash=sha256:a53edd7e9ebf602b66c71295c884b9a8b53aa005ab0267ca59c3a6bfb2c27e0a
+mempalace @ file://${MEMPALACE_WHEEL_DIR}/mempalace-3.13.0-py3-none-any.whl \
+    --hash=sha256:e1d5ffa458f3b4884d19ad89c3ef9b80d4da4dc09cb015431c161e37535f3e6a
 setuptools==80.9.0
 wheel==0.45.1
 uv==0.12.1
