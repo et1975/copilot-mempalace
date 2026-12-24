@@ -31,6 +31,7 @@ paths. Run from an external session workspace for relative artifact paths.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import contextlib
 import io
 import json
@@ -531,6 +532,7 @@ def _preflight_prune_decisions(path: str, decisions: list[dict[str, Any]], workl
         scored = dream_harvest.score_prune_drawers(
             path, wing=scope.get("wing"), room=scope.get("room"), protected=protected)
         fresh = {d["id"]: d for d in scored}
+        remaining = Counter(_dream_lib._drawer_topic_key(d) for d in scored)
         eligible = {d["id"] for d in _dream_lib.select_prune_candidates(
             scored, v_min=params.get("v_min", dream_harvest.DEFAULT_V_MIN),
             age_floor_days=params.get("age_floor_days", dream_harvest.DEFAULT_AGE_FLOOR_DAYS))}
@@ -587,6 +589,14 @@ def _preflight_prune_decisions(path: str, decisions: list[dict[str, Any]], workl
                            "drawer_id": drawer_id})
             filtered.append({"action": "keep"})
             continue
+        topic = _dream_lib._drawer_topic_key(live)
+        if remaining[topic] <= 1:
+            errors.append({"stage": "protected", "error": "last surviving drawer on topic",
+                           "drawer_id": drawer_id})
+            filtered.append({"action": "keep"})
+            continue
+        remaining[topic] -= 1
+        eligible.remove(drawer_id)
         filtered.append({**decision, "pinned": live_pinned, "salience": salience})
     return filtered, errors
 
@@ -704,6 +714,10 @@ def _main(argv):
     with open(args.decisions, encoding="utf-8") as fh:
         text = fh.read()
         worklist = json.loads(text)
+    if worklist.get("status") == "blocked":
+        reason = worklist.get("reason") or "unknown harvest failure"
+        print(f"adoption blocked: {reason}; re-harvest required", file=sys.stderr)
+        return 3 if reason == "protection_unavailable" else 2
     task = args.task or _task_from_worklist(worklist)
     destructive = task in {"merge", "prune"} and not args.dry_run
     if args.offline and not destructive:

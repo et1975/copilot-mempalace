@@ -19,6 +19,7 @@ import re
 import sqlite3
 import sys
 import math
+from numbers import Real
 import threading
 import time
 from contextlib import contextmanager, ExitStack
@@ -1206,6 +1207,7 @@ def load_prune_drawers(path, *, wing=None, room=None):
         count = sum(len(row.get("chunk_ids", [key])) for key, row in expected.items())
         col = get_collection(path, create=False, read_only=True)
         rows = {}
+        dimension = None
         for _ in range(count + 1):
             page = col.get(where=_where(wing, room), include=["documents", "metadatas", "embeddings"],
                            limit=1000, offset=len(rows))
@@ -1220,6 +1222,13 @@ def load_prune_drawers(path, *, wing=None, room=None):
             for row in _rows_from_collection_result(page):
                 if row["id"] in rows or not isinstance(row["metadata"], dict) or not isinstance(row["text"], str):
                     raise RuntimeError("invalid or repeated prune row")
+                vector = row["embedding"]
+                if dimension is None:
+                    dimension = len(vector)
+                if (not vector or len(vector) != dimension
+                        or any(isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v)
+                               for v in vector)):
+                    raise RuntimeError("missing, nonfinite or inconsistent physical prune embedding")
                 rows[row["id"]] = row
             if len(rows) >= count:
                 break

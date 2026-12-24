@@ -843,6 +843,17 @@ class TestAdoptMergeTask(unittest.TestCase):
 
 
 class TestAdoptPruneTask(unittest.TestCase):
+    def test_batch_pruning_retains_a_live_peer_per_topic(self):
+        drawers = [{"id": key, "member_ids": [key], "room": "r", "text": key,
+                    "metadata": {"topic": topic, "filed_at": "2000-01-01"}}
+                   for key, topic in (("a", "one"), ("b", "one"), ("c", "two"), ("d", "two"))]
+        decisions = [{"action": "prune", "id": key, "topic": "stale"} for key in ("a", "c", "b")]
+        with mock.patch.object(dream_adopt.dream_palace, "load_prune_drawers", return_value=drawers), \
+             mock.patch.object(dream_adopt.dream_palace, "kg_protection_degree", return_value={}):
+            filtered, errors = dream_adopt._preflight_prune_decisions("/bound", decisions)
+        self.assertEqual([d["action"] for d in filtered], ["prune", "prune", "keep"])
+        self.assertEqual([e["drawer_id"] for e in errors], ["b"])
+
     def setUp(self):
         self.enterContext(mock.patch("dream_hub.hub_call", empty_inventory))
 

@@ -183,6 +183,19 @@ def test_harvest_blocked_when_protection_unavailable(tmp_path, monkeypatch, task
 
 
 @pytest.mark.parametrize("task", ["merge", "prune"])
+@pytest.mark.parametrize("reason,status", [("native_scan_failed", 2), ("protection_unavailable", 3)])
+@pytest.mark.parametrize("flags", [["--dry-run"], ["--offline"], ["--offline", "--verify", "--strict"]])
+def test_blocked_worklist_never_dispatches(tmp_path, monkeypatch, capsys, task, reason, status, flags):
+    decisions = tmp_path / "work.json"
+    decisions.write_text(json.dumps({"status": "blocked", "reason": reason, "task": task, "items": []}))
+    monkeypatch.setattr(dream_palace, "exclusive_adoption", lambda _: pytest.fail("opened lease"))
+    monkeypatch.setattr(dream_adopt, "_apply", lambda *a: pytest.fail("dispatched blocked worklist"))
+    assert dream_adopt.main(["--palace", str(tmp_path), "--decisions", str(decisions), *flags]) == status
+    err = capsys.readouterr().err
+    assert reason in err and "0 residual" not in err
+
+
+@pytest.mark.parametrize("task", ["merge", "prune"])
 def test_adopt_refuses_whole_batch_when_protection_unavailable(tmp_path, fake_hub, monkeypatch, capsys, task):
     monkeypatch.setattr(dream_hub, "hub_call", lambda tool, args, **kw: fake_hub(tool, args))
     monkeypatch.setattr(dream_palace, "exclusive_adoption", lambda path: contextlib.nullcontext())

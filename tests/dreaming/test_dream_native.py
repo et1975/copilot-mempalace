@@ -236,6 +236,22 @@ def test_incomplete_usage_cannot_issue_prune_worklist(fake_hub, tmp_path, monkey
     assert json.loads(out.read_text())["status"] == "blocked"
 
 
+@pytest.mark.parametrize("vector", [None, [], [float("nan"), 0.], [0., float("inf")], [1., 0., 1.]])
+def test_invalid_physical_vector_cannot_be_hidden_by_a_sibling(fake_hub, tmp_path, monkeypatch, vector):
+    from test_dream_procedural_palace import DrawerCollection
+    monkeypatch.setattr(dream_hub, "hub_call", lambda tool, args, **kw: fake_hub(tool, args))
+    collection = DrawerCollection()
+    for i, embedding in enumerate(([1., 0.], vector)):
+        key = f"p{i}"
+        meta = {"wing": "w", "room": "r", "parent_drawer_id": "p", "chunk_index": i}
+        fake_hub.seed(key, "note", **meta)
+        collection.rows[key] = {"id": key, "text": "note", "metadata": meta, "embedding": embedding}
+    monkeypatch.setattr("mempalace.palace.get_collection", lambda *a, **kw: collection)
+    out = tmp_path / "work.json"
+    assert dream_harvest.main(["--palace", str(tmp_path), "--task", "prune", "--out", str(out)]) == 2
+    assert json.loads(out.read_text())["reason"] == "native_scan_failed"
+
+
 def test_by_id_rehydrates_all_legacy_siblings(monkeypatch):
     from test_dream_procedural_palace import DrawerCollection
     collection = DrawerCollection({
