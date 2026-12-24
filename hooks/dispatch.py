@@ -130,17 +130,17 @@ def _settings(data: dict, error: str | None = None) -> DispatchConfig:
 
 def load_config(path: Path | None = None) -> DispatchConfig:
     """Read an optional private JSON file; never trust a public or linked config."""
-    explicit = path is not None or "COPILOT_MEMPALACE_HOOKS_CONFIG" in os.environ
     try:
         if path is None:
-            path = (Path(os.environ["COPILOT_MEMPALACE_HOOKS_CONFIG"]) if explicit else
+            override = os.environ.get("COPILOT_MEMPALACE_HOOKS_CONFIG")
+            path = (Path(override) if override is not None else
                     defaults.copilot_home() / "hooks" / "mempalace-hooks.config.json")
         data = parse_json(state.read_private(path.absolute()))
         if "version" not in data:
             raise ValueError("missing configuration version")
         return _settings(data)
     except FileNotFoundError:
-        return _settings({}, "FileNotFoundError" if explicit else None)
+        return _settings({})
     except (OSError, ValueError, KeyError, RuntimeError, AttributeError) as exc:
         return _settings({}, type(exc).__name__)
 

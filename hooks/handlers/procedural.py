@@ -182,6 +182,23 @@ def _unavailable_path(event: adapter.Event) -> Path:
             f"unavailable-{adapter.digest(event.session_id)}.json")
 
 
+def _no_marker_notice(event: adapter.Event) -> None:
+    # Without writable state, only the host's start event can bound diagnostics.
+    if event.mode == "start":
+        print("procedural: latched off (no_state_root)", file=sys.stderr)
+
+
+def _fallback_disabled(event: adapter.Event) -> bool:
+    try:
+        # exists() can conflate an inaccessible marker with an absent one.
+        _unavailable_path(event).lstat()
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        _no_marker_notice(event)
+    return True
+
+
 def _revoke_pairing(guard: dict, event: adapter.Event) -> None:
     path = adapter.trusted_path(guard.get("pairing"), directory=True, private=True)
     value = parse_json(state.read_private(path / "state.json"))
@@ -204,7 +221,7 @@ def session_store(cfg: adapter.Config, event: adapter.Event,
                               str(scope.palace), scope.wing, str(scope.session_store)])
     with state.locked_bytes(path.parent, path.name) as (raw, write):
         guard = {} if raw is None else parse_json(raw)
-        if guard.get("disabled") or _unavailable_path(event).exists():
+        if guard.get("disabled") or _fallback_disabled(event):
             return None
         if guard.get("discovery") != discovery or guard.get("binding", binding) != binding:
             # Never let switching back resurrect an old search, receipt or probe.
@@ -295,13 +312,19 @@ def _latch(path: Path, event: adapter.Event, reason: str) -> None:
         print(f"procedural: latched off ({reason})", file=sys.stderr)
 
 
+def _fallback_latch(event: adapter.Event, reason: str) -> None:
+    try:
+        _latch(_unavailable_path(event), event, reason)
+    except (OSError, ValueError, RecursionError):
+        _no_marker_notice(event)
+
+
 def _automatic(event: adapter.Event, deadline: Deadline) -> adapter.Config | None:
-    marker = _unavailable_path(event)
-    if marker.exists():
+    if _fallback_disabled(event):
         return None
     root = defaults.state_root(event.session_id)
     if root is None:
-        _latch(marker, event, "no_state_root")
+        _fallback_latch(event, "no_state_root")
         return None
     path = _guard_path(event)
     try:
@@ -398,7 +421,7 @@ def run(payload: Payload, config: dict, deadline: Deadline) -> str | None:
                 if shared_session(event):
                     # A blocked discovery guard may not have a pairing yet.
                     if not revoked:
-                        _latch(_unavailable_path(event), event, "shared session")
+                        _fallback_latch(event, "shared session")
                     return None
                 raise
         else:

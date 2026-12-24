@@ -201,8 +201,12 @@ def test_config_path_resolution_flag_env_default(installed, tmp_path, monkeypatc
     assert cli(installed, "--config", flag)[0]["hookSpecificOutput"]["additionalContext"] == "[reflex] flag"
 
 
-def test_missing_default_config_enables_procedural_not_steering():
-    cfg = load_config()
+@pytest.mark.parametrize("source", ["default", "flag", "environment"])
+def test_missing_config_enables_procedural_not_steering(tmp_path, monkeypatch, source):
+    path = tmp_path / "absent"
+    if source == "environment":
+        monkeypatch.setenv("COPILOT_MEMPALACE_HOOKS_CONFIG", str(path))
+    cfg = load_config(path if source == "flag" else None)
     assert cfg.error is None
     assert cfg.handlers["reflex"].enabled and cfg.handlers["save"].enabled
     assert not cfg.handlers["steering"].enabled
@@ -210,12 +214,10 @@ def test_missing_default_config_enables_procedural_not_steering():
     assert cfg.handlers["procedural"].config == {"mode": "guidance_drafts"}
 
 
-@pytest.mark.parametrize("source", ["flag", "environment"])
-def test_missing_explicit_config_is_not_a_default(tmp_path, monkeypatch, source):
-    path = tmp_path / "absent"
-    if source == "environment":
-        monkeypatch.setenv("COPILOT_MEMPALACE_HOOKS_CONFIG", str(path))
-    cfg = load_config(path if source == "flag" else None)
+def test_unreadable_dispatch_config_never_enables_procedural(tmp_path):
+    path = write_config(tmp_path / "unsafe", steering={"enabled": True})
+    path.chmod(0o644)
+    cfg = load_config(path)
     assert cfg.error and cfg.handlers["reflex"].enabled and cfg.handlers["save"].enabled
     assert not cfg.handlers["steering"].enabled
     assert not cfg.handlers["procedural"].enabled

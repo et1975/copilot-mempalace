@@ -1690,6 +1690,32 @@ def test_each_latch_emits_one_line_then_silent(automatic, reason):
     assert not list(hook.state.iterdir())
 
 
+def test_missing_legacy_config_never_falls_back_to_discovery(automatic):
+    hook = automatic
+    hook.write_dispatch_config({"path": str(hook.root / "missing.json")})
+    assert "configured file is missing" in hook.invoke("start").stderr
+    assert hook.recorded_calls() == []
+
+
+@pytest.mark.parametrize("defect", ["unwritable_marker", "unreadable_marker", "marker_only"])
+def test_no_state_root_latch_without_marker_reports_only_at_start(automatic, defect):
+    hook = automatic
+    if defect != "marker_only":
+        (hook.home / "session-state").symlink_to(hook.state)
+    fallback = hook.home / "hooks-state"
+    if defect == "unwritable_marker":
+        fallback.symlink_to(hook.state)
+    else:
+        fallback.touch()
+    for mode in ("start", "prompt", "before-tool", "after-tool"):
+        result = hook.invoke(mode, config=False)
+        assert not result.stdout
+        assert result.stderr.splitlines() == (["procedural: latched off (no_state_root)"]
+                                               if mode == "start" else [])
+    assert not list(hook.state.iterdir())
+    assert hook.recorded_calls() == []
+
+
 @pytest.mark.parametrize("change", ["origin", "palace", "shared", "configured"])
 def test_zero_config_session_guard_cannot_rebind(automatic, change):
     hook = automatic

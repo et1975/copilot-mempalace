@@ -389,8 +389,11 @@ procedural advice off:
 Alternatively set `handlers.procedural.config` to `{"mode":"off"}` or
 `{"path":"/absolute/private/legacy-config.json"}`. This is the old **config**,
 not the registration. Its explicit `off` mode or exact worktree mappings still
-apply. An invalid or explicitly named missing dispatcher config disables
-procedural and steering. For a temporary opt-out, set
+apply. A missing dispatcher config uses the defaults, even when selected by
+`--config` or `COPILOT_MEMPALACE_HOOKS_CONFIG`. An unreadable or invalid
+dispatcher config disables procedural and steering. A missing legacy config
+referenced by `handlers.procedural.config.path` keeps procedural off.
+For a temporary opt-out, set
 `COPILOT_MEMPALACE_HOOKS_DISABLE=procedural` before launching the CLI.
 
 For the optional [per-goal task workflow](sidecar/README.md#per-goal-native-fleet-workflow),
