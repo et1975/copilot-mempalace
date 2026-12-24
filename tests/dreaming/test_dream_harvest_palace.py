@@ -47,6 +47,8 @@ def test_exclusive_adoption_uses_private_hub_without_losing_archive(tmp_path, ta
         stored = server.tool_add_drawer("w", "procedural", canonical_json(event), added_by="dream-procedure")
         assert stored["success"], stored
         texts = ["alpha original", "beta original"] if task == "merge" else ["prune original"]
+        if task == "prune":
+            assert server.tool_add_drawer("w", "notes", "retained topic peer")["success"]
         members = []
         for text in texts:
             stored = server.tool_add_drawer("w", "notes", text)
@@ -55,7 +57,8 @@ def test_exclusive_adoption_uses_private_hub_without_losing_archive(tmp_path, ta
                             "text": text, "content_hash": content_hash(text)})
         item = {**members[0], "members": members, "decision": {"action": task, "text": "merged result"}}
         decisions = tmp_path / "decisions.json"
-        decisions.write_text(json.dumps({"task": task, "items": [item]}))
+        params = {"age_floor_days": 0, "v_min": 1.} if task == "prune" else {}
+        decisions.write_text(json.dumps({"task": task, "items": [item], "params": params}))
         archive = tmp_path / "archive.jsonl"
         command = [sys.executable, dream_adopt.__file__, "--palace", str(path),
                    "--decisions", str(decisions), "--archive-file", str(archive), "--offline"]
@@ -79,7 +82,7 @@ def test_exclusive_adoption_uses_private_hub_without_losing_archive(tmp_path, ta
     assert blocked.returncode == 1, blocked.stdout + blocked.stderr
     assert "procedural evidence/event drawer" in blocked.stderr
     assert not archive.exists()
-    decisions.write_text(json.dumps({"task": task, "items": [item]}))
+    decisions.write_text(json.dumps({"task": task, "items": [item], "params": params}))
     result = subprocess.run(command + ["--verify"], text=True, capture_output=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "verify:" in result.stderr

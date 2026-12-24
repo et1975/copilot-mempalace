@@ -563,7 +563,9 @@ class StorageTests(unittest.TestCase):
                   "member_ids": ["source"], "embedding": [1., 0.]}
         other = {**source, "id": "other", "member_ids": ["other"], "text": "unrelated"}
         worklist = Path(self.path, "worklist.json")
-        with patch.object(dream_palace, "load_logical_drawers", return_value=[source, other]):
+        self.collection.rows["other"] = other
+        neighbors = {"ids": [["source", "other"]], "distances": [[0., 0.]]}
+        with patch.object(self.collection, "query", return_value=neighbors, create=True):
             self.assertEqual(dream_harvest.main(["--palace", self.path, "--wing", "w",
                                                "--task", "merge", "--out", str(worklist)]), 0)
         self.assertEqual(json.loads(worklist.read_text())["items"], [])

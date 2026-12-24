@@ -302,7 +302,7 @@ class TestHarvestPruneTask(unittest.TestCase):
             out = os.path.join(td, "worklist.json")
             stderr = io.StringIO()
             with mock.patch.object(dream_harvest.dream_palace, "bind_palace", return_value="/bound"), \
-                 mock.patch.object(dream_harvest.dream_palace, "load_logical_drawers", return_value=drawers) as load_drawers, \
+                 mock.patch.object(dream_harvest.dream_palace, "load_prune_drawers", return_value=drawers) as load_drawers, \
                  mock.patch.object(dream_harvest.dream_palace, "kg_source_degree", return_value={}), \
                  contextlib.redirect_stderr(stderr):
                 rc = dream_harvest.main([
@@ -931,12 +931,10 @@ class TestAdoptPruneTask(unittest.TestCase):
             stderr = io.StringIO()
 
             with mock.patch.object(dream_adopt.dream_palace, "bind_palace", return_value="/bound"), \
-                 mock.patch.object(dream_adopt.dream_palace, "load_drawer_by_id", return_value={
-                     "id": "drawer-1",
-                     "text": "forgettable",
-                     "metadata": {"pinned": False},
-                     "content_hash": "expected-hash",
-                 }), \
+                 mock.patch.object(dream_adopt.dream_palace, "load_prune_drawers", return_value=[
+                     {**worklist["items"][0], "metadata": {"filed_at": "2000-01-01"}},
+                     {"id": "peer", "member_ids": ["peer"], "room": "room", "text": "other"},
+                 ]), \
                  mock.patch.object(dream_adopt.dream_palace, "kg_source_degree", return_value={}), \
                  mock.patch.object(dream_adopt.dream_palace, "Archiver", side_effect=AssertionError("real archiver used")), \
                  contextlib.redirect_stdout(stdout), \
@@ -978,12 +976,13 @@ class TestAdoptPruneTask(unittest.TestCase):
             stderr = io.StringIO()
 
             with mock.patch.object(dream_adopt.dream_palace, "bind_palace", return_value="/bound"), \
-                 mock.patch.object(dream_adopt.dream_palace, "load_drawer_by_id", return_value={
+                 mock.patch.object(dream_adopt.dream_palace, "load_prune_drawers", return_value=[{
                      "id": "drawer-1",
+                     "member_ids": ["chunk-1"],
                      "text": "new text",
                      "metadata": {"pinned": False},
                      "content_hash": "new-hash",
-                 }), \
+                 }]), \
                  mock.patch.object(dream_adopt.dream_palace, "kg_source_degree", return_value={}), \
                  contextlib.redirect_stdout(stdout), \
                  contextlib.redirect_stderr(stderr):
@@ -1029,13 +1028,8 @@ class TestAdoptPruneTask(unittest.TestCase):
             ],
         }
 
-        def load_live(_palace, drawer_id):
-            return {
-                "id": drawer_id,
-                "text": drawer_id,
-                "metadata": {"pinned": drawer_id == "pinned"},
-                "content_hash": f"hash-{drawer_id}",
-            }
+        live = [{**item, "metadata": {"pinned": item["id"] == "pinned"}}
+                for item in worklist["items"]]
 
         with _test_tmpdir() as td:
             decisions_path = os.path.join(td, "decisions.json")
@@ -1045,7 +1039,7 @@ class TestAdoptPruneTask(unittest.TestCase):
             stderr = io.StringIO()
 
             with mock.patch.object(dream_adopt.dream_palace, "bind_palace", return_value="/bound"), \
-                 mock.patch.object(dream_adopt.dream_palace, "load_drawer_by_id", side_effect=load_live), \
+                 mock.patch.object(dream_adopt.dream_palace, "load_prune_drawers", return_value=live), \
                  mock.patch.object(dream_adopt.dream_palace, "kg_source_degree", return_value={"connected": 1}), \
                  contextlib.redirect_stdout(stdout), \
                  contextlib.redirect_stderr(stderr):
