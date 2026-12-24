@@ -172,23 +172,25 @@ lock regeneration. A version number alone is not provenance. The public
 distribution is not a substitute, even from a local package cache. Dreaming
 requires two unmerged upstream changes: [MemPalace/mempalace#1950](https://github.com/MemPalace/mempalace/pull/1950)
 for `drawer_salience` and [MemPalace/mempalace#1951](https://github.com/MemPalace/mempalace/pull/1951)
-for `tool_find_duplicates`. Results
-from other builds are comparison baselines, not release evidence.
+for `tool_find_duplicates`. Results from other builds are comparison baselines,
+not release evidence.
 
-The approved `mempalace-3.13.0-py3-none-any.whl` corresponds to source
-`da20b921c6930c072fba7e24252f9bfbdec6bb56`, combining the salience and
-duplicate-finder changes on `develop` at `e4f8db7b`. Have the operator preprovision
-that exact wheel outside the checkout. Set `MEMPALACE_WHEEL_DIR` to its
-absolute local directory, **not** a URL. Do not download, vendor or replace
-it with a version-only dependency. On Linux, verify before provisioning or
-regenerating the lock:
+The [wheel manifest](../.github/mempalace-wheel.json) pins the combined source
+commit, the wheel-only commit on [the fork](https://github.com/et1975/mempalace),
+the filename and the SHA-256. The hash comes from this checkout, **not** from
+the download server. An upstream version number can cover several distinct
+builds. Always use the same build for the interpreter and the running hub.
+
+For local tests, download the file named in the manifest from
+`https://raw.githubusercontent.com/et1975/mempalace/<artifact>/<filename>`
+or use an existing offline copy. Set `MEMPALACE_WHEEL_DIR` to its absolute
+directory outside the checkout. Verify before installing or compiling the lock:
 
 ```bash
-wheel="${MEMPALACE_WHEEL_DIR:?Set the absolute local wheel directory}/mempalace-3.13.0-py3-none-any.whl"
+pin=.github/mempalace-wheel.json
+wheel="${MEMPALACE_WHEEL_DIR:?Set the absolute local wheel directory}/$(jq -er .filename "$pin")"
 [[ "$wheel" = /* && -f "$wheel" ]] &&
-  printf '%s  %s\n' \
-    e1d5ffa458f3b4884d19ad89c3ef9b80d4da4dc09cb015431c161e37535f3e6a \
-    "$wheel" | sha256sum --check --strict || exit 1
+  printf '%s  %s\n' "$(jq -er .sha256 "$pin")" "$wheel" | sha256sum --check --strict || exit 1
 export MEMPALACE_WHEEL_DIR
 ```
 
@@ -212,10 +214,11 @@ SHAs; CI dependency pins live in [`requirements-ci.txt`](../requirements-ci.txt)
 with the pytest pin retained in
 [`requirements-test.txt`](../requirements-test.txt). CI installs the full
 transitive [`requirements-ci.lock`](../requirements-ci.lock) with hash
-verification. The runner must have the [verified wheel](#mempalace-wheel) in
-`/opt/mempalace/wheels` before the job starts. A stock hosted runner without
-that file fails before setup. Hosted release validation remains blocked until
-the runner is provisioned and the full workflow succeeds.
+verification. A stock runner downloads the [pinned wheel](#mempalace-wheel)
+from the public fork into a fresh temporary directory. Only after verifying
+SHA-256 does CI export `MEMPALACE_WHEEL_DIR`. Pip checks the local file against
+the lock again. A failed download or hash mismatch stops the job; there is
+no package-index fallback for MemPalace.
 
 After changing input requirements, verify the local wheel as above and regenerate
 offline with the `uv` version pinned in `requirements-ci.txt` and a prepared
@@ -229,10 +232,8 @@ uv pip compile requirements-ci.txt --offline --python-version 3.12 --universal \
 
 Provisioning is separate from test execution: CI prepares the Python/runtime and
 build prerequisites, including `uv`, and preprovisions the MiniLM model cache
-before running the full suite. Only the other locked dependencies and model
-use the existing external provisioning steps. Tests do not install missing
-prerequisites. In particular, the
-wheel/sdist build and wheel-from-sdist roundtrip remain offline.
+before running the full suite. Tests do not install missing prerequisites.
+The sidecar wheel/sdist build and wheel-from-sdist roundtrip remain offline.
 
 CI runs the full root pytest suite serially, including the distribution
 regression, with an isolated temporary HOME and external disposable test
@@ -246,6 +247,86 @@ The [local full-suite command](#commands) remains canonical. Local runs still
 require the [already provisioned environment](#prepared-environment); CI setup
 does not change the tests into an installer or replace the separate
 [deployment acceptance checks](#distribution-and-deployment-acceptance).
+
+## Refresh the combined build
+
+Refresh when `develop` or either PR changes, even if the package version
+stays the same. This is a maintainer operation, not a scheduled publication.
+Use Git, an authenticated `gh` with write access to `et1975/mempalace`,
+the .NET SDK with F# Interactive, `jq` and `uv` with the build backend
+already cached. Nothing needs a PyPI publishing credential.
+
+### 1. Integrate current upstream changes
+
+In a MemPalace clone where `origin` is `https://github.com/MemPalace/mempalace.git`,
+fetch the current base and PR tips. Use a **fresh** integration worktree, not
+either contributor branch. Pick an unused name for each refresh:
+
+```bash
+git fetch origin develop refs/pull/1950/head refs/pull/1951/head
+gh pr view 1950 --repo MemPalace/mempalace --json state,headRefOid,mergeCommit
+gh pr view 1951 --repo MemPalace/mempalace --json state,headRefOid,mergeCommit
+git worktree add -b dreaming/refresh-1 "$HOME/s/mempalace-refresh-1" origin/develop
+cd "$HOME/s/mempalace-refresh-1"
+```
+
+For each **open** PR, run `git merge --no-ff <headRefOid>` using the full
+reviewed SHA. Keep both tool imports, registrations and capability entries
+when resolving conflicts, and check the combined tool count. Do not cherry-pick
+or squash: the publisher checks ancestry. For a merged PR, use `develop`
+containing its merge commit. If a PR closed unmerged, stop and review its
+replacement rather than silently dropping the capability.
+
+Review the diff against `origin/develop`. In the prepared development
+environment, run `python scripts/check_versions.py` and
+`python -m pytest -q tests/test_drawer_salience.py tests/test_search_salience_paths.py tests/test_find_duplicates.py tests/test_mcp_server_package.py tests/mcp/test_tool_capabilities.py`.
+Record the clean checkout path as `MP_REPO` and `git rev-parse HEAD` as `SOURCE`.
+
+### 2. Build, review, then publish
+
+From this repository's root, set `SESSION_FILES` to a private directory
+outside both checkouts. The [publisher](../scripts/publish-mempalace.fsx)
+checks current GitHub ancestry, builds from the committed tree offline and
+checks both API definitions. The first run does **not** push anything:
+
+```bash
+export MEMPALACE_WHEEL_DIR="$SESSION_FILES/wheel-$SOURCE"
+./scripts/publish-mempalace.fsx -- --repo "$MP_REPO" --commit "$SOURCE" \
+  --out "$MEMPALACE_WHEEL_DIR" > "$SESSION_FILES/candidate.json"
+jq . "$SESSION_FILES/candidate.json"
+sha256sum "$MEMPALACE_WHEEL_DIR/$(jq -er .filename "$SESSION_FILES/candidate.json")"
+```
+
+Review the digest and test the wheel in a disposable environment before
+publishing. Set `APPROVED_SHA256` to the reviewed digest, not a value fetched
+at install time. For Copilot attribution pass the same `--copilot-session UUID`
+on both invocations and any retry. The second run rebuilds and rechecks the
+inputs, then publishes only if the digest matches:
+
+```bash
+./scripts/publish-mempalace.fsx -- --repo "$MP_REPO" --commit "$SOURCE" \
+  --out "$MEMPALACE_WHEEL_DIR" --publish --sha256 "$APPROVED_SHA256" \
+  > "$SESSION_FILES/published.json" &&
+  cmp "$SESSION_FILES/candidate.json" "$SESSION_FILES/published.json"
+```
+
+The fork gets a source tag `dreaming-<source>` and a separate branch
+`dreaming/wheels/<source>` containing just the wheel. These refs are pushed
+atomically, without force. This avoids the fork's inherited GitHub Release
+jobs for PyPI and native binaries. Repeating the same inputs reuses matching
+refs. On a conflict, inspect the existing publication; never overwrite it.
+
+### 3. Promote or roll back in this repository
+
+1. Verify the public download at the **artifact commit** against the reviewed
+   digest. Copy `published.json` to `.github/mempalace-wheel.json` and update
+   only the wheel filename and hash in `requirements-ci.txt`.
+2. [Regenerate the lock offline](#github-actions-ci), then run the
+   [fresh-environment checks](#mempalace-wheel) and the full suite. Review
+   the manifest, requirements and lock together. CI never follows a moving
+   branch or the latest release.
+3. Commit those three files together. To roll back, revert that pin change
+   and re-run CI. Keep the previous source tag and wheel branch available.
 
 ## Distribution and deployment acceptance
 

@@ -13,7 +13,9 @@ audit hook that nags when an external tool is about to run without a prior `memp
 > [MemPalace/mempalace#1951](https://github.com/MemPalace/mempalace/pull/1951)
 > supplies duplicate detection for merge and verification. Official 3.13.0
 > is not equivalent. Use the [verified combined wheel](tests/README.md#mempalace-wheel)
-> for both the Python scripts and the hub.
+> for both the Python scripts and the hub. Maintainers can
+> [refresh and publish the wheel](tests/README.md#refresh-the-combined-build)
+> as upstream changes, without waiting for either PR to merge.
 
 ## What's Included
 

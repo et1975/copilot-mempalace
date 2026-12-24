@@ -1,4 +1,4 @@
-# CI-only dependencies. Verify the preprovisioned wheel before compiling
+# CI-only dependencies. Verify the pinned fork wheel before compiling
 # offline with the pinned uv (tests/README.md). Never resolve MemPalace by version.
 -r requirements-test.txt
 -r sidecar/requirements.lock

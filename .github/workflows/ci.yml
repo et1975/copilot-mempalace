@@ -22,7 +22,6 @@ jobs:
       run:
         shell: bash
     env:
-      MEMPALACE_WHEEL_DIR: /opt/mempalace/wheels
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONPATH: ""
       UV_PYTHON_DOWNLOADS: never
@@ -31,14 +30,6 @@ jobs:
       TRANSFORMERS_OFFLINE: "1"
       ANONYMIZED_TELEMETRY: "False"
     steps:
-      - name: Verify preprovisioned PR-inclusive MemPalace wheel
-        run: |
-          wheel="$MEMPALACE_WHEEL_DIR/mempalace-3.13.0-py3-none-any.whl"
-          test -f "$wheel" || { echo "::error::Runner must preprovision $wheel"; exit 1; }
-          printf '%s  %s\n' \
-            e1d5ffa458f3b4884d19ad89c3ef9b80d4da4dc09cb015431c161e37535f3e6a \
-            "$wheel" | sha256sum --check --strict
-
       - name: Create isolated storage
         run: |
           root="$RUNNER_TEMP/mempalace-ci"
@@ -65,13 +56,29 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Fetch verified PR-inclusive MemPalace wheel
+        # WARNING: User-approved fork download. Verify before exposing the wheel to pip.
+        run: |
+          pin=.github/mempalace-wheel.json
+          artifact=$(jq -er '.artifact | select(test("^[0-9a-f]{40}\\z"))' "$pin")
+          filename=$(jq -er '.filename | select(test("^mempalace-[A-Za-z0-9_.+-]+\\.whl\\z"))' "$pin")
+          sha256=$(jq -er '.sha256 | select(test("^[0-9a-f]{64}\\z"))' "$pin")
+          dir=$(mktemp -d "$CI_ROOT/wheels.XXXXXXXX")
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            --proto '=https' --proto-redir '=https' \
+            "https://raw.githubusercontent.com/et1975/mempalace/$artifact/$filename" \
+            --output "$dir/download"
+          printf '%s  %s\n' "$sha256" "$dir/download" | sha256sum --check --strict
+          mv "$dir/download" "$dir/$filename"
+          printf 'MEMPALACE_WHEEL_DIR=%s\n' "$dir" >> "$GITHUB_ENV"
+
       - name: Set up Python
         uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: "3.12.13"
 
       - name: Install hash-locked test and build dependencies
-        # External provisioning is approved for the other locked packages only.
+        # The lock checks the local fork wheel again; no index fallback for MemPalace.
         # A fresh environment prevents a preinstalled same-version package bypassing hashes.
         run: |
           python -m venv "$CI_ROOT/venv"
