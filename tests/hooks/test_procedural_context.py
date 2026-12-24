@@ -1100,16 +1100,32 @@ def test_subdir_cwd_resolves_toplevel(worktree, url, expected):
     assert scope == procedural.RepoScope(worktree.resolve(), expected)
 
 
-def test_linked_worktree_same_repository(worktree, tmp_path):
-    from handlers import procedural
-
-    git(worktree, "remote", "add", "origin", "git@github.com:Owner/Repo.git")
+@pytest.fixture
+def linked(worktree, tmp_path):
     git(worktree, "-c", "user.name=Example", "-c", "user.email=test@example.org",
         "commit", "--allow-empty", "-m", "initial")
     linked = tmp_path / "linked"
     git(worktree, "worktree", "add", "--detach", str(linked))
+    return linked
+
+
+def test_linked_worktree_same_repository(worktree, linked):
+    from handlers import procedural
+
+    git(worktree, "remote", "add", "origin", "git@github.com:Owner/Repo.git")
     assert procedural.derive_repository(worktree) == procedural.RepoScope(worktree.resolve(), "owner/repo")
     assert procedural.derive_repository(linked) == procedural.RepoScope(linked.resolve(), "owner/repo")
+
+
+def test_linked_worktree_origin_is_local_but_multiple_origins_abstain(worktree, linked):
+    from handlers import procedural
+
+    git(worktree, "config", "extensions.worktreeConfig", "true")
+    git(linked, "config", "--worktree", "remote.origin.url", "https://github.com/Owner/Repo.git")
+    assert procedural.derive_repository(linked) == procedural.RepoScope(linked.resolve(), "owner/repo")
+    assert isinstance(procedural.derive_repository(worktree), procedural.Abstain)
+    git(worktree, "config", "--local", "remote.origin.url", "https://github.com/Other/Repo.git")
+    assert isinstance(procedural.derive_repository(linked), procedural.Abstain)
 
 
 def test_no_origin_abstains(worktree):

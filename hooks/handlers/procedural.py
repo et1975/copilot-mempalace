@@ -52,9 +52,12 @@ def derive_repository(cwd: Path) -> RepoScope | Abstain:
         root = Path(os.fsdecode(git("rev-parse", "--show-toplevel").removesuffix(b"\n")))
         if not root.is_absolute() or not cwd.resolve().is_relative_to(root):
             return Abstain("invalid_worktree")
-        # A local origin must agree with the full effective fetch configuration,
-        # including system/global URLs and insteadOf rewrites.
-        raw = git("config", "--local", "--null", "--get-all", "remote.origin.url").removesuffix(b"\0")
+        # --local alone misses config.worktree. Require exactly one URL across
+        # all scopes and compare it with Git's fetch URL after insteadOf rewrites.
+        origins = git("config", "--show-scope", "--null", "--get-all", "remote.origin.url")
+        scope, raw, extra = origins.split(b"\0", 2)
+        if extra or scope not in (b"local", b"worktree"):
+            return Abstain("ambiguous_origin")
         if git("remote", "get-url", "--all", "origin") != raw + b"\n":
             return Abstain("ambiguous_origin")
         url = raw.decode("ascii")
