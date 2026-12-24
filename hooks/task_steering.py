@@ -7,8 +7,10 @@ never emit. Parent events read a throttled ``mempalace-tasks list
 --needs-attention --json`` snapshot and surface each over-estimate attempt of
 this session once per (task, attempt, level).
 
-Config: ``--config PATH`` or ``MPTASK_STEERING_CONFIG``; no config means off.
-Shape (see ``task-steering.json.example`` for hook registration)::
+Dispatcher: set ``handlers.steering.enabled`` to true and put the following
+object in ``handlers.steering.config``. Standalone: ``--config PATH`` or
+``MPTASK_STEERING_CONFIG``; no config means off.
+Shape (see ``hooks.config.example.json``; register only ``mempalace-hooks.json``)::
 
     {"command": ["/abs/sidecar/.venv/bin/mempalace-tasks", "--config", "/abs/mptask.json"],
      "throttle_seconds": 120, "timeout_seconds": 2.5,
@@ -24,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -33,22 +34,36 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Iterator
+from typing import TYPE_CHECKING, Callable, Iterator
+
+if TYPE_CHECKING:
+    from _hooklib.budget import Deadline
+
+if str(Path(__file__).parent) in sys.path and Path(__file__).with_name("_hooklib").is_dir():
+    try:
+        from _hooklib.state import LOCK_TIMEOUT, locked_bytes
+        from _hooklib.payload import MAX_INPUT
+    except BaseException:
+        if __name__ == "__main__":
+            raise SystemExit(0) from None
+        raise
+else:
+    # A legacy installation may consist of this script alone.
+    locked_bytes = None
+    LOCK_TIMEOUT = 0.3
+    MAX_INPUT = 1024 * 1024
 
 LEVELS = frozenset({"over", "far_over"})
 EVENT_NAMES = {"prompt": "UserPromptSubmit", "after-tool": "PostToolUse",
                "after-tool-failure": "PostToolUseFailure"}
 AGENT_KEYS = ("agentId", "agent_id")
 SAFE = re.compile(r"[^A-Za-z0-9_.-]")
-MAX_INPUT = 1024 * 1024
 MAX_OUTPUT = 4 * 1024 * 1024
-MAX_STATE = 256 * 1024
 MAX_EMITTED = 200
 MAX_AGENTS = 50
 MAX_REPORTED = 5
 DEFAULT_THROTTLE = 120.0
 DEFAULT_TIMEOUT = 2.5
-LOCK_TIMEOUT = 0.3
 LIST_ARGS = ["list", "--needs-attention", "--json", "--limit", "500"]
 
 
@@ -56,11 +71,23 @@ class Skip(Exception):
     """Expected abstention."""
 
 
+def bounded_timeout(limit: float, deadline: Deadline | None) -> float:
+    if deadline is None:
+        return limit
+    remaining = deadline.remaining_ms()
+    if not remaining:
+        raise Skip("steering budget exhausted")
+    return min(limit, remaining / 1000)
+
+
 def load_config(path: str | None) -> dict:
     path = path or os.environ.get("MPTASK_STEERING_CONFIG")
     if not path:
         raise Skip("steering is off without a config")
-    config = json.loads(Path(path).read_text())
+    return parse_config(json.loads(Path(path).read_text()))
+
+
+def parse_config(config: dict) -> dict:
     command = config.get("command")
     if not (isinstance(command, list) and command and all(isinstance(a, str) and a for a in command)):
         raise Skip("config.command must be a non-empty argv list")
@@ -79,32 +106,6 @@ def default_state_dir() -> Path:
     return base / "copilot-task-steering"
 
 
-def private_dir(directory: Path) -> Path:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = os.lstat(directory)
-    if not (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077):
-        raise Skip("state_dir must be a private directory owned by this user")
-    return directory
-
-
-def read_private(path: Path) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read(MAX_STATE)
-
-
-def write_private(path: Path, data: bytes) -> None:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
 def normalize(payload: object) -> dict:
     if not isinstance(payload, dict):
         raise Skip("payload must be an object")
@@ -117,13 +118,31 @@ def normalize(payload: object) -> dict:
 
 
 @contextmanager
-def locked_state(directory: Path, session: str) -> Iterator[tuple[dict, callable]]:
-    private_dir(directory)
-    path = directory / f"{SAFE.sub('_', session)[:96]}.json"
-    lock_fd = os.open(directory / f".{path.name}.lock",
-                      os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+def _single_file_ledger(directory: Path, name: str, timeout: float
+                        ) -> Iterator[tuple[bytes, Callable[[bytes], None]]]:
+    """Compatibility for a copied script with no adjacent hook package."""
+    import fcntl
+
+    limit = 256 * 1024
+
+    def check_private(info: os.stat_result) -> None:
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1):
+            raise Skip("untrusted state file")
+
+    for path in (*reversed(directory.parents), directory):
+        if path.is_symlink():
+            raise Skip("symlinked state directory")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if not (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077):
+        raise Skip("state_dir must be a private directory owned by this user")
+    path = directory / name
+    lock_fd = os.open(directory / f".{name}.lock",
+                      os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(lock_fd, "r+b") as lock:
-        deadline = time.monotonic() + LOCK_TIMEOUT
+        check_private(os.fstat(lock_fd))
+        deadline = time.monotonic() + timeout
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -133,8 +152,46 @@ def locked_state(directory: Path, session: str) -> Iterator[tuple[dict, callable
                     raise Skip("state busy")
                 time.sleep(0.01)
         try:
-            state = json.loads(read_private(path))
-        except (FileNotFoundError, ValueError):
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+                check_private(os.fstat(f.fileno()))
+                raw = f.read(limit + 1)
+                if len(raw) > limit:
+                    raise Skip("state exceeds budget")
+        except FileNotFoundError:
+            raw = b"{}"
+
+        def write(data: bytes) -> None:
+            if len(data) > limit:
+                raise Skip("state exceeds budget")
+            try:
+                destination = path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                check_private(destination)
+                if destination.st_size > limit:
+                    raise Skip("state exceeds budget")
+            tmp = directory / f".{name}.{os.urandom(8).hex()}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+
+        yield raw, write
+
+
+@contextmanager
+def locked_state(directory: Path, session: str, deadline: Deadline | None = None
+                 ) -> Iterator[tuple[dict, Callable[[], None]]]:
+    ledger = locked_bytes or _single_file_ledger
+    timeout = bounded_timeout(LOCK_TIMEOUT, deadline)
+    with ledger(directory, f"{SAFE.sub('_', session)[:96]}.json", timeout) as (raw, write):
+        try:
+            state = json.loads(raw) if raw is not None else {}
+        except ValueError:
             state = {}
         if not isinstance(state, dict):
             state = {}
@@ -143,9 +200,11 @@ def locked_state(directory: Path, session: str) -> Iterator[tuple[dict, callable
         state.setdefault("last_read", 0.0)
 
         def save() -> None:
+            if deadline is not None and not deadline.remaining_ms():
+                raise Skip("steering budget exhausted")
             state["agents"] = dict(list(state["agents"].items())[-MAX_AGENTS:])
             state["emitted"] = state["emitted"][-MAX_EMITTED:]
-            write_private(path, json.dumps(state, sort_keys=True).encode("utf-8"))
+            write(json.dumps(state, sort_keys=True).encode("utf-8"))
 
         yield state, save
 
@@ -157,9 +216,10 @@ def count(state: dict, agent: str, failure: bool) -> None:
     state["agents"][agent] = counters
 
 
-def read_rows(config: dict) -> list[dict]:
+def read_rows(config: dict, deadline: Deadline | None = None) -> list[dict]:
+    timeout = bounded_timeout(config["timeout"], deadline)
     result = subprocess.run(config["command"] + LIST_ARGS, stdin=subprocess.DEVNULL,
-                            capture_output=True, timeout=config["timeout"], check=True)
+                            capture_output=True, timeout=timeout, check=True)
     lines = [line for line in result.stdout[:MAX_OUTPUT].decode("utf-8").splitlines() if line.strip()]
     if not lines:
         raise Skip("empty CLI output")
@@ -219,27 +279,21 @@ def output(event: str, snake: bool, text: str) -> dict:
     return {"additionalContext": text}
 
 
-def run(argv: list[str]) -> dict | None:
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--config")
-    parser.add_argument("--event", choices=tuple(EVENT_NAMES), required=True)
-    args = parser.parse_args(argv)
-    config = load_config(args.config)
-    event = normalize(json.loads(sys.stdin.read(MAX_INPUT)))
-    with locked_state(config["state_dir"], event["session"]) as (state, save):
+def steer(event: dict, config: dict, *, failure: bool, deadline: Deadline | None = None) -> str | None:
+    with locked_state(config["state_dir"], event["session"], deadline) as (state, save):
         if event["agent"] is not None:
-            count(state, event["agent"], args.event == "after-tool-failure")
+            count(state, event["agent"], failure)
             save()
             return None
-        if args.event == "after-tool-failure":
+        if failure:
             return None
         now = time.time()
         if now - float(state["last_read"]) < config["throttle"]:
             return None
         state["last_read"] = now
         save()
-    rows = over_estimate(read_rows(config), event["session"])
-    with locked_state(config["state_dir"], event["session"]) as (state, save):
+    rows = over_estimate(read_rows(config, deadline), event["session"])
+    with locked_state(config["state_dir"], event["session"], deadline) as (state, save):
         emitted = set(state["emitted"])
         fresh = []
         for row in rows:
@@ -253,7 +307,18 @@ def run(argv: list[str]) -> dict | None:
             return None
         text = message(fresh, state["agents"])
         save()
-    return output(args.event, event["snake"], text)
+    return text
+
+
+def run(argv: list[str]) -> dict | None:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--config")
+    parser.add_argument("--event", choices=tuple(EVENT_NAMES), required=True)
+    args = parser.parse_args(argv)
+    config = load_config(args.config)
+    event = normalize(json.loads(sys.stdin.read(MAX_INPUT)))
+    text = steer(event, config, failure=args.event == "after-tool-failure")
+    return output(args.event, event["snake"], text) if text else None
 
 
 def main() -> int:

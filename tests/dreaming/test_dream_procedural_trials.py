@@ -12,6 +12,7 @@ from uuid import UUID
 import pytest
 
 import dream_palace
+from fake_hub import FixedSearch
 from delivery_fixtures import applicability, case
 from dream_metadata import canonical_json
 from dream_procedural import Policy, event_to_data, parse_event, project_rules
@@ -29,14 +30,14 @@ def ranked(events, *, at=NOW, repository="owner/repo", include_candidates=True):
     return get_task_guidance(
         project_rules(events, as_of=at, policy=Policy()),
         task="Fix a reproducible defect with a focused regression test.",
-        repository=repository, embedder=lambda texts: [[1.0, 0.0] for _ in texts],
+        repository=repository, store=FixedSearch(), wing="w",
         limits=GuidanceLimits(max_items=1), as_of=at,
         include_candidates=include_candidates,
     ).data
 
 
 @pytest.mark.parametrize("state", [
-    "unapproved", "stale", "conflicted", "retired", "harmful", "acknowledged_harm",
+    "unapproved", "conflicted", "retired", "harmful", "acknowledged_harm",
     "contradicted",
 ])
 def test_candidate_switch_never_overrides_policy_suppression(state):
@@ -44,9 +45,7 @@ def test_candidate_switch_never_overrides_policy_suppression(state):
     at = NOW
     if state != "unapproved":
         events.append(parsed("review", 2))
-    if state == "stale":
-        at += timedelta(days=90)
-    elif state == "conflicted":
+    if state == "conflicted":
         events.append(parsed("review", 3))
     elif state == "retired":
         events.append(parsed("review", 3, verdict="retire",
@@ -95,7 +94,7 @@ def test_foreign_proven_support_never_becomes_target_trial_or_target_credit():
 
 
 class InstalledTrialTests(GroundedFixture):
-    """Real CLI, source admission, SQLite storage, handlers and offline MiniLM."""
+    """Real CLI, source admission, handlers and isolated hub ranking."""
 
     def setUp(self):
         super().setUp()
@@ -277,11 +276,19 @@ class InstalledTrialTests(GroundedFixture):
         self.assertNotEqual(code, 0, err)
         self.assertNotEqual(result.get("status"), "usable")
 
-    def test_cli_revalidates_stale_review_and_drifted_or_missing_original(self):
+    def test_cli_revalidates_aged_review_and_drifted_or_missing_original(self):
         self.approve()
-        _, args = self.offer()
-        code, result, err = self.guidance(candidates=True, at=NOW + timedelta(days=90))
-        self.assertEqual((code, result["status"]), (0, "no_eligible_rules"), err)
+        root, args = self.offer()
+        later = NOW + timedelta(days=90)
+        code, result, err = self.guidance(candidates=True, at=later)
+        self.assertEqual((code, result["status"]), (0, "ok"), err)
+        self.assertEqual(len(result["trials"]), 1)
+        for name in ("current.json", "permissions.json", "fit.json"):
+            witness = json.loads((root / name).read_text())
+            witness["checked_at"] = stamp(later)
+            (root / name).write_text(canonical_json(witness))
+        code, result, err = self.cli("use-check", *args, at=later)
+        self.assertEqual((code, result["status"]), (0, "usable"), err)
         collection = self.server._get_collection()
         for damage in ("drifted", "missing"):
             with self.subTest(damage=damage):
@@ -293,7 +300,7 @@ class InstalledTrialTests(GroundedFixture):
                 for command, extra in (("guidance", ["--repository", "owner/repo",
                         "--task", definition()["statement"], "--include-candidates", "--max-items", "1"]),
                         ("use-check", args)):
-                    code, result, err = self.cli(command, *extra)
+                    code, result, err = self.cli(command, *extra, at=later)
                     self.assertNotEqual(code, 0, err)
                     self.assertEqual(result["kind"], "evidence_unavailable")
                     self.assertNotEqual(result.get("status"), "usable")
@@ -310,7 +317,7 @@ class InstalledTrialTests(GroundedFixture):
         self.assertEqual((code, result["status"]), (0, "withheld"), err)
         self.assertEqual(result["items"], [])
         events = read_events(self.path, "w")
-        self.assertIn(harm, events)
+        self.assertIn(event_to_data(harm), [event_to_data(e) for e in events])
         for at in (NOW, NOW + timedelta(days=900)):
             state = project_rules(events, as_of=at, policy=Policy()).rules[0]
             self.assertIn("unresolved_harm", state.suppression_reasons)
@@ -337,7 +344,7 @@ class InstalledTrialTests(GroundedFixture):
                                      "--input", str(artifact))
         self.assertEqual((code, result["status"]), (0, "appended"), err)
         events = read_events(self.path, "w")
-        self.assertIn(parse_event(event), events)
+        self.assertIn(event_to_data(parse_event(event)), [event_to_data(e) for e in events])
         state = project_rules(events, as_of=NOW, policy=Policy()).rules[0]
         self.assertEqual((state.score.helpful, state.score.harmful, state.score.effective_score),
                          (0, 0, 0))

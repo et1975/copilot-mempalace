@@ -20,7 +20,8 @@ Design notes
   writers, peer sync and autostarters; it is not independent proof of that.
 * **Private activation before publication.** Stage validation and fresh task
   epochs precede reversible content moves. HOME, locks/ and server/ never move.
-  No service/worker/hub is started; lifecycle admission remains an operator duty.
+  No service starts on staged or live data. Procedural checks use a read-only
+  stdio server on a disposable copy; lifecycle admission remains an operator duty.
 * **Local restic repos only.** Repo and password come from the environment
   (``RESTIC_REPOSITORY`` / ``RESTIC_PASSWORD_FILE``); this script never handles a
   password value and never accepts one on the command line.
@@ -65,6 +66,8 @@ import tempfile
 from contextlib import closing, contextmanager, ExitStack, nullcontext
 from datetime import datetime
 from pathlib import Path
+from threading import Timer
+from typing import Callable
 from uuid import uuid4
 
 import palace_restore_io
@@ -230,6 +233,7 @@ def _validate_logstream(db_path: Path) -> None:
 
 def backup_inventory(
     palace: Path, data_path: Path | None = None, *, require_logstream: bool = False,
+    _drawer_snapshot: Callable[[], Path] | None = None,
 ) -> tuple[Path, ...]:
     """Validate physical SQLite/provenance coverage and return existing files.
 
@@ -262,7 +266,10 @@ def backup_inventory(
                 raise BackupError(f"Database is missing but SQLite sidecars remain: {db}")
             continue
         try:
-            result = integrity_check(db)
+            checked = db
+            if _drawer_snapshot is not None and db.name in _DRAWER_TABLES:
+                checked = _stage_drawer(db, _drawer_snapshot)
+            result = integrity_check(checked)
             if result != "ok":
                 raise BackupError(f"SQLite integrity failure in {db}: {result}")
             if db == logstream:
@@ -617,141 +624,188 @@ def staged_data_path(stage, palace, override=None):
     return data
 
 
+_DRAWER_TABLES = {"sqlite_exact.sqlite3": "documents", "chroma.sqlite3": "embedding_metadata"}
+_PROCEDURAL_AUTHORS = ("dream-procedure", "dream-procedure-source", "dream-procedure-receipt",
+                       "dream-procedure-draft")
 _PROCEDURAL_MARKERS = {
-    "room": ("procedural", "procedural-sources", "procedural-receipts"),
-    "kind": ("procedural_event", "procedural_source", "procedural_receipt"),
-    "added_by": ("dream-procedure", "dream-procedure-source", "dream-procedure-receipt"),
-    "agent": ("dream-procedure", "dream-procedure-source", "dream-procedure-receipt"),
+    "room": ("procedural", "procedural-sources", "procedural-receipts", "procedural-drafts"),
+    "kind": ("procedural_event", "procedural_source", "procedural_receipt", "procedural_draft"),
+    "added_by": _PROCEDURAL_AUTHORS,
+    "agent": _PROCEDURAL_AUTHORS,
 }
 
 
-def _has_procedural_storage(data):
-    """Metadata-only dependency gate, not evidence parsing or wing discovery."""
-    for filename, table in (("sqlite_exact.sqlite3", "documents"),
-                            ("chroma.sqlite3", "embedding_metadata")):
-        db = data / filename
-        if not db.is_file():
-            continue
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as con:
-            if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                               (table,)).fetchone():
-                continue
-            if table == "documents":
-                clauses = [f"json_extract(metadata_json, '$.{key}') IN ({','.join('?' for _ in values)})"
-                           for key, values in _PROCEDURAL_MARKERS.items()]
-                params = [value for values in _PROCEDURAL_MARKERS.values() for value in values]
-            else:
-                clauses = [f"(key=? AND string_value IN ({','.join('?' for _ in values)}))"
-                           for values in _PROCEDURAL_MARKERS.values()]
-                params = [value for key, values in _PROCEDURAL_MARKERS.items()
-                          for value in (key, *values)]
-            if con.execute(f"SELECT 1 FROM {table} WHERE " + " OR ".join(clauses) + " LIMIT 1",
-                           params).fetchone():
-                return True
-    return False
+def _procedural_marker_count(db, *, immutable=False):
+    """Physical coverage only; all wing discovery and evidence reads use MCP."""
+    table = _DRAWER_TABLES[db.name]
+    uri = db.as_uri() + "?mode=ro" + ("&immutable=1" if immutable else "")
+    with closing(sqlite3.connect(uri, uri=True)) as con:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                           (table,)).fetchone():
+            return 0
+        if table == "documents":
+            clauses = [f"json_extract(metadata_json, '$.{key}') IN ({','.join('?' for _ in values)})"
+                       for key, values in _PROCEDURAL_MARKERS.items()]
+            params = [value for values in _PROCEDURAL_MARKERS.values() for value in values]
+        else:
+            clauses = [f"(key=? AND string_value IN ({','.join('?' for _ in values)}))"
+                       for values in _PROCEDURAL_MARKERS.values()]
+            params = [value for key, values in _PROCEDURAL_MARKERS.items()
+                      for value in (key, *values)]
+        count = "count(*)" if table == "documents" else "count(DISTINCT id)"
+        return con.execute(f"SELECT {count} FROM {table} WHERE " + " OR ".join(clauses),
+                           params).fetchone()[0]
+
+
+def _stage_drawer(db, snapshot_dir):
+    # immutable ignores committed WAL frames. Use it only to avoid copying an
+    # offline legacy database with no WAL. Rebuild SHM on the copy, never in place.
+    wal = db.with_name(db.name + "-wal")
+    has_wal = wal.is_file() and wal.stat().st_size > 0
+    if not has_wal and not _procedural_marker_count(db, immutable=True):
+        return db
+    snapshot = snapshot_dir()
+    checked = snapshot / db.name
+    shutil.copyfile(db, checked)
+    if has_wal:
+        shutil.copyfile(wal, snapshot / wal.name)
+    return checked
 
 
 @contextmanager
-def _staged_procedural_environment(stage, data):
-    """Keep the read adapter's ambient configuration away from the live HOME."""
-    config_file = stage / "config.json"
-    config = json.loads(config_file.read_text(encoding="utf-8-sig")) if config_file.exists() else {}
-    if not isinstance(config, dict):
-        raise BackupError("Invalid staged config.json object")
-    from mempalace.config import DEFAULT_COLLECTION_NAME
-    if config.get("collection_name", DEFAULT_COLLECTION_NAME) != DEFAULT_COLLECTION_NAME:
-        raise BackupError("Procedural stage inspection requires the default drawer collection; "
-                          "the published read adapter cannot bind a custom collection")
-    backend = os.environ.get("MEMPALACE_BACKEND_EXPLICIT") or config.get("backend") \
-        or os.environ.get("MEMPALACE_BACKEND", "")
-    changes = {
-        "HOME": str(stage), "USERPROFILE": str(stage),
-        "MEMPALACE_PALACE_PATH": str(data), "MEMPAL_PALACE_PATH": str(data),
-        "MEMPALACE_BACKEND_EXPLICIT": backend,
-        "MEMPALACE_EMBEDDING_MODEL": os.environ.get("MEMPALACE_EMBEDDING_MODEL")
-            or config.get("embedding_model", "minilm"),
-    }
-    if any(not isinstance(value, str) for value in changes.values()):
-        raise BackupError("Invalid staged backend/embedder configuration")
-    previous = {key: os.environ.get(key) for key in changes}
-    backend_handle = None
-    try:
-        os.environ.update(changes)
-        from mempalace.palace import get_backend_for_palace
-        backend_handle = get_backend_for_palace(str(data))
-        yield
-    finally:
+def _inspection_server(data, backend, model):
+    """A dedicated stdio server has no live registry, listener or shared worker."""
+    from mempalace.hub_client import tool_result
+    from dream_hub import HubResult
+    from dream_procedural_store import HubStore
+
+    home = str(data.parent)
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "LD_LIBRARY_PATH")
+           if key in os.environ}
+    env.update(HOME=home, USERPROFILE=home, TMPDIR=home, TEMP=home, TMP=home,
+               MEMPALACE_PALACE_PATH=str(data), MEMPALACE_BACKEND_EXPLICIT=backend,
+               MEMPALACE_EMBEDDING_MODEL=model, MEMPALACE_MCP_READ_ONLY="1",
+               MEMPALACE_EAGER_WARMUP="0", HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
+               ANONYMIZED_TELEMETRY="False")
+    command = [sys.executable, "-I", "-B", "-m", "mempalace.mcp_server", "--read-only",
+               "--palace", str(data), "--backend", backend]
+    with subprocess.Popen(command, cwd=home, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, encoding="utf-8") as child:
+        sequence = 0
+
+        def call(tool, args):
+            nonlocal sequence
+            if tool not in ("mempalace_status", "mempalace_list_drawers", "mempalace_get_drawers"):
+                raise BackupError("Unsupported procedural inspection operation")
+            sequence += 1
+            request = {"jsonrpc": "2.0", "id": sequence, "method": "tools/call",
+                       "params": {"name": tool, "arguments": args}}
+            child.stdin.write(json.dumps(request) + "\n")
+            child.stdin.flush()
+            reply = json.loads(child.stdout.readline())
+            if (not isinstance(reply, dict) or reply.get("id") != sequence
+                    or reply.get("jsonrpc") != "2.0" or "error" in reply
+                    or not isinstance(reply.get("result"), dict) or reply["result"].get("isError")):
+                raise BackupError("Procedural inspection server refused the read")
+            return HubResult(True, tool_result(reply), False)
+
+        watchdog = Timer(300, child.kill)
+        watchdog.start()
         try:
-            if backend_handle is not None:
-                backend_handle.close_palace(str(data))
+            store = HubStore(call, palace_path=str(data))
+            health = store.health()
+            if not health.ok or health.backend != backend:
+                raise BackupError("Procedural stage backend unavailable or mismatched")
+            yield store
+            child.stdin.close()
+            if child.wait(timeout=10):
+                raise BackupError("Procedural inspection server exited unsuccessfully")
+        except subprocess.TimeoutExpired as exc:
+            raise BackupError("Procedural inspection server did not shut down") from exc
         finally:
-            for key, value in previous.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
+            watchdog.cancel()
+            watchdog.join()
+            if child.poll() is None:
+                child.kill()
+            child.wait()
 
 
-def _validate_procedural_stage(stage, data):
-    """Inspect every published source/reference before any stage publication."""
+def _inspect_procedural_copy(stage, data, snapshot):
+    """Inspect every published source/reference on a disposable drawer snapshot."""
+    _disjoint(stage, snapshot)
+    old_path = sys.path[:]
     try:
-        if not _has_procedural_storage(data):
+        counts = {}
+        for name in _DRAWER_TABLES:
+            db = snapshot / name
+            if db.is_file() and (count := _procedural_marker_count(db)):
+                counts[db.stem] = count
+        if not counts:
             return
         # Import the installed runtime before adding the adjacent complete script
         # tree: MemPalace's first import removes inherited PYTHONPATH entries.
         import mempalace
-        from mempalace.backends.base import BackendError
+        from mempalace.backends import detect_backends_for_path
+        from mempalace.config import DEFAULT_COLLECTION_NAME
         scripts = str(Path(__file__).resolve().parents[2] / "dreaming" / "scripts")
-        old_path = sys.path[:]
-        try:
-            sys.path.insert(0, scripts)
-            import dream_palace
-            from dream_procedural_palace import nonmutating_read
-            from dream_procedural_validate import inspect_published_sources
-            from dream_procedural_receipts import read_receipts
+        sys.path.insert(0, scripts)
+        from dream_procedural_palace import ROOM_DRAFTS, reserved_family
+        from dream_procedural_validate import inspect_published_sources
+        from dream_procedural_receipts import read_receipts
 
-            with _staged_procedural_environment(stage, data), nonmutating_read(str(data)):
-                collection = dream_palace.procedural_collection(str(data))
-                where = {"$or": [{key: value} for key, values in _PROCEDURAL_MARKERS.items()
-                                  for value in values]}
-                wings, seen, offset = set(), set(), 0
-                while True:
-                    page = collection.get(where=where, include=["metadatas"], limit=256, offset=offset)
-                    ids, metadata = page["ids"], page["metadatas"]
-                    if len(ids) != len(metadata) or len(ids) > 256:
-                        raise BackupError("Invalid procedural discovery page")
-                    if not ids:
-                        break
-                    for physical_id, meta in zip(ids, metadata):
-                        if physical_id in seen:
-                            raise BackupError("Repeated row during procedural wing discovery")
-                        seen.add(physical_id)
-                        wing = meta.get("wing") if isinstance(meta, dict) else None
-                        if not isinstance(wing, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", wing) \
-                                or meta.get("room") not in _PROCEDURAL_MARKERS["room"]:
-                            raise BackupError("Invalid procedural wing/room metadata")
-                        wings.add(wing)
-                    offset += len(ids)
-                if not wings:
-                    raise BackupError("Procedural storage exists but the selected collection cannot read it")
-                for wing in sorted(wings):
-                    read_receipts(str(data), wing)
-                    report = inspect_published_sources(str(data), wing)
-                    if report["status"] != "ok":
-                        codes = sorted({failure["code"] for failure in report["failures"]})
-                        raise BackupError(f"Procedural stage blocked in wing {wing}: "
-                                          f"{report['failed']} unavailable references; {', '.join(codes)}")
-        except BackendError as exc:
-            raise BackupError(f"Procedural stage backend failure: {exc}") from exc
-        finally:
-            sys.path[:] = old_path
+        config_file = _covered_path(stage, stage / "config.json")
+        config = json.loads(config_file.read_text(encoding="utf-8-sig")) if config_file.exists() else {}
+        if not isinstance(config, dict):
+            raise BackupError("Invalid staged config.json object")
+        if config.get("collection_name", DEFAULT_COLLECTION_NAME) != DEFAULT_COLLECTION_NAME:
+            raise BackupError("Procedural stage inspection requires the default drawer collection")
+        backend = config.get("backend", next(iter(counts)))
+        if isinstance(backend, str):
+            backend = backend.strip().lower()
+        model = config.get("embedding_model", "minilm")
+        if (not isinstance(backend, str) or set(counts) != {backend} or not isinstance(model, str)
+                or detect_backends_for_path(str(data)) != [backend]):
+            raise BackupError("Invalid or conflicting staged backend/embedder configuration")
+
+        with _inspection_server(snapshot, backend, model) as store, store.inventory() as inventory:
+            wings, seen = set(), set()
+            for key, row in inventory.items():
+                meta = row["metadata"]
+                if not any(meta.get(k) in values for k, values in _PROCEDURAL_MARKERS.items()):
+                    continue
+                wing = row["wing"]
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", wing) or row["room"] not in _PROCEDURAL_MARKERS["room"]:
+                    raise BackupError("Invalid procedural wing/room metadata")
+                reserved_family(meta)
+                if meta.get("agent") in _PROCEDURAL_AUTHORS:
+                    reserved_family({**meta, "added_by": meta["agent"]})
+                if row["room"] == ROOM_DRAFTS:
+                    store.get(key)  # Verify the complete draft, never treat it as an event.
+                elif meta.get("kind") == "procedural_draft":
+                    raise BackupError("Misplaced procedural draft")
+                members = row.get("chunk_ids", [key])
+                if seen.intersection(members):
+                    raise BackupError("Repeated row during procedural wing discovery")
+                seen.update(members)
+                wings.add(wing)
+            if len(seen) != counts[backend]:
+                raise BackupError("Selected collection does not cover all procedural storage")
+            for wing in sorted(wings):
+                read_receipts(store, wing)
+                report = inspect_published_sources(store, wing)
+                if report["status"] != "ok":
+                    codes = sorted({failure["code"] for failure in report["failures"]})
+                    raise BackupError(f"Procedural stage blocked in wing {wing}: "
+                                      f"{report['failed']} unavailable references; {', '.join(codes)}")
     except ImportError as exc:
         raise BackupError("Procedural stage validation requires preinstalled MemPalace and the "
                           "complete adjacent dreaming/scripts tree; no source repair was attempted") from exc
-    except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+    except (ValueError, RuntimeError, OSError, sqlite3.Error, KeyError, TypeError, IndexError) as exc:
         if isinstance(exc, BackupError):
             raise
         raise BackupError(f"Procedural stage integrity failure: {exc}") from exc
+    finally:
+        sys.path[:] = old_path
 
 
 def _validate_stage(stage, data, *, required=False, expected=(), allow_incomplete_preparation=False):
@@ -760,8 +814,22 @@ def _validate_stage(stage, data, *, required=False, expected=(), allow_incomplet
     manifest = load_backup_manifest(stage)
     required = required or bool(manifest and manifest["logstream_required"])
     expected = sorted(set(expected) | set(manifest["authorities"] if manifest else []))
-    backup_inventory(stage, data, require_logstream=required or bool(expected))
-    _validate_procedural_stage(stage, data)
+    with ExitStack() as resources:
+        snapshot = None
+
+        def snapshot_dir():
+            nonlocal snapshot
+            if snapshot is None:
+                home = resources.enter_context(
+                    tempfile.TemporaryDirectory(prefix=".palace-check-", dir=stage.parent))
+                snapshot = Path(home, "data")
+                snapshot.mkdir(mode=0o700)
+            return snapshot
+
+        backup_inventory(stage, data, require_logstream=required or bool(expected),
+                         _drawer_snapshot=snapshot_dir)
+        if snapshot is not None:
+            _inspect_procedural_copy(stage, data, snapshot)
     if not (data / "logstream.sqlite3").exists():
         return None
     if manifest and manifest["snapshot_sha256"] is None:
@@ -955,7 +1023,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
                 for path in paths:
                     restore.refuse_known_writers(path)
                 backup = publish_stage(palace, stage)
-        print(f"Published offline; previous contents retained at {backup}. No service started.",
+        print(f"Published offline; previous contents retained at {backup}. No live service started.",
               file=sys.stderr)
         if summary is not None:
             print("Keep admission stopped until the epoch-aware sidecar starts with a fresh successor "

@@ -1,10 +1,10 @@
-# CI-only dependencies. Regenerate requirements-ci.lock with the pinned uv:
-# uv pip compile requirements-ci.txt --python-version 3.12 --universal \
-#   --only-binary=:all: --generate-hashes --output-file requirements-ci.lock
+# CI-only dependencies. Verify the pinned fork wheel before compiling
+# offline with the pinned uv (tests/README.md). Never resolve MemPalace by version.
 -r requirements-test.txt
 -r sidecar/requirements.lock
 
-mempalace==3.8.0
+mempalace @ file://${MEMPALACE_WHEEL_DIR}/mempalace-3.13.0-py3-none-any.whl \
+    --hash=sha256:e1d5ffa458f3b4884d19ad89c3ef9b80d4da4dc09cb015431c161e37535f3e6a
 setuptools==80.9.0
 wheel==0.45.1
 uv==0.12.1

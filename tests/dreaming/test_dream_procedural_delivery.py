@@ -52,7 +52,7 @@ def test_constraint_reordering_invalidates_exact_context_identity():
         use(packet, current, permission, guidance)
 
 
-@pytest.mark.parametrize("reason", ["harm", "retired", "review_conflict", "stale"])
+@pytest.mark.parametrize("reason", ["harm", "retired", "review_conflict"])
 def test_unchanged_context_always_refreshes_policy(reason):
     packet, current, permission, guidance = case()
     called = []
@@ -242,6 +242,38 @@ def test_strict_guidance_independently_checks_shape_count_and_policy(bad):
         validate_guidance((canonical_json(guidance) + "\n").encode(), "owner/repo", as_of=NOW)
 
 
+@pytest.mark.parametrize("change", [
+    lambda g: g.pop("low_confidence_omitted_count", None),
+    lambda g: g.update(low_confidence_omitted_count=False),
+    lambda g: g.update(low_confidence_omitted_count=1),
+    lambda g: g["rules"][0].pop("confidence", None),
+    lambda g: g["rules"][0].update(confidence={"band": "unknown", "reasons": ["unsupported"]}),
+    lambda g: g["rules"][0].update(confidence={"band": "low", "reasons": []}),
+    lambda g: g["rules"][0].update(confidence={"band": "low", "reasons": [" "]}),
+    lambda g: g["rules"][0].update(confidence={"band": "medium", "reasons": "reason"}),
+    lambda g: g["rules"][0].update(confidence={"band": "high", "reasons": ["ok"], "extra": True}),
+])
+def test_v2_requires_complete_confidence_and_consistent_omissions(change):
+    packet, _, _, guidance = case()
+    change(guidance)
+    packet["guidance_digest"] = digest(guidance)
+    with pytest.raises(ValueError):
+        delivery().validate_packet(packet, NOW)
+
+
+@pytest.mark.parametrize("relevance", [1., .5])
+def test_v2_checks_relevance_then_confidence_order(relevance):
+    packet, _, _, guidance = case()
+    first = guidance["rules"][0]
+    first["relevance"] = relevance
+    guidance["rules"].append(dict(first, rule_id="proc:" + "b" * 64, relevance=1.,
+                                  confidence={"band": "high", "reasons": ["recent review"]}))
+    guidance["item_count"] = 2
+    packet["guidance_digest"] = digest(guidance)
+    with pytest.raises(ValueError, match="order"):
+        delivery().validate_packet(packet, NOW)
+
+
 @pytest.mark.parametrize("section", ["rules", "anti_patterns", "trials"])
 def test_rule_ids_cannot_repeat_within_or_across_guidance_sections(section):
     from dream_procedural_guidance import validate_guidance
@@ -360,7 +392,6 @@ class DeliveryCommandTests(GroundedFixture):
         for number, ref in enumerate(self.refs[:3], 10):
             self.publish(parse_event(event_data("outcome", number,
                 source_session_id=ref["session_id"], evidence=[ref])))
-        self.collection.embedding_function = lambda texts: [[1., 0.] for _ in texts]
 
     def offer(self, mode="established"):
         root, args, request = self.inputs(mode)
@@ -374,6 +405,8 @@ class DeliveryCommandTests(GroundedFixture):
         self.establish()
         before = deepcopy(self.collection.rows)
         root, args, packet = self.offer()
+        self.assertEqual(packet["guidance"]["ranking_strategy"], "embedder")
+        self.assertIsNone(packet["guidance"]["embedder_fingerprint"])
         items = packet["guidance"]["rules"]
         fit = applicability(packet["context"], items)
         (root / "fit.json").write_text(canonical_json(fit))
@@ -402,7 +435,18 @@ class DeliveryCommandTests(GroundedFixture):
             "--packet", str(root / "packet.json"), "--rule-id", packet["guidance"]["rules"][0]["rule_id"])
         self.assertEqual((code, result["status"], result["items"]), (0, "withheld", []), err)
 
-    def test_actual_harm_retirement_conflict_and_staleness_invalidate_unchanged_task(self):
+    def test_long_constraints_do_not_push_task_out_of_hub_query(self):
+        from unittest.mock import patch
+        self.establish()
+        context = case()[1]["context"]
+        context["constraints"] = ["x" * 500]
+        with patch.object(self.collection, "search", wraps=self.collection.search) as search:
+            guidance = delivery().refresh_guidance(self.path, context, NOW)
+        self.assertEqual(guidance["item_count"], 1)
+        self.assertIn(context["task"], search.call_args.kwargs["query"])
+        self.assertEqual(context["constraints"], ["x" * 500])
+
+    def test_harm_retirement_conflict_and_lost_maturity_invalidate_unchanged_task(self):
         from dream_procedural import parse_event
         from dream_procedural_palace import _record_body
         from dream_procedural import event_to_data
@@ -451,7 +495,6 @@ class DeliveryCommandTests(GroundedFixture):
 
     def test_candidates_require_both_explicit_mode_and_trial_consent(self):
         self.publish(self.proposal(), self.review())
-        self.collection.embedding_function = lambda texts: [[1., 0.] for _ in texts]
         root, args, packet = self.offer()
         self.assertEqual(packet["guidance"]["item_count"], 0)
         (root / "packet.json").unlink()

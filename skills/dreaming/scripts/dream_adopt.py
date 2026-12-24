@@ -16,7 +16,14 @@ first member's wing/room and the item's ``supersedes`` list.
 Usage:
     "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --palace ~/.mempalace/palace --decisions decisions.json
     "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --decisions decisions.json --dry-run
+    "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --decisions decisions.json --offline
     "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --decisions decisions.json  # palace_path from config
+
+For destructive merge/prune, stop the hub, raw writers and sync first and
+use a verified checkpointed database. The default invocation and --offline
+both require exclusive ownership. A private read-only MCP server inspects
+procedural protection on a disposable copy. A shared HTTP hub has no
+conditional delete and cannot safely serialize an entire adoption batch.
 
 Select absolute MPY (the provisioned MemPalace interpreter) and DREAM_SCRIPTS
 paths. Run from an external session workspace for relative artifact paths.
@@ -24,6 +31,7 @@ paths. Run from an external session workspace for relative artifact paths.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import contextlib
 import io
 import json
@@ -75,6 +83,7 @@ def _resolve_decisions(worklist: dict[str, Any]) -> list[dict[str, Any]]:
                 "sources": [
                     {
                         "id": member["id"],
+                        "member_ids": member.get("member_ids"),
                         "content_hash": member.get("content_hash") or (item.get("content_hashes") or {}).get(member["id"]),
                     }
                     for member in members
@@ -194,7 +203,7 @@ def _resolve_prune_decisions(worklist: dict[str, Any]) -> list[dict[str, Any]]:
                 "content_hash": decision.get("content_hash") or item.get("content_hash"),
                 "pinned": decision.get("pinned", item.get("pinned", False)),
                 "topic": decision.get("topic") or item.get("topic"),
-                "salience": decision.get("salience") or item.get("salience", {}),
+                "salience": item.get("salience", {}),
             }
         )
     return resolved
@@ -323,7 +332,7 @@ def _task_from_worklist(worklist: dict[str, Any]) -> str:
     look at item kind to determine the sub-task (e.g. ``"derive"``).
     """
     task = worklist.get("task")
-    if task in ("merge", "contradiction", "pattern", "prune"):
+    if task in ("merge", "contradiction", "pattern", "prune", "procedural-review"):
         return task
     # "contemplate" and unknown labels: infer from item kind
     items = worklist.get("items", [])
@@ -464,6 +473,8 @@ def _merge_drift_errors(path: str, decision: dict[str, Any]) -> list[dict[str, A
             errors.append({"stage": "drift", "error": "drawer missing", "drawer_id": drawer_id, "decision": decision})
         elif live.get("content_hash") != expected:
             errors.append({"stage": "drift", "error": "content hash changed", "drawer_id": drawer_id, "decision": decision})
+        elif source.get("member_ids") and source["member_ids"] != live.get("member_ids"):
+            errors.append({"stage": "drift", "error": "physical member IDs changed", "drawer_id": drawer_id})
     return errors
 
 
@@ -489,11 +500,44 @@ def _preflight_merge_decisions(path: str, decisions: list[dict[str, Any]]) -> tu
     return filtered, errors
 
 
-def _preflight_prune_decisions(path: str, decisions: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    from dream_procedural_palace import live_protected_drawer_ids
-    protected = live_protected_drawer_ids(path)
+def _usage_changed(before, after):
+    """Natural decay is expected; activation or lost telemetry requires review."""
     try:
-        degrees = dream_palace.kg_protection_degree(path)
+        _dream_lib.validate_usage(before)
+        _dream_lib.validate_usage(after)
+    except ValueError:
+        return True
+    if before.keys() - after.keys():
+        return True
+    if before.get("access_count", 0) != after.get("access_count", 0):
+        return True
+    if after.get("access_count", 0) and (
+            after.get("last_activated") != before.get("last_activated")
+            or any(after.get(k, 0) > before.get(k, 0) for k in ("strength", "stability"))):
+        return True
+    old, new = before.get("by_member", {}), after.get("by_member", {})
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return True
+    return any(_usage_changed(old.get(k, {}), new.get(k, {})) for k in old.keys() | new.keys())
+
+
+def _preflight_prune_decisions(path: str, decisions: list[dict[str, Any]], worklist=None):
+    from dream_procedural_palace import live_protected_drawer_ids
+    if not any(d.get("action") == "prune" for d in decisions):
+        return decisions, []
+    protected = live_protected_drawer_ids(path)
+    scope = (worklist or {}).get("scope") or {}
+    params = (worklist or {}).get("params") or {}
+    try:
+        scored = dream_harvest.score_prune_drawers(
+            path, wing=scope.get("wing"), room=scope.get("room"), protected=protected)
+        fresh = {d["id"]: d for d in scored}
+        remaining = Counter(_dream_lib._drawer_topic_key(d) for d in scored)
+        eligible = {d["id"] for d in _dream_lib.select_prune_candidates(
+            scored, v_min=params.get("v_min", dream_harvest.DEFAULT_V_MIN),
+            age_floor_days=params.get("age_floor_days", dream_harvest.DEFAULT_AGE_FLOOR_DAYS))}
+    except _dream_lib.ProtectionUnavailable:
+        raise
     except Exception as exc:  # noqa: BLE001
         return (
             [{"action": "keep"} if d.get("action") == "prune" else d for d in decisions],
@@ -511,12 +555,7 @@ def _preflight_prune_decisions(path: str, decisions: list[dict[str, Any]]) -> tu
             errors.append({"stage": "protected", "error": "procedural evidence/event drawer", "decision": decision})
             filtered.append({"action": "keep"})
             continue
-        try:
-            live = dream_palace.load_drawer_by_id(path, drawer_id)
-        except Exception as exc:  # noqa: BLE001
-            errors.append({"stage": "drift", "error": str(exc), "drawer_id": drawer_id, "decision": decision})
-            filtered.append({"action": "keep"})
-            continue
+        live = fresh.get(drawer_id)
         if live is None:
             errors.append({"stage": "drift", "error": "drawer missing", "drawer_id": drawer_id, "decision": decision})
             filtered.append({"action": "keep"})
@@ -526,15 +565,38 @@ def _preflight_prune_decisions(path: str, decisions: list[dict[str, Any]]) -> tu
             errors.append({"stage": "drift", "error": "content hash changed", "drawer_id": drawer_id, "decision": decision})
             filtered.append({"action": "keep"})
             continue
-        live_pinned = bool((live.get("metadata") or {}).get("pinned", False))
-        live_degree = int(degrees.get(drawer_id, 0))
+        if (live["member_ids"] != decision.get("member_ids", [drawer_id])
+                or any(decision.get(k) is not None and decision[k] != live.get(k) for k in ("wing", "room"))):
+            errors.append({"stage": "drift", "error": "physical member IDs or scope changed", "drawer_id": drawer_id})
+            filtered.append({"action": "keep"})
+            continue
+        live_pinned = live["pinned"]
+        salience = live["salience"]
+        live_degree = salience["kg_degree"]
         if live_pinned or live_degree > 0:
             reason = "pinned" if live_pinned else "kg-connected"
             errors.append({"stage": "protected", "error": reason, "drawer_id": drawer_id, "decision": decision})
             filtered.append({"action": "keep"})
             continue
-        salience = dict(decision.get("salience") or {})
-        salience["kg_degree"] = live_degree
+        before = (decision.get("salience") or {}).get("usage", {})
+        if _usage_changed(before, salience["usage"]):
+            errors.append({"stage": "usage", "error": "usage changed since harvest; re-harvest required",
+                           "drawer_id": drawer_id})
+            filtered.append({"action": "keep"})
+            continue
+        if drawer_id not in eligible:
+            errors.append({"stage": "salience", "error": "drawer no longer eligible for prune",
+                           "drawer_id": drawer_id})
+            filtered.append({"action": "keep"})
+            continue
+        topic = _dream_lib._drawer_topic_key(live)
+        if remaining[topic] <= 1:
+            errors.append({"stage": "protected", "error": "last surviving drawer on topic",
+                           "drawer_id": drawer_id})
+            filtered.append({"action": "keep"})
+            continue
+        remaining[topic] -= 1
+        eligible.remove(drawer_id)
         filtered.append({**decision, "pinned": live_pinned, "salience": salience})
     return filtered, errors
 
@@ -560,7 +622,9 @@ def _verify_reharvest(task: str, worklist: dict[str, Any], path: str) -> int:
     with tempfile.TemporaryDirectory() as td:
         out = os.path.join(td, "verify.json")
         argv = ["--palace", path, "--task", task, "--out", out]
-        if task == "merge":
+        if task == "procedural-review":
+            argv += ["--wing", scope["wing"]]
+        elif task == "merge":
             if scope.get("wing"):
                 argv += ["--wing", scope["wing"]]
             if scope.get("room"):
@@ -584,22 +648,41 @@ def _verify_reharvest(task: str, worklist: dict[str, Any], path: str) -> int:
             if params.get("age_floor_days") is not None:
                 argv += ["--age-floor-days", str(params["age_floor_days"])]
         # contradiction takes no scope/param args (KG is palace-global)
-        with contextlib.redirect_stderr(io.StringIO()):
-            dream_harvest.main(argv)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = dream_harvest.main(argv)
+        if rc == 3:
+            raise _dream_lib.ProtectionUnavailable("verification harvest blocked")
+        if rc:
+            raise RuntimeError(f"verification harvest failed with exit code {rc}: {stderr.getvalue().strip()}")
         with open(out, encoding="utf-8") as fh:
-            return len(json.load(fh).get("items") or [])
+            result = json.load(fh)
+            if result.get("status") == "blocked":
+                raise _dream_lib.ProtectionUnavailable("verification harvest blocked")
+            return len(result["items"])
 
 
 def main(argv: list[str] | None = None) -> int:
+    from dream_procedural_palace import ProtectionUnavailable
+    try:
+        return _main(argv)
+    except ProtectionUnavailable as exc:
+        print(f"protection_unavailable: adoption blocked ({exc})", file=sys.stderr)
+        return 3
+
+
+def _main(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--palace", default=None, help="Path to the mempalace palace directory")
     ap.add_argument("--decisions", required=True, help="Path to the adjudicated decisions.json")
     ap.add_argument("--task", default=None,
-                    choices=["merge", "contradiction", "pattern", "prune", "derive", "reflect"],
+                    choices=["merge", "contradiction", "pattern", "prune", "derive", "reflect", "procedural-review"],
                     help="Override task (default: derived from worklist)")
     ap.add_argument("--archive-file", default=None,
                     help="Append-only archive JSONL path for merge/prune deletes (default: <palace>/dream-archive.jsonl)")
     ap.add_argument("--dry-run", action="store_true", help="Print planned changes; write nothing")
+    ap.add_argument("--offline", action="store_true",
+                    help="Merge/prune under an exclusive lease; stop hub, raw writers and sync first")
     ap.add_argument("--rules", default=None,
                     help="Path to ontology config (default: <palace>/ontology.json)")
     ap.add_argument("--skips", default=None,
@@ -629,8 +712,57 @@ def main(argv: list[str] | None = None) -> int:
     if args.archive_file is None:
         args.archive_file = os.path.join(path, "dream-archive.jsonl")
     with open(args.decisions, encoding="utf-8") as fh:
-        worklist = json.load(fh)
+        text = fh.read()
+        worklist = json.loads(text)
+    if worklist.get("status") == "blocked":
+        reason = worklist.get("reason") or "unknown harvest failure"
+        print(f"adoption blocked: {reason}; re-harvest required", file=sys.stderr)
+        return 3 if reason == "protection_unavailable" else 2
     task = args.task or _task_from_worklist(worklist)
+    destructive = task in {"merge", "prune"} and not args.dry_run
+    if args.offline and not destructive:
+        ap.error("--offline is only for applying merge/prune decisions")
+    if task == "procedural-review" or worklist.get("task") == "procedural-review":
+        from dream_metadata import strict_json
+        from dream_procedural_review import adopt_review
+        from dream_procedural_store import store_for
+        try:
+            worklist = strict_json(text)
+            scope, items = worklist.get("scope"), worklist.get("items")
+            if (task != worklist.get("task") or not isinstance(scope, dict)
+                    or scope.get("palace") != path or not scope.get("wing")
+                    or not isinstance(items, list) or not all(isinstance(i, dict) and
+                        i.get("wing") == scope["wing"] for i in items)):
+                raise ValueError("procedural review scope mismatch")
+            results = adopt_review(store_for(path), items, dry_run=args.dry_run)
+            if args.dry_run:
+                for item in items:
+                    if item["decision"]:
+                        print(f"[dry-run] {item['rule_id']}: {item['decision']['action']}")
+                return 0
+            for result in results:
+                print(f"{result.status}: {result.event_id} {','.join(result.drawer_ids)}")
+            if args.verify:
+                residual = _verify_reharvest(task, worklist, path)
+                print(f"verify: {residual} residual {task} candidate(s) after re-harvest", file=sys.stderr)
+                if args.strict and residual:
+                    return 1
+            return 0
+        except (ValueError, RuntimeError) as exc:
+            print(f"procedural-review failed: {exc}", file=sys.stderr)
+            return 1
+    if destructive:
+        from mempalace.hub_client import HubClient
+        if not args.offline and HubClient.discover(path) is not None:
+            raise _dream_lib.ProtectionUnavailable(
+                "shared hub cannot conditionally delete; stop the hub, raw writers and sync before retrying "
+                "with or without --offline")
+        with dream_palace.exclusive_adoption(path):
+            return _apply(args, path, worklist, task)
+    return _apply(args, path, worklist, task)
+
+
+def _apply(args, path, worklist, task):
 
     if args.dry_run:
         if task == "contradiction":
@@ -687,7 +819,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if task == "prune":
             decisions = _resolve_prune_decisions(worklist)
-            decisions, preflight_errors = _preflight_prune_decisions(path, decisions)
+            decisions, preflight_errors = _preflight_prune_decisions(path, decisions, worklist)
             archiver = _DryRunArchiver()
             report = _add_preflight_errors(
                 apply_prune_decisions(decisions, archiver),
@@ -774,7 +906,7 @@ def main(argv: list[str] | None = None) -> int:
     elif task == "prune":
         decisions = _resolve_prune_decisions(worklist)
         with dream_palace.palace_mutation_lock(path):
-            decisions, preflight_errors = _preflight_prune_decisions(path, decisions)
+            decisions, preflight_errors = _preflight_prune_decisions(path, decisions, worklist)
             report = _add_preflight_errors(
                 apply_prune_decisions(decisions, dream_palace.Archiver(path, archive_path=args.archive_file)),
                 preflight_errors,
@@ -834,7 +966,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.verify and task in ("merge", "contradiction", "pattern", "prune"):
-        residual = _verify_reharvest(task, worklist, path)
+        try:
+            residual = _verify_reharvest(task, worklist, path)
+        except _dream_lib.ProtectionUnavailable:
+            raise
+        except RuntimeError as exc:
+            print(f"verification failed: {exc}", file=sys.stderr)
+            _print_errors(report)
+            return 2
         print(f"verify: {residual} residual {task} candidate(s) after re-harvest", file=sys.stderr)
         if args.strict and residual:
             _print_errors(report)

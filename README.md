@@ -6,6 +6,17 @@ Copilot customization pack that turns [MemPalace](https://github.com/mempalace/m
 Three hard rules — recall before external fact-finding, save every new fact, end-of-turn diary — plus a `PreToolUse`
 audit hook that nags when an external tool is about to run without a prior `mempalace_search`.
 
+> [!IMPORTANT]
+> **Dreaming requires a custom MemPalace build with two unmerged upstream PRs.**
+> [MemPalace/mempalace#1950](https://github.com/MemPalace/mempalace/pull/1950)
+> supplies drawer salience for pruning.
+> [MemPalace/mempalace#1951](https://github.com/MemPalace/mempalace/pull/1951)
+> supplies duplicate detection for merge and verification. Official 3.13.0
+> is not equivalent. Use the [verified combined wheel](tests/README.md#mempalace-wheel)
+> for both the Python scripts and the hub. Maintainers can
+> [refresh and publish the wheel](tests/README.md#refresh-the-combined-build)
+> as upstream changes, without waiting for either PR to merge.
+
 ## What's Included
 
 - **[copilot-instructions.md](copilot-instructions.md)** — Rule 1 (read-first), Rule 2 (save-every-fact),
@@ -74,18 +85,15 @@ audit hook that nags when an external tool is about to run without a prior `memp
   Both merge and prune archive full originals before sanctioned deletion; semantic preservation still
   requires review. Re-harvest measures residual work, not a guaranteed global fixpoint. Existing KG
   premise loading can reconcile legacy provenance and ontology candidate commands explicitly write,
-  so the whole pipeline is not strictly read-only. Native drawer usage-frequency
-  is proposed upstream as MemPalace/mempalace#1921.
+  so the whole pipeline is not strictly read-only. Recorded use can protect
+  a drawer from pruning; no recorded use is not a reason to delete it.
   See [`skills/dreaming/references/pipeline.md`](skills/dreaming/references/pipeline.md) for the contract.
-- **[Drawer-backed procedural learning](skills/dreaming/references/procedural.md)** — an optional
-  `dream_procedure.py` CLI (`propose`, `validate`, `review`, `outcome`, `guidance`, `explain`, `impact`).
-  Immutable event drawers retain original evidence, explicit reviewed outcomes and full lineage;
-  deterministic decay/maturity is observed usefulness, never KG authority or logical truth.
-  Guidance is exact-repository, read-only and bounded to five combined items / 6,000 serialized
-  characters. No automatic enrollment, inferred feedback, textual inversion, new database or model
-  download. Supported boundary: existing SQLite-exact palace, installed local MiniLM; WAL-aware
-  read-only access works with an open writer. Other backends/loaders are refused, not converted,
-  except for the `impact` command's Chroma inventory-only diagnostics.
+- **[Repository procedural guidance](skills/dreaming/references/procedural.md)** —
+  `guidance_drafts` is on by default for eligible Git sessions. After ordinary
+  recall, the dispatcher can offer confidence-graded advice and file review
+  pointers, not enroll rules or infer feedback. [Opt out before launching](#step-1--copy-or-symlink-the-customization-pack).
+  Procedural storage uses the MemPalace hub only, including on Chroma.
+  `procedural-review` is part of the default dreaming survey.
 - **[skills/contemplate/SKILL.md](skills/contemplate/SKILL.md)** — on-demand deductive reasoning over the
   MemPalace KG: run `derive` inline when the user asks what follows, then adjudicate
   `materialize` / `skip` / `reject_rule` candidates. It shares the same Python mechanics in
@@ -114,7 +122,10 @@ audit hook that nags when an external tool is about to run without a prior `memp
   is required. Restore does not undo external effects. The runbook owns the
   exact helper flags and current platform/refusal limits.
   Scenario runbook in [references/disaster-recovery.md](skills/mempalace-restore/references/disaster-recovery.md).
-- **[hooks/palace-reflex.json](hooks/palace-reflex.json) + [hooks/palace-reflex.py](hooks/palace-reflex.py)** —
+- **[hooks/mempalace-hooks.json](hooks/mempalace-hooks.json)** — the single
+  registration for [dispatch.py](hooks/dispatch.py). It routes events to
+  reflex, steering (disabled by default), procedural and save handlers.
+- **[hooks/palace-reflex.py](hooks/palace-reflex.py)** —
   `PreToolUse` audit hook. Maintains a per-session ring buffer of recent tool calls under `$TMPDIR`. Fires when
   a trigger tool runs without a recent `mempalace_search`, injecting a one-line reminder via
   `hookSpecificOutput.additionalContext`. Non-blocking — audit, not gate. Triggers: `fetch_webpage`,
@@ -122,8 +133,7 @@ audit hook that nags when an external tool is about to run without a prior `memp
   `agentName == "Explore"`, second-or-later `grep_search`/`file_search` in the same window, and
   `run_in_terminal` commands matching broad-probe patterns (`find ./…`, `grep -r/-R`, `ls -*R`, `locate`,
   `(apt-cache|brew|npm|pip|cargo|gem) search`).
-- **[hooks/mempalace-save.json](hooks/mempalace-save.json) +
-  [hooks/copilot_transcript.py](hooks/copilot_transcript.py) +
+- **[hooks/copilot_transcript.py](hooks/copilot_transcript.py) +
   [hooks/copilot_capture.py](hooks/copilot_capture.py)** —
   `Stop` + `PreCompact` + `SessionEnd` **save** hooks (the automated counterpart to the read-first nudge).
   The stdlib adapter validates Copilot's `events.jsonl` and invokes its companion helper with an
@@ -140,11 +150,11 @@ audit hook that nags when an external tool is about to run without a prior `memp
   The installed **hooks** policy must permit the supported MCP route, whose normal writer
   admission still applies. A daemon-selected route is explicitly unsupported; there is no
   silent fallback or daemon auto-start.
-  The version-1 registration uses PascalCase event names and snake_case payloads.
+  The dispatcher adapts `agentStop`, `preCompact` and `sessionEnd` for capture.
   POSIX-only (`python3` `command`); Windows is untested. See
   [save-hook verification](#verifying-the-save-hook) for lifecycle and notification limits.
 - **[hooks/task_steering.py](hooks/task_steering.py) +
-  [hooks/task-steering.json.example](hooks/task-steering.json.example)** — optional, unregistered
+  [hooks/hooks.config.example.json](hooks/hooks.config.example.json)** — optional
   parent-side steering for [tracked native goals](sidecar/README.md#native-lifecycle). Off without a
   config. Subagent tool events (carrying an agent ID) only update per-agent call/failure counters.
   Parent prompt/tool events read a throttled `mempalace-tasks list --needs-attention --json` view and
@@ -156,13 +166,15 @@ audit hook that nags when an external tool is about to run without a prior `memp
 
 ## Requirements
 
-- [MemPalace](https://github.com/mempalace/mempalace) installed (`uv tool install mempalace` or `pip install mempalace`).
-  Verify with `mempalace status`.
+- The [custom MemPalace build](tests/README.md#mempalace-wheel) with both
+  unmerged PRs above. Check `mempalace status` for the selected palace and
+  verify that the running hub lists `mempalace_drawer_salience` and
+  `mempalace_find_duplicates`. Hook installation does not install or start the hub.
 - MemPalace exposed as an MCP server in your harness — see [Step 0](#step-0--register-mempalace-as-an-mcp-server) below.
 - Python 3 on `PATH` (for the hook). If Python is missing, the adapter cannot run or report capture status.
 - For save hooks, `MEMPALACE_PYTHON` must name the absolute path of an executable Python
   interpreter with the compatible MemPalace APIs and model prerequisites already provisioned.
-  Configure it persistently in each installed save-hook entry as shown below. Neither the
+  Configure it in the CLI environment or each installed dispatcher command as shown below. Neither the
   adapter nor helper downloads/installs dependencies or guesses an interpreter from a CLI launcher.
 - For the backup/restore skills only: [`restic`](https://restic.net/) on `PATH`
   (`zypper in restic`, `apt install restic`, `brew install restic`, …).
@@ -196,7 +208,26 @@ download missing prerequisites.
 `SESSION_FILES` must be an existing external session artifact directory. Each
 pytest `--basetemp` names a disposable child, never that directory itself.
 
-## Opt-in procedural rollout
+## Procedural guidance and review
+
+With the [dispatcher installed](#step-1--copy-or-symlink-the-customization-pack),
+`sessionStart` checks an unambiguous GitHub `origin`, palace and project wing
+once per private session. Healthy `has_rules:false` means no deliverable rules:
+no automatic guidance or draft. Shared sessions and unsafe or unavailable
+discovery abstain. To disable just this handler, launch with
+`COPILOT_MEMPALACE_HOOKS_DISABLE=procedural`. Deleting its dispatcher config
+restores defaults, **not** an opt-out.
+
+An explicit wing wins. Otherwise reuse the unique canonical match across
+remote, main worktree and observed `has_remote` aliases; propose the normalized
+directory name if none matches. Ambiguity stops delivery. Reads include legacy
+spellings without moving drawers. Within the wing, `procedural` holds events,
+`procedural-sources` original witnesses, `procedural-receipts` separately
+consented history and `procedural-drafts` review pointers without prompt text.
+Non-procedural dreaming keeps its existing storage access; merge/prune fail
+closed without [server-side protection checks](skills/dreaming/references/procedural.md#storage-and-support-boundary).
+Destructive adoption needs exclusive maintenance. Hub search
+may potentiate salience; neither salience nor access counts are evidence.
 
 Ordinary recall remains the baseline for current work, including **untracked
 activities and procedural-off sessions**. Before the relevant decision, the
@@ -213,15 +244,12 @@ use-checks before action. Context/permission/source changes and compaction
 require independent refresh. Offered, read, intended, performed and helpful
 are distinct; optional separately consented receipts record only agent-reported
 history. Advice/receipt refusal never suppresses independent ordinary context.
-No automatic hook registration, live consent, outcome attribution or pinned-cache
-host capability is enabled here.
+The automatic offer grants no permission to act, run trials or persist receipts.
 
 Use `dream_procedure.py impact --palace PATH --wing PROJECT --repository owner/repository`
 to inspect recorded evidence without enabling advice. The report separates stored
 receipt/application history and explicit outcomes from scoring and unmeasured
-activity; missing records do not establish that advice was never used. On Chroma,
-the report provides a read-only native inventory and marks validated procedural
-history unavailable; it does not enable advice or procedural publication there.
+activity; missing records do not establish that advice was never used.
 Neither inventory counts nor recorded successful outcomes establish causal benefit
 or time saved. See the [reporting contract](skills/dreaming/references/procedural.md).
 
@@ -246,13 +274,21 @@ waits for eligible established/proven maturity; use `explain` for abstention.
 The [reference](skills/dreaming/references/procedural.md) includes executable
 commands, exact artifact schemas and `--prepare` digest handling.
 
+Confidence is separate from maturity. With reliable dates and no adverse
+signals, eligible established/proven advice is `high` through seven days
+since human approval or dream `holds`, `medium` through day 30, then `low`.
+Treat **low as a hypothesis to verify**, not an action guide. Age does not
+expire advice. The [procedural-review task](skills/dreaming/references/procedural.md#procedural-review)
+can refresh or lower confidence without human approval. Replacement,
+retirement and maturity changes proposed by dreaming require human approval.
+
 Chronological synthetic replay checks no lookahead, unsafe delivery, feedback
 inflation or output-budget violations. It reports coverage/abstention against
 an unscored evidence-only baseline, **not production superiority or CASS parity**.
 Declared-fixture delivery traces retain inputs, source references and observable
 before-decision ordering; they establish protocol conformance in those fixtures,
 not universal host/agent compliance, empirical usefulness or causal credit.
-Stop using procedural commands to roll back behavior; retain events and protected
+Disable the handler and stop procedural commands to roll back behavior; retain events and protected
 source drawers, including retired rules and counterexamples. External deletion
 is not prevented and no cross-drawer transaction/global snapshot is claimed.
 
@@ -277,7 +313,7 @@ register the server once per harness. The canonical command (`mempalace mcp` pri
 mempalace-mcp
 ```
 
-This binary ships with the `mempalace` install and is on `PATH` after `uv tool install` / `pip install`.
+Use the custom build's binary on `PATH` or its absolute path.
 
 **GitHub Copilot CLI:**
 
@@ -324,48 +360,47 @@ execution, and no service manager is required.
 
 ### Step 1 — Copy or symlink the customization pack
 
-For VS Code / Copilot Chat the config root is `~/.copilot/`.
+The CLI uses `${COPILOT_HOME:-$HOME/.copilot}`. Before updating, stop active
+sessions and back up local settings, including interpreter paths, opt-outs and
+legacy registrations. Replace any existing symlinks to this pack's hook helpers
+or dreaming skill with real copies; never copy through links into a checkout.
+Keep other packs' hooks and merged instructions intact.
 
 ```bash
-# 1.1 Instructions (concatenate or replace your existing copilot-instructions.md)
-cat copilot-instructions.md >> ~/.copilot/copilot-instructions.md
+# 1.1 First install only: merge the instructions
+root="${COPILOT_HOME:-$HOME/.copilot}"
+mkdir -p "$root/skills"
+cat copilot-instructions.md >> "$root/copilot-instructions.md"
 
 # 1.2 Skill
-mkdir -p ~/.copilot/skills
-ln -s "$(pwd)/skills/mempalace" ~/.copilot/skills/mempalace
+ln -s "$(pwd)/skills/mempalace" "$root/skills/mempalace"
 
-# 1.3 Hook (the JSON command expects this ~/.copilot/hooks/ script path)
-mkdir -p ~/.copilot/hooks
-ln -s "$(pwd)/hooks/palace-reflex.json" ~/.copilot/hooks/palace-reflex.json
-ln -s "$(pwd)/hooks/palace-reflex.py"   ~/.copilot/hooks/palace-reflex.py
-
-# 1.4 Save hooks: turn-stop, pre-compaction, and final session end.
-#     Install all three files together; configure MEMPALACE_PYTHON below.
-COPILOT_HOOKS_DIR="${COPILOT_HOME:-$HOME/.copilot}/hooks"
-mkdir -p "$COPILOT_HOOKS_DIR"
-cp hooks/mempalace-save.json hooks/copilot_transcript.py hooks/copilot_capture.py \
-  "$COPILOT_HOOKS_DIR/"
+# 1.3 Install or update the runtime and its single registration together
+root="${COPILOT_HOME:-$HOME/.copilot}"
+dest="$root/hooks"
+mkdir -p "$dest" "$root/skills"
+cp -R skills/dreaming "$root/skills/"
+cp -R hooks/_hooklib hooks/handlers "$dest/"
+# Older installs linked this helper into a checkout. Do not write through it.
+if [ -L "$dest/palace-reflex.py" ]; then rm "$dest/palace-reflex.py"; fi
+cp hooks/dispatch.py hooks/procedural_context.py hooks/task_steering.py \
+   hooks/palace-reflex.py hooks/copilot_transcript.py hooks/copilot_capture.py "$dest/"
+# Remove only this pack's old registrations, not configuration files.
+rm -f "$dest/palace-reflex.json" "$dest/mempalace-save.json" \
+      "$dest/task-steering.json" "$dest/procedural-context.json"
+cp hooks/mempalace-hooks.json "$dest/"
 ```
 
-The read-first audit hook JSON references `python3 ~/.copilot/hooks/palace-reflex.py`. If you'd rather keep
-that script outside `~/.copilot/hooks/`, edit its `command` field accordingly.
-The save-hook commands instead use the quoted
-`"${COPILOT_HOME:-$HOME/.copilot}/hooks/copilot_transcript.py"` path, so they follow
-the CLI's configured home without interpreting spaces or shell metacharacters in it.
-The other customization examples above retain their default `~/.copilot/` locations.
-Keep the filenames `copilot_transcript.py` and `copilot_capture.py`, with both
-Python files in the same directory. Installing only the JSON or adapter is incomplete.
-The save-hook example uses copies: the helper's safe-path checks reject symlinked
-helper paths, and the installed JSON needs a local interpreter setting. For upgrades,
-preserve local customizations and replace old save-hook symlinks before copying;
-do not copy through links into the checkout.
-Update all three files together;
-do not add a second copy of the registrations in another loaded hooks directory.
-Copilot combines registrations from multiple sources, so duplicate entries can invoke the adapter twice.
+The CLI sets `COPILOT_HOOK_DIR` for each command. Keep just one copy of
+`mempalace-hooks.json` across loaded hook directories. If a legacy registration
+remains beside it, the dispatcher warns once per session and skips that handler.
+Hooks use `python3` and the standard library; procedural commands use the
+matching installed `skills/dreaming/scripts` runtime, not an older checkout.
 
-In the **installed copy** of `mempalace-save.json`, add this field to each existing
-command object under `Stop`, `PreCompact` and `SessionEnd`, replacing the placeholder
-with your already-provisioned interpreter's absolute path:
+Set `MEMPALACE_PYTHON` to the absolute executable path of a pre-provisioned
+MemPalace interpreter in the CLI's launch environment. Alternatively add an
+`env` field to **each command object** in the installed registration, not to
+the JSON root. Reapply local settings after updates:
 
 ```json
 "env": {
@@ -373,14 +408,29 @@ with your already-provisioned interpreter's absolute path:
 }
 ```
 
-This per-hook setting persists across fresh CLI launches; keep it when updating
-the installed JSON. Do not add it at the JSON root or create duplicate event entries.
-The shipped commands also inherit `MEMPALACE_PYTHON` from the CLI's environment,
-but a one-time shell export does not configure future CLI launches from other shells.
-The generic repository JSON deliberately contains no machine-specific interpreter.
-The helper is executed directly with this interpreter, without shell evaluation,
-launcher-shebang inference, package installation or daemon auto-start.
-`MEMPALACE_BIN` is not used by this save path.
+Save requires that explicit setting; procedural discovery can also use
+`~/.local/share/uv/tools/mempalace/bin/python`. Neither installs dependencies
+nor starts the hub. The save path does not use `MEMPALACE_BIN`.
+
+**Before restarting**, migrate opt-outs. Without configuration, reflex and
+save run, steering is off, and eligible Git sessions use `guidance_drafts`.
+Use a private (0600), non-linked `$root/hooks/mempalace-hooks.config.json`,
+or set `COPILOT_MEMPALACE_HOOKS_CONFIG` to a private config path. To turn
+procedural advice off:
+
+```json
+{"version":1,"handlers":{"procedural":{"enabled":false}}}
+```
+
+Alternatively set `handlers.procedural.config` to `{"mode":"off"}` or
+`{"path":"/absolute/private/legacy-config.json"}`. This is the old **config**,
+not the registration. Its explicit `off` mode or exact worktree mappings still
+apply. A missing dispatcher config uses the defaults, even when selected by
+`--config` or `COPILOT_MEMPALACE_HOOKS_CONFIG`. An unreadable or invalid
+dispatcher config disables procedural and steering. A missing legacy config
+referenced by `handlers.procedural.config.path` keeps procedural off.
+For a temporary opt-out, set
+`COPILOT_MEMPALACE_HOOKS_DISABLE=procedural` before launching the CLI.
 
 For the optional [per-goal task workflow](sidecar/README.md#per-goal-native-fleet-workflow),
 copy or link `skills/mempalace-tasks/` into `~/.copilot/skills/` and
@@ -396,24 +446,11 @@ compare them with the checkout before declaring deployment complete; editing onl
 before replacing copies. Refresh the MemPalace section of merged instructions
 without overwriting instructions contributed by other packs.
 
-The optional task steering hook is separate from the task skill, Tasks registration
-and the memory hooks. `hooks/task-steering.json.example` is an **example only**;
-nothing registers it by default. To enable it, write a config JSON and pass it with
-`--config` (or `MPTASK_STEERING_CONFIG`):
-
-```json
-{"command": ["/abs/sidecar/.venv/bin/mempalace-tasks", "--config", "/abs/tasks.json"],
- "throttle_seconds": 120, "timeout_seconds": 2.5,
- "state_dir": "/abs/private/task-steering"}
-```
-
-`command` is the CLI argv prefix; `throttle_seconds` (default 120) spaces task
-reads, `timeout_seconds` (default 2.5) bounds each read, and `state_dir` holds
-per-session counters (default: `$XDG_RUNTIME_DIR/copilot-task-steering`, else
-`~/.cache/copilot-task-steering`; the hook skips silently unless that directory is
-a private, current-user-owned real directory). Copy the example with absolute interpreter, script and config paths
-into the hooks directory as a separate file; do not merge it into existing hook
-registrations. Remove that file, or the config, to turn steering off.
+For optional parent-side task steering, use the `steering` section of
+[hooks.config.example.json](hooks/hooks.config.example.json). Set
+`handlers.steering.enabled` to `true` and supply the CLI argv prefix and
+private state directory in `handlers.steering.config`. Do not register a
+separate hook. This does not enroll a task or change the tracking opt-in.
 
 ### Seeding Copilot user memory
 
@@ -459,12 +496,12 @@ COPILOT_HOOKS_DIR="${COPILOT_HOME:-$HOME/.copilot}/hooks"
 cmp hooks/copilot_transcript.py "$COPILOT_HOOKS_DIR/copilot_transcript.py"
 cmp hooks/copilot_capture.py "$COPILOT_HOOKS_DIR/copilot_capture.py"
 # Expected local JSON differences: the per-hook MEMPALACE_PYTHON env fields only.
-diff -u hooks/mempalace-save.json "$COPILOT_HOOKS_DIR/mempalace-save.json"
+diff -u hooks/mempalace-hooks.json "$COPILOT_HOOKS_DIR/mempalace-hooks.json"
 ```
 
 The JSON comparison normally exits 1 for those intentional interpreter additions;
 review any other difference rather than overwriting local settings blindly.
-The config regression covers version 1, all three event registrations, and command
+The config regression covers version 1, all three capture events, and command
 resolution against an isolated fixture adapter under default, empty and custom
 `COPILOT_HOME` values. It does not invoke live memory writes or prove that an
 already-running CLI has loaded the registration. Start a fresh disposable CLI
@@ -479,13 +516,13 @@ distinguishes these events:
 
 | Registration | Capture opportunity | What it does not prove |
 | --- | --- | --- |
-| `Stop` | Main-agent turn completion; capture after 15 unsaved user messages | CLI exit or capture of a short session's final tail |
-| `PreCompact` | Flush pending messages before context compaction, including assistant-only tails | A session-end callback |
-| `SessionEnd` | Flush pending messages at session termination, including graceful CLI exit | Delivery after an abrupt kill, crash or power loss |
+| `agentStop` → `Stop` | Main-agent turn completion; capture after 15 unsaved user messages | CLI exit or capture of a short session's final tail |
+| `preCompact` → `PreCompact` | Flush pending messages before context compaction, including assistant-only tails | A session-end callback |
+| `sessionEnd` → `SessionEnd` | Flush pending messages at session termination, including graceful CLI exit | Delivery after an abrupt kill, crash or power loss |
 
 `SessionEnd` supplies `hook_event_name`, `session_id`, ISO `timestamp`, `cwd`
 and `reason`; the documented payload does **not** include `transcript_path`.
-Register the PascalCase event to retain the adapter's snake_case input contract.
+Use the single dispatcher registration; the save handler normalizes payloads.
 The adapter resolves the transcript as
 `$COPILOT_HOME/session-state/<session_id>/events.jsonl` (default home: `~/.copilot`).
 Legacy payloads with an explicit `transcript_path` remain supported. Session identity,

@@ -1,6 +1,6 @@
 # Deliberate, bounded candidate trials
 
-This playbook uses the existing repository-scoped procedural-v1 interfaces.
+This playbook uses the repository-scoped procedural-v2 guidance policy.
 It adds no enrollment mode, score policy, metrics database or automatic Stop
 outcome. A trial is a permitted, one-task attempt to observe what following an
 eligible candidate changes, not a claim that the advice works.

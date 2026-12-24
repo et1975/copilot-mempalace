@@ -19,9 +19,14 @@ import re
 import sqlite3
 import sys
 import math
+from numbers import Real
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
+from contextvars import ContextVar
+from pathlib import Path
+import shutil
+import tempfile
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
@@ -239,7 +244,7 @@ def protection_collection(palace: str):
     """Reuse legacy storage semantics solely for existing destructive paths.
 
     These operations already open the backend for mutation. This is not a
-    read-only guarantee; new procedural commands must use procedural_collection.
+    read-only guarantee; procedural storage is accessed through HubStore.
     """
     from mempalace.palace import get_collection
     return get_collection(palace)
@@ -1020,12 +1025,228 @@ def load_logical_drawers(
         kwargs["where"] = where
     res = col.get(**kwargs)
     rows = _rows_from_collection_result(res)
-    from dream_metadata import decode_procedural_chunks, is_source_record_metadata, is_receipt_record_metadata
+    from dream_metadata import is_source_record_metadata, is_receipt_record_metadata
     rows = [r for r in rows if not is_source_record_metadata(r.get("metadata", {}))
             and not is_receipt_record_metadata(r.get("metadata", {}))]
-    procedural = [r for r in rows if (r.get("metadata") or {}).get("room") == "procedural"]
-    ordinary = [r for r in rows if (r.get("metadata") or {}).get("room") != "procedural"]
-    return _group_by_parent(ordinary, ("parent_drawer_id",)) + decode_procedural_chunks(procedural)
+    ordinary = [r for r in rows if (r.get("metadata") or {}).get("room")
+                not in {"procedural", "procedural-drafts"}]
+    return _group_by_parent(ordinary, ("parent_drawer_id",))
+
+
+_adoption_writer = ContextVar("adoption_writer", default=None)
+
+
+def _native_store(path):
+    """Read the original palace, not the pre-adoption protection snapshot."""
+    from dream_hub import HubResult
+    from dream_procedural_store import HubStore, store_for
+
+    writer = _adoption_writer.get()
+    if writer is None:
+        return store_for(path)
+
+    def dispatch(tool, args):
+        server = writer._server
+        if (tool not in {"mempalace_list_drawers", "mempalace_get_drawers", "mempalace_find_duplicates"}
+                or server._MCP_WRITER_LOCK_CM is None
+                or os.path.realpath(server._config.palace_path) != os.path.realpath(path)):
+            raise RuntimeError("offline verification lost exclusive palace binding")
+        return HubResult(True, server.TOOLS[tool]["handler"](**args), False)
+
+    return HubStore(dispatch, palace_path=path)
+
+
+def _check_scan_bound(bound, count, scope):
+    if type(bound) is not int or bound != count:
+        raise RuntimeError(f"incomplete native duplicate scan: neighbor_bound={bound!r}, "
+                           f"physical_rows={count}, wing={scope['wing']!r}, room={scope['room']!r}; "
+                           "narrow --wing/--room")
+
+
+def _native_pairs(result, scope, threshold, inventory, count):
+    params, clusters = result.get("params"), result.get("clusters")
+    if result.get("vector_disabled") or result.get("truncated") or result.get("complete", True) is not True:
+        raise RuntimeError("incomplete native duplicate scan (vectors disabled, partial or truncated)")
+    if (not isinstance(params, dict) or not isinstance(clusters, list)
+            or any(key not in params or params[key] != value for key, value in scope.items())
+            or params.get("threshold") != threshold or "max_clusters" not in params
+            or params["max_clusters"] is not None):
+        raise RuntimeError("missing or mismatched native duplicate scan scope")
+    _check_scan_bound(params.get("neighbor_bound"), count, scope)
+    reported = set()
+    for cluster in clusters:
+        if not isinstance(cluster, dict):
+            raise RuntimeError("invalid native duplicate cluster")
+        ids, pairs = cluster.get("drawer_ids"), cluster.get("pairs")
+        if (not isinstance(ids, list) or len(ids) < 2 or not isinstance(pairs, list)
+                or any(not isinstance(key, str) or key not in inventory for key in ids)
+                or len(set(ids)) != len(ids) or reported.intersection(ids)
+                or cluster.get("size", len(ids)) != len(ids)):
+            raise RuntimeError("malformed or out-of-scope native duplicate cluster")
+        reported.update(ids)
+        nodes = set(ids)
+        mixed = len({(inventory[k]["wing"], inventory[k]["room"]) for k in nodes}) > 1
+        graph = defaultdict(set)
+        for pair in pairs:
+            if not isinstance(pair, dict):
+                raise RuntimeError("invalid native duplicate pair")
+            a, b, distance = pair.get("a"), pair.get("b"), pair.get("distance")
+            if (not isinstance(a, str) or not isinstance(b, str) or a == b
+                    or a not in nodes or b not in nodes or b in graph[a]
+                    or type(distance) not in (float, int) or not 0 <= distance < threshold):
+                raise RuntimeError("malformed native duplicate pair")
+            graph[a].add(b)
+            graph[b].add(a)
+            yield a, b, 1.0 - distance, mixed
+        if _component(graph, ids[0]) != nodes:
+            raise RuntimeError("incomplete native duplicate cluster")
+
+
+def _component(graph, start):
+    component, pending = set(), [start]
+    while pending:
+        key = pending.pop()
+        if key not in component:
+            component.add(key)
+            pending.extend(graph[key] - component)
+    return component
+
+
+def find_duplicate_clusters(path, *, wing, room, tau, exclude_ids):
+    """Use native edges only; removing protected or cross-room bridges can split clusters."""
+    from mempalace.duplicate_clusters import FIND_DUPLICATES_MAX_NEIGHBORS
+    from dream_metadata import is_procedural_record
+
+    # The fork uses strict distance < threshold. Include the rounding interval
+    # around tau, then enforce the original inclusive similarity test below.
+    threshold = math.nextafter(1.0 - math.nextafter(tau, -math.inf), math.inf)
+    scope = {"wing": wing, "room": room}
+    args = {k: v for k, v in scope.items() if v is not None}
+    store = _native_store(path)
+    with store.inventory(wing) as listing:
+        inventory = {key: row for key, row in listing.items()
+                     if all(row[k] == v for k, v in args.items())}
+        count = sum(len(row.get("chunk_ids", [key])) for key, row in inventory.items())
+        _check_scan_bound(min(count, FIND_DUPLICATES_MAX_NEIGHBORS), count, scope)
+        result = store._read("mempalace_find_duplicates", {**args, "threshold": threshold})
+        graph, members, edges, split = defaultdict(set), {}, {}, set()
+        for a, b, sim, mixed in _native_pairs(result, scope, threshold, inventory, count):
+            if sim < tau or any(inventory[a][k] != inventory[b][k] for k in scope):
+                continue
+            for key in (a, b):
+                row = inventory[key]
+                ids = row.get("chunk_ids", [key])
+                if key in members or key in exclude_ids or exclude_ids.intersection(ids):
+                    continue
+                drawer = store.get(key).as_drawer(original=True)
+                if (drawer["id"] != key or drawer["member_ids"] != ids
+                        or any(drawer[k] != row[k] for k in scope)):
+                    raise RuntimeError("native duplicate membership changed")
+                members[key] = None if is_procedural_record(drawer) else drawer
+            if members.get(a) and members.get(b):
+                graph[a].add(b)
+                graph[b].add(a)
+                edges[tuple(sorted((a, b)))] = sim
+                if mixed:
+                    split.update((a, b))
+    clusters, seen = [], set()
+    for key in sorted(graph):
+        if key in seen:
+            continue
+        component = _component(graph, key)
+        seen.update(component)
+        clusters.append({
+            "members": [members[k] for k in sorted(component)],
+            "mixed_room_split": key in split,
+            "pair_sims": [{"a": a, "b": b, "sim": round(sim, 4)}
+                          for (a, b), sim in sorted(edges.items()) if a in component],
+        })
+    return sorted(clusters, key=lambda c: -len(c["members"]))
+
+
+def _drawer_usage(rows, now, drawer_salience):
+    """Maxima protect any active chunk; retain individual snapshots for drift checks."""
+    from dream_lib import validate_usage
+
+    usage, snapshots, latest = {}, {}, None
+    for row in rows:
+        meta = row["metadata"]
+        fields = {"access_count", "strength", "stability", "last_activated"}.intersection(meta)
+        if not fields:
+            continue
+        validate_usage(meta)
+        decayed = drawer_salience(dict(meta), now=now)
+        snapshot = {field: decayed[field] for field in fields}
+        validate_usage(snapshot)
+        snapshots[row["id"]] = snapshot
+        for key in fields - {"last_activated"}:
+            usage[key] = max(usage.get(key, 0), snapshot[key])
+        if "last_activated" in fields:
+            stamp = datetime.fromisoformat(snapshot["last_activated"].replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            if latest is None or stamp > latest:
+                latest = stamp
+                usage["last_activated"] = snapshot["last_activated"]
+    if usage and len(rows) > 1:
+        usage["by_member"] = snapshots
+    return usage
+
+
+def load_prune_drawers(path, *, wing=None, room=None):
+    """Read embeddings and native usage together; match every row to the hub inventory."""
+    from mempalace.palace import get_collection
+    from mempalace.dynamics import drawer_salience
+    if not callable(drawer_salience):
+        raise RuntimeError("native drawer salience unavailable")
+
+    store = _native_store(path)
+    with store.inventory(wing) as listing:
+        expected = {key: row for key, row in listing.items()
+                    if (wing is None or row["wing"] == wing) and (room is None or row["room"] == room)}
+        count = sum(len(row.get("chunk_ids", [key])) for key, row in expected.items())
+        col = get_collection(path, create=False, read_only=True)
+        rows = {}
+        dimension = None
+        for _ in range(count + 1):
+            page = col.get(where=_where(wing, room), include=["documents", "metadatas", "embeddings"],
+                           limit=1000, offset=len(rows))
+            ids = _field(page, "ids")
+            if not isinstance(ids, list) or any(
+                _field(page, field) is None or len(_field(page, field)) != len(ids)
+                for field in ("documents", "metadatas", "embeddings")
+            ):
+                raise RuntimeError("incomplete prune metadata page")
+            if not ids:
+                break
+            for row in _rows_from_collection_result(page):
+                if row["id"] in rows or not isinstance(row["metadata"], dict) or not isinstance(row["text"], str):
+                    raise RuntimeError("invalid or repeated prune row")
+                vector = row["embedding"]
+                if dimension is None:
+                    dimension = len(vector)
+                if (not vector or len(vector) != dimension
+                        or any(isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v)
+                               for v in vector)):
+                    raise RuntimeError("missing, nonfinite or inconsistent physical prune embedding")
+                rows[row["id"]] = row
+            if len(rows) >= count:
+                break
+        drawers = _group_by_parent(list(rows.values()), ("parent_drawer_id", "parent_entry_id"))
+        if len(rows) != count or len(drawers) != len(expected):
+            raise RuntimeError("incomplete prune metadata scan")
+        now = datetime.now(timezone.utc)
+        for drawer in drawers:
+            key = drawer["id"]
+            members = [rows[pid] for pid in drawer["member_ids"]]
+            if (key not in expected or drawer["member_ids"] != expected[key].get("chunk_ids", [key])
+                    or any(row["metadata"].get(field) != expected[key][field]
+                           for row in members for field in ("wing", "room"))):
+                raise RuntimeError("prune drawer membership changed")
+            drawer["usage"] = _drawer_usage(members, now, drawer_salience)
+            drawer["pinned"] = any(row["metadata"].get("pinned") for row in members)
+            drawer["content_hash"] = hashlib.sha256(drawer["text"].encode()).hexdigest()
+    return drawers
 
 
 def list_wings(palace_path: str) -> list[str]:
@@ -1045,31 +1266,26 @@ def load_drawer_by_id(palace_path: str, drawer_id: str) -> dict[str, Any] | None
 
     col = get_collection(palace_path)
     include = ["documents", "metadatas", "embeddings"]
-    rows: list[dict[str, Any]] = []
-    seen: set[str] = set()
-
-    for kwargs in (
-        {"where": {"parent_drawer_id": drawer_id}, "include": include},
-        {"ids": [drawer_id], "include": include},
-    ):
-        for row in _rows_from_collection_result(col.get(**kwargs)):
-            if row["id"] not in seen:
-                rows.append(row)
-                seen.add(row["id"])
+    exact = _rows_from_collection_result(col.get(ids=[drawer_id], include=include))
+    meta = (exact[0].get("metadata") or {}) if exact else {}
+    parent = meta.get("parent_drawer_id") or meta.get("parent_entry_id") or drawer_id
+    rows = {row["id"]: row for row in exact}
+    for field in ("parent_drawer_id", "parent_entry_id"):
+        for row in _rows_from_collection_result(col.get(where={field: parent}, include=include)):
+            rows[row["id"]] = row
 
     if not rows:
         return None
 
-    logicals = _group_by_parent(rows, ("parent_drawer_id",))
-    logical = next((item for item in logicals if item["id"] == drawer_id), None)
-    if logical is None:
-        if len(logicals) != 1:
-            return None
-        logical = logicals[0]
+    logicals = _group_by_parent(list(rows.values()), ("parent_drawer_id", "parent_entry_id"))
+    if len(logicals) != 1 or logicals[0]["id"] != parent:
+        raise ValueError("ambiguous logical drawer membership")
+    logical = logicals[0]
 
     text = logical["text"]
     return {
         "id": logical["id"],
+        "member_ids": logical["member_ids"],
         "text": text,
         "metadata": logical["metadata"],
         "embedding": logical["embedding"],
@@ -1732,6 +1948,76 @@ def kg_protection_degree(palace_path: str) -> dict[str, int]:
         con.close()
 
 
+def _maintenance_files(db):
+    """Require a checkpointed database before taking the maintenance copy."""
+    wal, shm = Path(str(db) + "-wal"), Path(str(db) + "-shm")
+    if any(p.is_symlink() for p in (db, wal, shm)) or not db.is_file():
+        raise RuntimeError("invalid maintenance database or WAL files")
+    files = [db]
+    if wal.exists() or shm.exists():
+        if not wal.is_file() or not shm.is_file():
+            raise RuntimeError("incomplete maintenance WAL pair")
+        # Correct length and magic do not establish frame integrity. Never
+        # checkpoint or repair a journal as a side effect of admission.
+        if wal.stat().st_size:
+            raise RuntimeError("nonempty maintenance WAL; verify and checkpoint the database before adoption")
+        files.append(wal)
+    stamps = {}
+    for file in files:
+        stat = file.stat()
+        stamps[file] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    return stamps
+
+
+@contextmanager
+def exclusive_adoption(path):
+    """Hold the fork's writer lease across inspection, drift checks, archive and delete.
+
+    The operator must first stop raw writers and sync. Only the read-only
+    server on the disposable copy interprets procedural records. Ordinary
+    adoption still uses the sanctioned writer on the original palace.
+    """
+    from mempalace.config import DEFAULT_COLLECTION_NAME
+    from mempalace.palace import resolve_backend_name
+    from dream_procedural_palace import maintenance_protection, ProtectionUnavailable
+    from dream_procedural_store import inspection_store
+
+    with ExitStack() as stack:
+        try:
+            root = Path(path).resolve(strict=True)
+            stack.enter_context(palace_mutation_lock(str(root)))
+            writer = MempalaceWriter()
+            if writer.palace_path != str(root):
+                raise RuntimeError("writer bound to a different palace")
+            if writer._server._MCP_WRITER_LOCK_CM is not None:
+                raise RuntimeError("maintenance cannot borrow an existing writer lease")
+            config = writer._server._config
+            backend = resolve_backend_name(str(root))
+            if backend not in {"sqlite_exact", "chroma"} or config.collection_name != DEFAULT_COLLECTION_NAME:
+                raise RuntimeError("unsupported maintenance backend or custom collection")
+            db = root / f"{backend}.sqlite3"
+            _maintenance_files(db)
+            stack.enter_context(writer.mutation("mempalace_delete_drawer"))
+            lease = writer._server._MCP_WRITER_LOCK_CM
+            if lease is None:
+                raise RuntimeError("exclusive writer ownership not established")
+            home = stack.enter_context(tempfile.TemporaryDirectory(prefix=".dream-maintenance-", dir=Path.home()))
+            snapshot = Path(home, "palace")
+            snapshot.mkdir(mode=0o700)
+            files = _maintenance_files(db)
+            for source in files:
+                shutil.copyfile(source, snapshot / source.name)
+            if files != _maintenance_files(db):
+                raise RuntimeError("maintenance database changed during copy")
+            # Finish all watchdog-bound reads before the first live mutation.
+            with inspection_store(snapshot, backend, config.embedding_model) as store:
+                stack.enter_context(maintenance_protection(root, store, writer._server, lease))
+            stack.callback(_adoption_writer.reset, _adoption_writer.set(writer))
+        except (RuntimeError, ValueError, OSError) as exc:
+            raise ProtectionUnavailable(f"exclusive maintenance unavailable: {exc}") from exc
+        yield
+
+
 class MempalaceWriter:
     """Writes through the sanctioned MCP tool handlers against the bound palace."""
 
@@ -1801,9 +2087,9 @@ class MempalaceWriter:
         from dream_procedural_palace import live_protected_drawer_ids
 
         with self.mutation("mempalace_delete_drawer"), palace_mutation_lock(self.palace_path):
-            col = protection_collection(self.palace_path)
-            if drawer_id in live_protected_drawer_ids(self.palace_path, collection=col):
+            if drawer_id in live_protected_drawer_ids(self.palace_path):
                 raise ValueError("procedural evidence/event drawer is protected")
+            col = protection_collection(self.palace_path)
             result = self._tools["mempalace_delete_drawer"]["handler"](drawer_id=drawer_id)
             if isinstance(result, dict) and result.get("success") is False:
                 raise RuntimeError(f"delete_drawer failed: {result.get('error', result)}")
@@ -1871,7 +2157,7 @@ class Archiver:
         from dream_procedural_palace import live_protected_drawer_ids
 
         member_ids = list(record.get("member_ids") or [record["id"]])
-        protected = live_protected_drawer_ids(self.palace_path, collection=self._get_collection())
+        protected = live_protected_drawer_ids(self.palace_path)
         if protected.intersection(member_ids + [record["id"]]):
             raise ValueError("procedural evidence/event drawer is protected")
         rows = self._reload_rows(member_ids)

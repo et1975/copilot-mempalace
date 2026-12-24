@@ -3,20 +3,20 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import redirect_stdout, nullcontext
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import sys
 
-import dream_palace
+from dream_procedural_store import StorageIntegrity, StoreUnavailable, store_for
 from dream_metadata import canonical_json, content_hash, strict_json
 from dream_procedural import (
     Policy, ProposalPayload, canonical_rule_id, event_to_data, parse_definition, parse_event,
     project_rules, to_data,
 )
-from dream_procedural_palace import _scope_check, append_event, read_events
+from dream_procedural_palace import _history, _scope_check, append_event, read_events
 from dream_procedural_validate import (
     AdmissionReader, EvidenceReader, EvidenceUnavailable, SourceInvalid, ValidationLimits,
     build_validation_packet, capture_retained_sources, preflight_event,
@@ -39,6 +39,12 @@ class Parser(argparse.ArgumentParser):
 def _parser():
     parser = Parser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
+    for name in ("resolve-wing", "precheck"):
+        sub = commands.add_parser(name)
+        sub.add_argument("--cwd", type=Path, required=True)
+        sub.add_argument("--repository", required=name == "precheck")
+        sub.add_argument("--palace")
+        sub.add_argument("--wing")
     for name in ("propose", "review", "outcome", "validate", "guidance", "explain",
                  "capture-sources", "status", "impact", "draft", "task-guidance", "use-check",
                  "receipt", "receipt-get", "delivery-status", "feedback-prepare", "feedback-adjudicate"):
@@ -92,7 +98,10 @@ def _parser():
             sub.add_argument("--repository", required=True)
             if name == "draft":
                 sub.add_argument("--input", required=True)
-                sub.add_argument("--out", required=True)
+                destination = sub.add_mutually_exclusive_group(required=True)
+                destination.add_argument("--out", help="Export a private grounded draft to a new file")
+                destination.add_argument("--file-in-palace", action="store_true",
+                                         help="File only review metadata, without original evidence")
         elif name == "validate":
             sub.add_argument("--rule-id", required=True)
             sub.add_argument("--contrast-query", required=True)
@@ -190,14 +199,56 @@ def _delivery(args, palace, as_of):
             "notice": "Cooperative current check, not semantic proof or a durable authorization token; recheck before action."}
 
 
+def _precheck(args):
+    from dream_hub import palace_path
+    from dream_procedural import repository_key
+    from dream_procedural_palace import _wing, procedural_status
+    from dream_wing import record_alias_fact, resolve_wing
+
+    if not args.cwd.is_dir():
+        raise RequestError("--cwd must be a directory")
+    repository = repository_key(args.repository) if args.repository is not None else None
+    override = _wing(args.wing) if args.wing is not None else None
+    palace = os.path.realpath(os.path.expanduser(args.palace or palace_path()))
+    store = store_for(palace)
+    unavailable = {"palace": palace, "health": "hub_unavailable", "wing": None,
+                   "wing_status": None, "has_rules": False, "alias_fact": "skipped"}
+    try:
+        if not store.health().ok:
+            return unavailable
+        wings = {} if override else store._read("mempalace_list_wings", {}).get("wings")
+        if not isinstance(wings, dict) or not all(
+                isinstance(name, str) and name.strip() and type(count) is int and count >= 0
+                for name, count in wings.items()):
+            return unavailable
+        resolution = resolve_wing(args.cwd, known_wings=wings, override=override,
+                                  remote_repo=repository, call=store.call)
+        result = {**unavailable, "health": "ok", "wing": resolution.wing,
+                  "wing_status": resolution.status}
+        if resolution.wing is None:
+            return result
+        _wing(resolution.wing)
+        if args.command == "precheck":
+            status = procedural_status(palace, resolution.wing, repository, as_of=now_utc())
+            if status["status"] != "ok":
+                return {**result, "health": "blocked"}
+            result["has_rules"] = status["rule_counts"]["deliverable"] > 0
+        result["alias_fact"] = record_alias_fact(resolution, repository, call=store.call)
+        return result
+    except (StoreUnavailable, StorageIntegrity):
+        return unavailable
+
+
 def _execute(args):
+    # Offline before any installed-library lazy import (including storage).
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    if args.command in {"resolve-wing", "precheck"}:
+        return _precheck(args)
     palace = os.path.realpath(os.path.expanduser(args.palace))
     from dream_procedural_palace import _wing
     _wing(args.wing)
     as_of = now_utc()
-    # Offline before any installed-library lazy import (including storage).
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["TRANSFORMERS_OFFLINE"] = "1"
     if args.command in {"task-guidance", "use-check"}:
         return _delivery(args, palace, as_of)
     if args.command in {"receipt", "receipt-get", "delivery-status"}:
@@ -211,13 +262,19 @@ def _execute(args):
         from dream_procedural_impact import impact_report
         return impact_report(palace, args.wing, args.repository, as_of=as_of)
     if args.command == "draft":
-        from dream_procedural_drafts import build_draft, read_receipt
+        from dream_procedural_drafts import DraftPacket, build_draft, read_receipt, write_draft
+        if args.file_in_palace:
+            if args.session_store is not None:
+                raise RequestError("--session-store is only for private draft exports")
+            packet = DraftPacket.from_receipt(read_receipt(args.input, args.repository))
+            key = write_draft(store_for(palace), args.wing, packet)
+            return {"status": "filed" if key else "empty", "drawer_id": key}
         if Path(args.out).expanduser().is_symlink():
             raise RequestError("draft output must be a new regular file, not a symlink")
         target = _artifact_path(args.out, palace)
         receipt = read_receipt(args.input, args.repository)
         # No host default, source capture, publication or lifecycle mutation.
-        dream_palace.procedural_collection(palace)
+        store_for(palace).list_room(args.wing, "procedural")
         result = build_draft(receipt, repository=args.repository,
                              session_store=args.session_store, as_of=as_of,
                              evidence_reader=EvidenceReader(palace, args.wing))
@@ -231,13 +288,8 @@ def _execute(args):
             return report
         if report["pending"] == 0:
             return {**report, "status": "complete"}
-        dream_palace.bind_palace(palace)
-        from dream_procedural_palace import local_embedder
-        local_embedder()
-        writer = dream_palace.MempalaceWriter()
-        with writer.mutation():
-            return capture_retained_sources(palace, args.wing, session_store=args.session_store,
-                                             as_of=now_utc(), writer=writer)
+        return capture_retained_sources(palace, args.wing, session_store=args.session_store,
+                                         as_of=now_utc(), writer=store_for(palace))
     event = None
     if args.command in {"propose", "review", "outcome"}:
         if bool(args.prepare) != bool(args.out):
@@ -251,20 +303,21 @@ def _execute(args):
         if event.event_kind != expected:
             raise RequestError("artifact event_kind does not match command")
     try:
-        events = read_events(palace, args.wing)
+        history = _history(palace, args.wing)
+        events = history.events
         projection = project_rules(events, as_of=as_of, policy=Policy())
     except ValueError as exc:
         raise RuntimeError(f"procedural storage integrity: {exc}") from exc
     if projection.errors:
         raise RuntimeError(f"procedural projection integrity: {to_data(projection.errors)}")
     if event is not None:
-        _scope_check(event, events)
-        prior = [e for e in events if e.event_id == event.event_id]
+        prior = [e for e in history.retained if e.event_id == event.event_id]
         if prior:
             if any(e.digest != event.digest for e in prior):
                 raise RuntimeError("event ID already has a different digest")
             return {"status": "already_exists", "event_id": event.event_id,
                     "projection": to_data(projection)}
+        _scope_check(event, events)
         if args.prepare or args.dry_run:
             preflight_event(event, projection=projection, evidence_reader=reader, as_of=as_of)
             reader.preflight_captures(at=as_of, actor=event.session_id)
@@ -273,30 +326,27 @@ def _execute(args):
             return {"status": "prepared", "event_id": event.event_id, "out": args.out}
         if args.dry_run:
             return {"status": "dry_run", "event_id": event.event_id, "projection": to_data(projection)}
-        dream_palace.bind_palace(palace)
-        from dream_procedural_palace import local_embedder
-        local_embedder()
-        writer = dream_palace.MempalaceWriter()
-        with writer.mutation():
-            result = append_event(palace, args.wing, event, writer=writer,
-                                  clock=now_utc, session_store=args.session_store)
+        result = append_event(palace, args.wing, event, clock=now_utc, session_store=args.session_store)
         return to_data(result)
     state = next((s for s in projection.rules if s.rule_id == getattr(args, "rule_id", None)), None)
     if args.command == "validate":
         if state is None or state.definition is None:
             raise RequestError("unknown rule definition")
-        packet = build_validation_packet(state.definition,
-            queries=[state.definition.statement, args.contrast_query],
+        inputs = [state.definition.statement, args.contrast_query]
+        packet = build_validation_packet(state.definition, queries=inputs,
             source_reader=lambda query, limit: reader.search(args.wing, query, limit, as_of=as_of),
             limits=ValidationLimits(), as_of=as_of)
         data = to_data(packet)
         result = {"validation_packet": data, "validation_digest": content_hash(canonical_json(data)),
                   "notice": "No counterexample found means none within this bounded search, not none exist."}
+        if inputs != data["queries"]:
+            result["query_inputs"] = inputs
+            result["notice"] += " The packet records the actual queries sent (at most 250 characters each)."
         _write_artifact(_artifact_path(args.out, palace), result)
         return result
     from dream_procedural import repository_key
     from dream_procedural_palace import (
-        GuidanceLimits, embed_texts, explain_rule, get_task_guidance, revalidate_sources,
+        GuidanceLimits, explain_rule, get_task_guidance, revalidate_sources,
     )
     repository = repository_key(args.repository) if args.command == "guidance" else None
     projection, diagnostics = revalidate_sources(projection, evidence_reader=reader,
@@ -304,7 +354,7 @@ def _execute(args):
     if args.command == "explain":
         return explain_rule(projection, args.rule_id, as_of=as_of, source_diagnostics=diagnostics)
     result = get_task_guidance(projection, task=args.task, repository=repository,
-        embedder=lambda texts: embed_texts(dream_palace.procedural_collection(palace), texts),
+        store=store_for(palace), wing=args.wing,
         limits=GuidanceLimits(args.max_items, args.max_chars, max_bytes=args.max_bytes), as_of=as_of,
         include_candidates=args.include_candidates)
     return result.data
@@ -370,14 +420,16 @@ def _receipts(args, palace, as_of):
         return receipts.append_receipt(palace, args.wing, record, permissions=permissions, clock=now_utc)
     if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
         raise RequestError("expected receipt envelope and payload")
+    if not args.prepare:
+        receipts._shape(record, as_of, archived=True)
     records, count = receipts._read_receipts(palace, args.wing, as_of, True)
     parent = records.get(record["payload"].get("delivery_receipt_id"))
     if args.prepare:
         record = receipts.prepare_receipt(record, as_of, parent=parent, wing=args.wing)
-    else:
-        receipts.validate_receipt(record, as_of, parent=parent, wing=args.wing)
     if receipts._prior(records, record):
         return receipts._result("already_exists", record)
+    if not args.prepare:
+        receipts.validate_receipt(record, as_of, parent=parent, wing=args.wing)
     if count >= receipts.MAX_RECEIPTS:
         raise RequestError("receipt limit exceeded")
     receipts.receipt_preflight(record, records, args.wing, permissions(), now_utc())
@@ -391,13 +443,8 @@ def _receipts(args, palace, as_of):
 def main(argv=None) -> int:
     try:
         args = _parser().parse_args(argv)
-        from dream_procedural_palace import nonmutating_read
-        read_only = args.command in {"validate", "guidance", "explain", "status", "impact", "draft", "feedback-prepare",
-                                     "feedback-adjudicate",
-                                     "task-guidance", "use-check", "receipt-get", "delivery-status"} or \
-            getattr(args, "dry_run", False) or getattr(args, "prepare", False)
         # Imported handlers/models may print; keep the command's stdout strictly JSON.
-        with redirect_stdout(sys.stderr), (nonmutating_read(args.palace) if read_only else nullcontext()):
+        with redirect_stdout(sys.stderr):
             result = _execute(args)
         for warning in result.get("warnings", ()):
             print(warning, file=sys.stderr)
@@ -407,6 +454,11 @@ def main(argv=None) -> int:
         print(canonical_json({"status": "error", "kind": "evidence_integrity",
                               "code": exc.code, "error": str(exc)}))
         print(f"evidence_integrity: {exc}", file=sys.stderr)
+        return 1
+    except StorageIntegrity as exc:
+        print(canonical_json({"status": "error", "kind": "storage_integrity",
+                              "code": "storage_integrity", "error": str(exc)}))
+        print(str(exc), file=sys.stderr)
         return 1
     except (ValueError, TypeError) as exc:
         print(canonical_json({"status": "error", "kind": "invalid_request",

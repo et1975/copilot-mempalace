@@ -71,7 +71,9 @@ partial, proceed with the external tool and note which gap you're filling.
 
 Skip recall only for: pure syntax / language Q&A with no project context, a single trivial edit to a known file, or when the user said "don't check memory".
 
-**Audit hook coverage.** The `palace-reflex.py` hook audits a subset of the rule and injects a reminder when it sees a violation: web/github tools, `semantic_search`, `Explore` subagents, and `run_in_terminal` commands matching broad-probe patterns (`find ./…`, `grep -r/-R`, `ls -*R`, `locate`, `(apt-cache|brew|npm|pip|cargo|gem) search`). The rest — second-or-later `grep_search`/`file_search` on the same topic, ad-hoc shell probes outside those patterns — is on the honor system.
+**Audit hook coverage.** The dispatcher runs `palace-reflex.py` on `preToolUse`.
+It can remind you about web/GitHub calls, semantic search, Explore, repeated
+workspace searches and broad terminal probes. It is not an enforcement gate.
 
 **Rule 2 — Save every new fact.** Triggers — if any fires in a turn, persist before ending:
 
@@ -192,6 +194,12 @@ source checked, no v3 guarantee.` Separately:
 v2 duplicates only with originalreceipt; otherwise reconcile; reviewed but
 fallible local support, not validated for v3 or proof of benefit on this change.`
 
+The [dispatcher](references/harness-config.md#procedural-context) defaults to
+`guidance_drafts` in eligible private Git sessions. A packet supplements
+ordinary recall, never grants consent. Treat `low` confidence as a hypothesis
+to verify, not an action guide. Procedural storage requires the running hub;
+do not fall back to local palace files.
+
 For procedures, reading, intention, action and helpfulness remain distinct:
 `procedural: read <rule-id> in full; will <action>; trigger <reason>; exceptions
 checked <result>.` Use the procedural contract's fresh `use-check` immediately
@@ -306,7 +314,9 @@ When the user asks for a "memory checkup" / "palace checkup":
 Good targets: source code roots, design notes, decision logs, conversation exports from coherent projects.
 
 ### Init (CLI-only)
-Walk: Python ≥3.9 → `uv tool install mempalace` (or `pip`) → `mempalace init --yes <dir>` → register MCP for each harness (`copilot mcp add …`, edit VS Code `mcp.json`, etc.) → `mempalace status` verification. See `mempalace instructions init` for the full step-by-step with error handling.
+Use the preprovisioned custom MemPalace build, not the public distribution.
+For a new palace, run `mempalace init --yes <dir>`, register MCP for each
+harness and verify with `mempalace status`.
 
 ## HNSW drift / recovery
 
@@ -314,9 +324,13 @@ ChromaDB quarantines stale on-disk HNSW segments after non-graceful shutdowns an
 
 ## Auto-save hooks (where most writes actually come from)
 
-MemPalace ships Stop and PreCompact hooks (`mempalace hook run --hook stop|precompact --harness <name>`) that auto-save memories every ~15 human messages and on context-compaction. These are **harness-side** — invoked by Claude Code / Copilot Chat / etc., not by this skill or by tool calls inside a conversation.
+Copilot uses one `mempalace-hooks.json` registration. Its save handler needs
+`MEMPALACE_PYTHON` and captures after 15 new user messages at `agentStop`,
+flushing pending messages at `preCompact` and `sessionEnd`. This is separate
+from procedural review pointers and from other harnesses' native hooks.
 
-**Verifying hooks are wired:** call `mempalace_hook_settings` for the current configuration. If recent sessions completed but the WAL (`~/.mempalace/wal/write_log.jsonl`) shows no `add_drawer` ops, the hook is probably not registered in the harness.
+**Verification:** check dispatcher registration and confirmed capture status
+in a fresh session. `mempalace_hook_settings` alone does not prove delivery.
 
 **Implication:** if you want a learning preserved with high confidence, write it yourself via `mempalace_add_drawer` — don't rely on the hook to catch it. The hook is best-effort end-of-session capture.
 

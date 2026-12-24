@@ -14,7 +14,7 @@ from uuid import UUID
 import dream_palace
 from dream_procedural import Policy, event_to_data, parse_event, project_rules
 from test_dream_procedural import NOW, definition, event_data, evidence, sha, stamp
-from test_dream_procedural_palace import DrawerCollection
+from test_dream_procedural_palace import DrawerCollection, hub_patch
 
 
 class GroundedFixture(unittest.TestCase):
@@ -42,7 +42,7 @@ class GroundedFixture(unittest.TestCase):
                 self.collection.rows[source] = {"id": source, "text": text,
                     "metadata": {"wing": "w", "room": "diary", "repository": "owner/repo"}}
                 self.refs.append(evidence(source, session, text))
-        self.storage_patch = patch.object(dream_palace, "procedural_collection", return_value=self.collection)
+        self.storage_patch = hub_patch(self.path, self.collection)
         self.storage_patch.start()
         self.addCleanup(self.storage_patch.stop)
         p = patch.dict(os.environ, {"COPILOT_SESSION_STORE": self.store})
@@ -200,7 +200,6 @@ class GroundingTests(GroundedFixture):
         self.collection.query = lambda **kwargs: {
             "ids": [ids], "documents": [[self.collection.rows[i]["text"] for i in ids]],
             "metadatas": [[self.collection.rows[i]["metadata"] for i in ids]]}
-        self.collection.embedding_function = lambda texts: [[1., 0.] for _ in texts]
         os.unlink(self.store)
         before = deepcopy(self.collection.rows)
         with patch("dream_procedural_validate._session_repository", side_effect=AssertionError("host")):
@@ -271,14 +270,16 @@ class GroundingTests(GroundedFixture):
             self.preflight(parse_event(event_data(origin_drawer_ids=[],
                                                   evidence=[self.refs[0], ref, self.refs[1]])))
 
-    def test_review_requires_all_packet_dispositions_three_supports_and_fresh_packet(self):
+    def test_review_requires_all_packet_dispositions_three_supports_regardless_of_age(self):
         self.assertEqual(self.preflight(self.review(), self.proposal()).independent_sessions, 3)
         for changes in ({"dispositions": []},
                         {"dispositions": event_to_data(self.review())["payload"]["dispositions"][:2]}):
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "disposition"):
                 self.preflight(self.review(**changes), self.proposal())
-        with self.assertRaisesRegex(ValueError, "stale"):
-            self.preflight(self.review(), self.proposal(), at=NOW + timedelta(days=90))
+        later = NOW + timedelta(days=91)
+        self.assertEqual(self.preflight(self.review(), self.proposal(), at=later).independent_sessions, 3)
+        with self.assertRaisesRegex(ValueError, "disposition"):
+            self.preflight(self.review(dispositions=[]), self.proposal(), at=later)
 
     def test_outcome_requires_original_timestamp_scope_and_rule_specific_attribution(self):
         ref = self.refs[0]

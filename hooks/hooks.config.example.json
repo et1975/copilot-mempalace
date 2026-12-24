@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "handlers": {
+    "reflex": {"enabled": true},
+    "save": {"enabled": true},
+    "procedural": {"enabled": true, "config": {"mode": "guidance_drafts"}},
+    "steering": {
+      "enabled": false,
+      "budget_ms": {
+        "userPromptSubmitted": 2800,
+        "postToolUse": 2800,
+        "postToolUseFailure": 2800
+      },
+      "config": {
+        "command": ["/absolute/path/to/mempalace-tasks", "--config", "/absolute/private/mptask.json"],
+        "throttle_seconds": 120,
+        "timeout_seconds": 2.5,
+        "state_dir": "/absolute/private/task-steering"
+      }
+    }
+  }
+}

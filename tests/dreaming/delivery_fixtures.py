@@ -20,9 +20,10 @@ def case(task="Fix the reproducible parser defect"):
                 applies_when="Fixing a reproducible parser defect",
                 exceptions=["No local reproduction available"], maturity="established",
                 effective_score=4.0, relevance=1.0, latest_validation=stamp(),
+                confidence=dict(band="low", reasons=["never reviewed"]),
                 evidence=[dict(source_kind="drawer", source_id="source-1")], delivery="guidance")
-    guidance = dict(policy_version="procedural-v1", as_of=stamp(), repository="owner/repo",
-                    status="ok", item_count=1, omitted_count=0,
+    guidance = dict(policy_version="procedural-v2", as_of=stamp(), repository="owner/repo",
+                    status="ok", item_count=1, omitted_count=0, low_confidence_omitted_count=0,
                     rules=[item], anti_patterns=[], trials=[])
     packet = dict(schema_version=1, kind="procedural_delivery_packet", status="bound_guidance",
                   request_id=str(UUID(int=904)), context=context, context_digest=digest(context),

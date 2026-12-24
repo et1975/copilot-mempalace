@@ -473,7 +473,7 @@ class FeedbackFlowTests(AdjudicationFixture):
         with patch("dream_procedural_validate.AdmissionReader.persist",
                    side_effect=AssertionError("capture persistence")), \
              patch("dream_palace.ensure_firewall_schema", side_effect=AssertionError("schema")), \
-             patch("dream_procedural_palace.local_embedder", side_effect=AssertionError("embedding")):
+             patch("dream_procedural_store.HubStore.search", side_effect=AssertionError("ranking")):
             self.assertEqual(self.adjudicate_cli(packet)[0], 0)
         self.assertEqual(self.collection.rows, before)
 
@@ -622,7 +622,7 @@ class FeedbackFlowTests(AdjudicationFixture):
 
         writer._tools["mempalace_add_drawer"]["handler"] = fail_after_capture
         before_count = len(self.collection.rows)
-        with patch.object(dream_palace, "MempalaceWriter", return_value=writer):
+        with patch("dream_hub.hub_call", writer.dispatch):
             code, _, _ = self.cli("outcome", "--input", target, "--session-store", self.store, write=None)
         self.assertNotEqual(code, 0)
         self.assertGreater(len(self.collection.rows), before_count)
@@ -636,7 +636,7 @@ class FeedbackFlowTests(AdjudicationFixture):
 
         Path(self.store).unlink()
         writer._tools["mempalace_add_drawer"]["handler"] = unknown_after_write
-        with patch.object(dream_palace, "MempalaceWriter", return_value=writer), \
+        with patch("dream_hub.hub_call", writer.dispatch), \
              patch("dream_procedural_validate._session_repository", side_effect=AssertionError("host")):
             code, _, _ = self.cli("outcome", "--input", target, write=None)
         self.assertNotEqual(code, 0)
@@ -693,7 +693,7 @@ class InstalledAdjudicationTests(AdjudicationFixture):
                          patch.object(dream_palace, "ensure_firewall_schema", side_effect=AssertionError("schema")), \
                          patch("dream_sessions.default_store_path", side_effect=AssertionError("hidden host")), \
                          patch("dream_procedural_validate._session_repository", side_effect=AssertionError("host")), \
-                         patch("dream_procedural_palace.local_embedder", side_effect=AssertionError("embedding")):
+                         patch("dream_procedural_store.HubStore.search", side_effect=AssertionError("ranking")):
                         for label, ref in (("raw", raw_ref), ("witness", self.refs[1])):
                             code, packet, error = self.cli("feedback-prepare",
                                 "--input", self.artifact("selected.json", self.selection([ref])),

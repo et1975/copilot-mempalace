@@ -14,16 +14,17 @@ from typing import TYPE_CHECKING, Literal
 
 import dream_palace
 from dream_metadata import (
-    assemble_exact_chunks, canonical_json, content_hash, decode_dream_metadata,
-    exact_chunk_groups, is_generated_observation, reject_generated_transport, strict_json,
+    canonical_json, content_hash, decode_dream_metadata,
+    is_generated_observation, reject_generated_transport, strict_json,
 )
 from dream_procedural import EvidenceReference, _evidence, repository_key, to_data, utc_datetime
-from dream_procedural_palace import _wing
+from dream_procedural_palace import _wing, ROOM_SOURCES
+from dream_procedural_store import HubStore, original_drawer, store_for
 
 if TYPE_CHECKING:
     from dream_procedural_validate import ResolvedEvidence
 
-ROOM = "procedural-sources"
+ROOM = ROOM_SOURCES
 KIND = "procedural_source"
 AUTHOR = "dream-procedure-source"
 MAX_RECORD_BYTES = 4 * 1024 * 1024
@@ -56,12 +57,13 @@ class SourceLocator:
     member_ids: tuple[str, ...]
     digest: str
     encoded_bytes: int
+    wing: str
 
 
 @dataclass
 class SourceIndex:
     """Invocation-local locators/counts; no raw payload or external storage."""
-    palace: str
+    palace: str | HubStore
     wing: str
     locators: dict[str, tuple[SourceLocator, ...]]
     record_count: int
@@ -142,62 +144,12 @@ def source_record_data(source: OriginalSource, *, captured_at: datetime,
     return body, metadata
 
 
-def _source_groups(collection, wing: str | None):
-    reservation = {"$or": [{"room": ROOM}, {"kind": KIND}, {"added_by": AUTHOR}]}
-    where = reservation if wing is None else {"$and": [{"wing": wing}, reservation]}
-    rows, seen = [], set()
-    offset = 0
-    while True:
-        result = collection.get(where=where, include=["metadatas"], limit=256, offset=offset)
-        batch = dream_palace._rows_from_collection_result(result)
-        if not batch:
-            break
-        for row in batch:
-            if row["id"] in seen:
-                raise ValueError("duplicate physical row during source paging")
-            seen.add(row["id"])
-            meta = row["metadata"]
-            if not isinstance(meta, dict) or meta.get("room") != ROOM \
-                    or (wing is not None and meta.get("wing") != wing):
-                raise ValueError("source storage returned invalid metadata/scope")
-            _wing(meta.get("wing"))
-            rows.append({"id": row["id"], "metadata": meta})
-        offset += len(batch)
-    groups = exact_chunk_groups(rows)
-    for parent, members, native in groups:
-        _check_chunk_identity(parent, members)
-    return groups
-
-
-def _check_chunk_identity(parent: str, members: list[dict]) -> None:
-    for row in members:
-        meta = row["metadata"]
-        if "parent_drawer_id" in meta:
-            index = meta.get("chunk_index")
-            if type(index) is not int or row["id"] != f"{parent}_chunk_{index:06d}":
-                raise ValueError("invalid source chunk identity")
-        elif re.search(r"_chunk_[0-9]+$", row["id"]):
-            raise ValueError("source physical chunk is missing its parent identity")
-
-
-def source_record_ids(collection) -> set[str]:
-    """Conservative global retention, even for malformed reserved-room bodies.
-
-    Only metadata is read. Corrupt scope/chunk metadata fails closed; invalid
-    record JSON does not make a reserved drawer safe to delete.
-    """
-    return {value for parent, members, _ in _source_groups(collection, None)
-            for value in (parent, *(row["id"] for row in members))}
-
-
-def _read_row(collection, physical_id: str) -> dict:
-    rows = dream_palace._rows_from_collection_result(collection.get(
-        ids=[physical_id], include=["documents", "metadatas"]))
-    if len(rows) != 1 or rows[0]["id"] != physical_id:
-        raise ValueError("missing or conflicting source physical chunk")
-    if not isinstance(rows[0]["text"], str):
-        raise ValueError("source chunk text must be a string")
-    return rows[0]
+def _check_chunk_identity(row) -> None:
+    if "chunk_ids" in row.metadata:
+        if any(key != f"{row.id}_chunk_{index:06d}" for index, key in enumerate(row.member_ids)):
+            raise ValueError("invalid source chunk identity")
+    elif re.search(r"_chunk_[0-9]+$", row.id):
+        raise ValueError("source physical chunk is missing its parent identity")
 
 
 def _header(text: str) -> tuple[str, str, int]:
@@ -216,52 +168,33 @@ def _check_record_metadata(metadata: dict, key: str, digest: str) -> None:
         raise ValueError("invalid source record author")
 
 
-def read_source_records(palace: str, wing: str) -> SourceIndex:
+def _source_binding(palace):
+    return palace if isinstance(palace, HubStore) else os.path.realpath(os.path.expanduser(palace))
+
+
+def read_source_records(palace: str | HubStore, wing: str) -> SourceIndex:
     """Reconcile bounded structural bodies before routing source locators.
 
-    The collection API has no prefix/byte-length projection. Read one physical
-    chunk at a time (at most one 4 MiB logical record), not pages of raw bodies.
+    Stream one 4 MiB logical record at a time, not pages of raw bodies.
     Generated-content eligibility is checked only when a key is requested.
     """
-    path, wing = os.path.realpath(os.path.expanduser(palace)), _wing(wing)
-    collection = dream_palace.procedural_collection(path)
+    path, wing = _source_binding(palace), _wing(wing)
     locators, total, count = {}, 0, 0
-    for parent, members, native in _source_groups(collection, wing):
-        prefix, size = b"", 0
-        last_line, line_size = b"", 0
-        rows = []
-        for member in members:
-            row = _read_row(collection, member["id"])
-            if row["metadata"] != member["metadata"]:
-                raise ValueError("source metadata changed during discovery")
-            encoded = row["text"].encode("utf-8")
-            size += len(encoded)
-            if size > MAX_RECORD_BYTES:
-                raise ValueError("encoded procedural source record exceeds 4 MiB")
-            rows.append(row)
-            prefix += encoded[:max(0, MAX_HEADER_BYTES - len(prefix))]
-            newline = encoded.rfind(b"\n")
-            if newline >= 0:
-                last_line, line_size = b"", 0
-            fragment = encoded[newline + 1:]
-            line_size += len(fragment)
-            last_line += fragment[:max(0, MAX_TRAILER_BYTES - len(last_line))]
-        key, digest, _ = _header(prefix.decode("utf-8", errors="ignore"))
-        # Keep the start of the actual final line, not an arbitrary body suffix
-        # that could itself begin with a quoted metadata marker.
-        trailer = ""
-        if last_line.startswith(b"<!--dreaming-meta:"):
-            if line_size > MAX_TRAILER_BYTES:
-                raise ValueError("oversized source metadata trailer")
-            trailer = last_line.decode("utf-8")
-        elif not last_line.strip():
+    for row in store_for(path).iter_room(wing, ROOM):
+        _check_chunk_identity(row)
+        size = len(row.body.encode("utf-8"))
+        if size > MAX_RECORD_BYTES:
+            raise ValueError("encoded procedural source record exceeds 4 MiB")
+        key, digest, _ = _header(row.body)
+        last_line = row.body.rsplit("\n", 1)[-1]
+        if last_line.startswith("<!--dreaming-meta:") and len(last_line.encode("utf-8")) > MAX_TRAILER_BYTES:
+            raise ValueError("oversized source metadata trailer")
+        if not last_line.strip():
             raise ValueError("invalid source record terminal line")
-        claims = decode_dream_metadata({"text": trailer, "metadata": native})
-        _check_record_metadata(claims, key, digest)
-        locator = SourceLocator(parent, tuple(m["id"] for m in members), digest, size)
+        locator = SourceLocator(row.id, row.member_ids, digest, size, row.metadata["wing"])
         # Header/native agreement alone cannot hide a differently routed body.
         # This validates structure, not whether retained text is usable evidence.
-        _decode_record(assemble_exact_chunks(rows)[0], key, locator)
+        _decode_record(row.as_drawer(), key, locator)
         locators.setdefault(key, []).append(locator)
         total += size
         count += 1
@@ -325,30 +258,23 @@ def _decode_record(drawer: dict, key: str, locator: SourceLocator) -> dict:
     return data
 
 
-def _verified_candidates(ref: EvidenceReference, sources: SourceIndex, collection):
-    yield from _verified_key(source_key(ref), sources, collection)
+def _verified_candidates(ref: EvidenceReference, sources: SourceIndex, store):
+    yield from _verified_key(source_key(ref), sources, store)
 
 
-def _verified_key(key: str, sources: SourceIndex, collection):
+def _verified_key(key: str, sources: SourceIndex, store):
     locators = sources.locators.get(key)
     if not locators:
         from dream_procedural_validate import EvidenceUnavailable
         raise EvidenceUnavailable(f"captured source unavailable: {key}", code="uncaptured")
     prior = None
     for locator in locators:
-        rows, size = [], 0
-        for member in locator.member_ids:
-            row = _read_row(collection, member)
-            size += len(row["text"].encode("utf-8"))
-            if size > MAX_RECORD_BYTES:
-                raise ValueError("encoded procedural source record exceeds 4 MiB")
-            rows.append(row)
-        assembled = assemble_exact_chunks(rows)
-        if len(assembled) != 1 or assembled[0]["id"] != locator.drawer_id:
+        row = store.get(locator.drawer_id)
+        if row.id != locator.drawer_id or row.member_ids != locator.member_ids:
             raise ValueError("source chunk identity changed")
-        _check_chunk_identity(locator.drawer_id, rows)
-        drawer = assembled[0]
-        if drawer["wing"] != sources.wing or drawer["room"] != ROOM:
+        _check_chunk_identity(row)
+        drawer = row.as_drawer()
+        if drawer["wing"] != locator.wing or drawer["room"] != ROOM:
             raise ValueError("source scope changed")
         data = _decode_record(drawer, key, locator)
         if data["identity"]["source_kind"] == "session_turn":
@@ -362,7 +288,7 @@ def _verified_key(key: str, sources: SourceIndex, collection):
 
 
 def _drawer_evidence(ref: EvidenceReference, palace: str, repository: str, observed: datetime) -> None:
-    drawer = dream_palace.load_source_drawer(palace, ref.source_id)
+    drawer = original_drawer(palace, ref.source_id)
     if drawer is None:
         from dream_procedural_validate import EvidenceUnavailable
         raise EvidenceUnavailable(f"original drawer unavailable: {ref.source_id}",
@@ -391,14 +317,14 @@ def resolve_captured(reference: EvidenceReference, *, palace: str,
     """Resolve all same-key records, then the exact quote/live drawer witness."""
     from dream_procedural_validate import ResolvedEvidence, SourceInvalid
 
-    if sources.palace != os.path.realpath(os.path.expanduser(palace)) or sources.wing != _wing(wing):
+    if sources.palace != _source_binding(palace) or sources.wing != _wing(wing):
         raise ValueError("source index is bound to a different palace/wing")
     source_key(reference)
     if reference in sources._resolved:
         return sources._resolved[reference]
-    collection = dream_palace.procedural_collection(palace)
+    store = store_for(palace)
     result = None
-    for data, _ in _verified_candidates(reference, sources, collection):
+    for data, _ in _verified_candidates(reference, sources, store):
         result = ResolvedEvidence(reference, reference.session_id, data["repository"],
                                   utc_datetime(data["observed_at"]))
         if reference.source_kind == "session_turn":
@@ -419,7 +345,7 @@ def captured_source_text(reference: dict, *, sources: SourceIndex) -> str:
     neither an unverified header nor record ordering supplies version authority.
     """
     from dream_procedural_validate import EvidenceUnavailable
-    collection = dream_palace.procedural_collection(sources.palace)
+    store = store_for(sources.palace)
     complete = {"source_kind", "source_id", "session_id", "source_hash", "quote"}
     if reference.get("source_kind") == "session_turn":
         complete |= {"turn_index", "field"}
@@ -432,7 +358,7 @@ def captured_source_text(reference: dict, *, sources: SourceIndex) -> str:
         matched = []
         for key in sources.locators:
             data = None
-            for candidate, _ in _verified_key(key, sources, collection):
+            for candidate, _ in _verified_key(key, sources, store):
                 data = candidate
             identity = data["identity"]
             if all(identity.get(k) == v for k, v in wanted.items()):
@@ -444,16 +370,16 @@ def captured_source_text(reference: dict, *, sources: SourceIndex) -> str:
         ref = EvidenceReference(**matched[0], quote=reference["quote"])
     resolve_captured(ref, palace=sources.palace, wing=sources.wing, sources=sources)
     if ref.source_kind == "drawer":
-        return dream_palace.load_source_drawer(sources.palace, ref.source_id)["text"]
+        return original_drawer(sources.palace, ref.source_id)["text"]
     # Re-read only this version rather than retaining full fields in the index.
-    return next(_verified_candidates(ref, sources, collection))[0]["captured_text"]
+    return next(_verified_candidates(ref, sources, store))[0]["captured_text"]
 
 
 def verify_source_records(sources: SourceIndex) -> None:
     """Verify all stored bodies without acquiring originals or retaining text."""
-    collection = dream_palace.procedural_collection(sources.palace)
+    store = store_for(sources.palace)
     for key in sources.locators:
-        for _ in _verified_key(key, sources, collection):
+        for _ in _verified_key(key, sources, store):
             pass
 
 
@@ -466,10 +392,10 @@ def captured_drawer_reference(source: dict, *, quote: str, session_id: str,
     """
     identities = {source["id"], *source.get("member_ids", [])}
     digest = content_hash(source["text"])
-    collection = dream_palace.procedural_collection(sources.palace)
+    store = store_for(sources.palace)
     matches = []
     for key in sources.locators:
-        for data, _ in _verified_key(key, sources, collection):
+        for data, _ in _verified_key(key, sources, store):
             identity = data["identity"]
             if identity["source_kind"] == "drawer" and identity["source_id"] in identities \
                     and identity["session_id"] == session_id and identity["source_hash"] == digest:
@@ -483,44 +409,37 @@ def captured_drawer_reference(source: dict, *, quote: str, session_id: str,
 
 def capture_source(source: OriginalSource, *, palace: str, wing: str,
                    captured_at: datetime, captured_by: str,
-                   writer: dream_palace.MempalaceWriter) -> CaptureResult:
-    """Storage-only capture of admitted provenance, with locked exact readback.
+                   writer=None) -> CaptureResult:
+    """Storage-only capture of admitted provenance, with exact hub readback.
 
     This is not public admission and does not derive authority from raw input.
     An orphan record remains protected, but only committed events protect its
     original drawer. There is no source GC or cross-drawer transaction.
     """
-    path, wing = os.path.realpath(os.path.expanduser(palace)), _wing(wing)
-    if os.path.realpath(writer.palace_path) != path:
-        raise ValueError("writer is bound to a different palace")
+    store, wing = store_for(palace, writer), _wing(wing)
     body, metadata = source_record_data(source, captured_at=captured_at, captured_by=captured_by)
     key = source_key(source.reference)
     expected = _substantive(source)
-    with dream_palace.palace_mutation_lock(path):
-        index = read_source_records(path, wing)
-        if key in index.locators:
-            ids = []
-            for data, locator in _verified_candidates(
-                    source.reference, index, dream_palace.procedural_collection(path)):
-                if {k: v for k, v in data.items() if k not in {"captured_at", "captured_by"}} != expected:
-                    raise ValueError("conflicting captured source provenance/body")
-                ids.extend(locator.member_ids)
-            return CaptureResult("already_exists", key, tuple(ids), index.warnings)
-        response = writer.add_drawer(wing, ROOM, body, added_by=AUTHOR, metadata=metadata)
-        if not isinstance(response, dict) or response.get("success") is False:
-            raise RuntimeError(f"source capture failed: {response}")
-        after = read_source_records(path, wing)
-        if key not in after.locators or any(
-                not set(locators) <= set(after.locators.get(prior_key, ()))
-                for prior_key, locators in index.locators.items()):
-            raise RuntimeError("source capture readback failed")
-        ids, exact = [], False
-        for data, locator in _verified_candidates(
-                source.reference, after, dream_palace.procedural_collection(path)):
+    index = read_source_records(store, wing)
+    if key in index.locators:
+        ids = []
+        for data, locator in _verified_candidates(source.reference, index, store):
             if {k: v for k, v in data.items() if k not in {"captured_at", "captured_by"}} != expected:
-                raise RuntimeError("source capture readback conflict")
+                raise ValueError("conflicting captured source provenance/body")
             ids.extend(locator.member_ids)
-            exact |= locator.digest == metadata["source_digest"]
-        if not exact:
-            raise RuntimeError("source capture exact record readback failed")
-        return CaptureResult("appended", key, tuple(ids), after.warnings)
+        return CaptureResult("already_exists", key, tuple(ids), index.warnings)
+    result = store.append(wing, ROOM, body, metadata)
+    after = read_source_records(store, wing)
+    if key not in after.locators or any(
+            not set(locators) <= set(after.locators.get(prior_key, ()))
+            for prior_key, locators in index.locators.items()):
+        raise RuntimeError("source capture readback failed")
+    ids, exact = [], False
+    for data, locator in _verified_candidates(source.reference, after, store):
+        if {k: v for k, v in data.items() if k not in {"captured_at", "captured_by"}} != expected:
+            raise RuntimeError("source capture readback conflict")
+        ids.extend(locator.member_ids)
+        exact |= locator.digest == metadata["source_digest"]
+    if not exact:
+        raise RuntimeError("source capture exact record readback failed")
+    return CaptureResult("appended" if result.created else "already_exists", key, tuple(ids), after.warnings)

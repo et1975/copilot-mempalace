@@ -67,12 +67,22 @@ def test_feedback_copy_is_draft_lineage_not_original_even_when_escaped():
                 assert is_procedural_echo(wrapper.format(value))
 
 
+def test_copied_dream_events_are_not_original_observations():
+    from dream_procedural_drafts import is_procedural_echo
+    from test_procedural_verdicts import proposal_data, verdict_data
+
+    for event in (proposal_data(), verdict_data()):
+        body = canonical_json(event)
+        for value in (body, canonical_json(body), canonical_json(event["payload"])):
+            assert is_procedural_echo(f"Copied:\n```json\n{value}\n```")
+
+
 class StatusTests(DraftFixture):
     def test_empty_health_needs_no_host_writer_or_embedder(self):
         before = deepcopy(self.collection.rows)
         with patch("dream_procedural_validate._session_repository", side_effect=AssertionError("host")), \
              patch.object(dream_palace, "MempalaceWriter", side_effect=AssertionError("writer")), \
-             patch("dream_procedural_palace.local_embedder", side_effect=AssertionError("embedder")):
+             patch("dream_procedural_store.HubStore.search", side_effect=AssertionError("ranking")):
             code, result, error = self.run_command("status")
         self.assertEqual(code, 0, error)
         self.assertEqual((result["schema_version"], result["readiness"]), (1, "no_rules"))
@@ -80,7 +90,7 @@ class StatusTests(DraftFixture):
         self.assertEqual(result["evidence_errors"], [])
         self.assertEqual(self.collection.rows, before)
 
-    def test_health_distinguishes_uncaptured_missing_drift_and_stale_conflicts(self):
+    def test_health_distinguishes_uncaptured_missing_drift_and_conflicts_from_age(self):
         from dream_procedural_palace import record_data
         body, metadata = record_data(self.proposal())
         self.collection.add("w", "procedural", body, "dream-procedure", metadata)
@@ -93,7 +103,8 @@ class StatusTests(DraftFixture):
         self.publish(self.proposal(), self.review())
         code, health, _ = self.run_command("status", at=NOW + timedelta(days=91))
         self.assertEqual(code, 0)
-        self.assertEqual(health["suppression_counts"]["stale_validation"], 1)
+        self.assertEqual(health["suppression_counts"], {})
+        self.assertEqual(health["rule_counts"]["eligible"], 1)
         body, metadata = record_data(self.review(3))
         self.collection.add("w", "procedural", body, "dream-procedure", metadata)
         self.assertEqual(self.run_command("status")[1]["suppression_counts"]["conflicted"], 1)
@@ -132,7 +143,7 @@ class StatusTests(DraftFixture):
         self.assertEqual((code, result["kind"]), (1, "storage_integrity"))
 
     def test_unavailable_storage_never_returns_empty_health(self):
-        with patch.object(dream_palace, "procedural_collection", side_effect=sqlite3.DatabaseError("unavailable")):
+        with patch("dream_hub.hub_call", side_effect=OSError("unavailable")):
             code, result, _ = self.run_command("status")
         self.assertEqual((code, result["kind"]), (1, "storage_integrity"))
         self.assertNotIn("readiness", result)
@@ -352,7 +363,7 @@ class DraftTests(DraftFixture):
         self.assertIn("ambiguous_original_task_turn", result["missing_requirements"])
 
     def test_explicit_store_draft_still_refuses_unavailable_palace(self):
-        with patch.object(dream_palace, "procedural_collection", side_effect=RuntimeError("unavailable")):
+        with patch("dream_hub.hub_call", side_effect=RuntimeError("unavailable")):
             code, result, _ = self.draft()
         self.assertEqual((code, result["kind"]), (1, "storage_integrity"))
         self.assertFalse(Path(self.tmp.name, "draft.json").exists())
@@ -417,8 +428,10 @@ class DraftTests(DraftFixture):
 
 
 class InstalledDraftTests(DraftFixture):
-    def test_real_cli_and_unmodified_hook_consumer_preserve_palace_and_scores(self):
+    def test_real_hook_files_only_review_metadata_and_preserves_scores(self):
+        from dream_metadata import split_dream_metadata
         from dream_procedural_palace import append_event, read_events
+        from dream_procedural_store import store_for
         from test_dream_procedural_palace import installed_palace
         self.storage_patch.stop()
         now = datetime.now(timezone.utc) - timedelta(seconds=1)
@@ -457,10 +470,14 @@ class InstalledDraftTests(DraftFixture):
                 for event in events:
                     append_event(self.path, "w", event, writer=writer,
                                  session_store=self.store, clock=lambda: now)
-            col = server._get_collection()
-            before_sql = tuple(col._handle.conn.iterdump())
-            before_files = {p.name: p.read_bytes() for p in Path(self.path).iterdir()
-                            if p.is_file() and not p.name.endswith("-shm")}
+            def snapshot():
+                # An HTTP mutation can replace the server's collection handle.
+                sql = tuple(server._get_collection()._handle.conn.iterdump())
+                files = {p.name: p.read_bytes() for p in Path(self.path).iterdir()
+                         if p.is_file() and not p.name.endswith("-shm")}
+                return sql, files
+
+            before_guidance = snapshot()
             task = self.refs[0]["quote"]
             def adapter(mode):
                 payload = {"sessionId": self.refs[0]["session_id"], "cwd": str(repo),
@@ -488,25 +505,42 @@ class InstalledDraftTests(DraftFixture):
             self.assertEqual(packet["rules"][0]["rule_id"], events[0].rule_id)
             self.assertLessEqual(len(raw), 8192)
             self.assertLessEqual(len(raw.decode("utf-8")), 6000)
-            adapter("stop")
-            drafts = list(state.glob("**/draft-*.json"))
-            self.assertEqual(len(drafts), 1)
-            draft = json.loads(drafts[0].read_text())
+            self.assertEqual(snapshot(), before_guidance)
+            store = store_for(self.path)
+            before = {room: store.list_room("w", room)
+                      for room in ("diary", "procedural", "procedural-sources", "procedural-receipts")}
+            result = adapter("stop")
+            row, = store.list_room("w", "procedural-drafts")
+            self.assertIn(row.id, result.stderr)
+            self.assertEqual({room: store.list_room("w", room) for room in before}, before)
+            self.assertFalse(list(state.glob("**/draft-*.json")))
+            self.assertNotIn(task, row.body)
+            draft = json.loads(split_dream_metadata(row.as_drawer())[0])
             self.assertEqual(draft["status"], "requires_review")
-            self.assertEqual(draft["delivered_rule_ids"], [events[0].rule_id])
-            self.assertEqual(draft["independent_sessions"], 1)
-            # Actual publishing commands must reject the non-event draft.
-            rejected = subprocess.run([sys.executable, str(procedure), "outcome",
-                "--palace", self.path, "--wing", "w", "--input", str(drafts[0]), "--dry-run"],
+            self.assertEqual(draft["rule_ids"], [events[0].rule_id])
+            self.assertNotIn("independent_sessions", draft)
+            after_filing = snapshot()
+            draft_path = Path(self.tmp.name, "pointer.json")
+            draft_path.write_text(canonical_json(draft))
+            receipt, = state.glob("**/receipt-*.json")
+            export_path = Path(self.tmp.name, "private.json")
+            exported = subprocess.run([sys.executable, str(procedure), "draft",
+                "--palace", self.path, "--wing", "w", "--repository", "owner/repo",
+                "--input", str(receipt), "--session-store", self.store, "--out", str(export_path)],
                 text=True, capture_output=True, timeout=90)
-            self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+            self.assertEqual(exported.returncode, 0, exported.stderr)
+            self.assertEqual(json.loads(export_path.read_text())["independent_sessions"], 1)
+            for path in (draft_path, export_path):
+                rejected = subprocess.run([sys.executable, str(procedure), "outcome",
+                    "--palace", self.path, "--wing", "w", "--input", str(path), "--dry-run"],
+                    text=True, capture_output=True, timeout=90)
+                self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
             Path(self.store).unlink()
             health = subprocess.run([sys.executable, str(procedure), "status",
                 "--palace", self.path, "--wing", "w", "--repository", "owner/repo"],
                 text=True, capture_output=True, timeout=90)
             self.assertEqual(health.returncode, 0, health.stdout + health.stderr)
             self.assertEqual(json.loads(health.stdout)["readiness"], "ready")
-            self.assertEqual(set(read_events(self.path, "w")), set(events))
-            self.assertEqual(tuple(col._handle.conn.iterdump()), before_sql)
-            self.assertEqual({p.name: p.read_bytes() for p in Path(self.path).iterdir()
-                              if p.is_file() and not p.name.endswith("-shm")}, before_files)
+            self.assertCountEqual([event_to_data(e) for e in read_events(self.path, "w")],
+                                  [event_to_data(e) for e in events])
+            self.assertEqual(snapshot(), after_filing)

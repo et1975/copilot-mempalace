@@ -1,7 +1,6 @@
 """Receipts are immutable historical lineage, never eligibility or credit."""
 import importlib
 from copy import deepcopy
-from contextlib import contextmanager
 from datetime import timedelta
 from uuid import UUID
 
@@ -120,10 +119,30 @@ def test_receipts_cannot_relabel_foreign_scope_or_add_transfer_authority():
             core().validate_receipt(resign(application), NOW, parent=delivery)
 
 
+def test_archived_alias_preserves_signed_history_not_current_consent(store):
+    from delivery_fixtures import digest
+
+    path, collection = store
+    delivery, application, permission = receipts()
+    packet = delivery["payload"]["packet"]
+    packet["context"]["wing"] = permission["wing"] = "old-wing"
+    delivery["context_digest"] = application["context_digest"] = packet["context_digest"] = digest(packet["context"])
+    delivery, application = resign(delivery), resign(application)
+    for record in (delivery, application):
+        body, meta = core().record_data(record, "old-wing")
+        collection.add("old-wing", core().ROOM, body, core().AUTHOR, meta)
+    assert core().read_receipts(path, "old_wing", now=NOW) == {
+        delivery["receipt_id"]: delivery, application["receipt_id"]: application}
+    with pytest.raises(ValueError, match="wing mismatch"):
+        core().receipt_preflight(delivery, {}, "old_wing", permission, NOW)
+    with pytest.raises(ValueError, match="wing mismatch"):
+        core().validate_receipt(delivery, NOW, wing="foreign", archived=True)
+
+
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     collection = DrawerCollection()
-    monkeypatch.setattr(dream_palace, "procedural_collection", lambda path: collection)
+    monkeypatch.setattr("dream_hub.hub_call", sanctioned_writer(str(tmp_path), collection).dispatch)
     return str(tmp_path), collection
 
 
@@ -132,6 +151,52 @@ def append(path, collection, record, permission, **kwargs):
     return core().append_receipt(path, "w", record, permissions=lambda: permission,
         writer_factory=lambda: sanctioned_writer(path, collection, native=native, chunk_size=chunk_size),
         clock=lambda: NOW, **kwargs)
+
+
+@pytest.mark.parametrize("version", [1, 3])
+def test_only_known_archived_policy_replays_without_live_use_or_publication(store, version, tmp_path):
+    from delivery_fixtures import digest
+    from dream_procedural_delivery import validate_packet
+
+    path, collection = store
+    delivery, application, permission = receipts()
+    packet = delivery["payload"]["packet"]
+    packet["guidance"]["policy_version"] = f"procedural-v{version}"
+    if version == 1:
+        del packet["guidance"]["low_confidence_omitted_count"]
+        del packet["guidance"]["rules"][0]["confidence"]
+    packet["guidance_digest"] = digest(packet["guidance"])
+    delivery = resign(delivery)
+    artifact = tmp_path / "delivery.json"
+    artifact.write_text(canonical_json(delivery))
+    args = ("receipt", "--input", str(artifact), "--dry-run")
+    code, report, _ = cli(path, *args)
+    assert code != 0 and "unsupported procedural policy" in report["error"]
+    with pytest.raises(ValueError, match="unsupported procedural policy"):
+        validate_packet(packet, NOW)
+    with pytest.raises(ValueError, match="unsupported procedural policy"):
+        append(path, collection, delivery, permission)
+    assert not collection.rows
+
+    for record in (delivery, application):
+        body, meta = core().record_data(record, "w")
+        collection.add("w", core().ROOM, body, core().AUTHOR, meta)
+    if version != 1:
+        with pytest.raises(ValueError, match="unsupported procedural policy"):
+            core().read_receipts(path, "w", now=NOW)
+        return
+    before = deepcopy(collection.rows)
+    assert core().read_receipts(path, "w", now=NOW) == {
+        delivery["receipt_id"]: delivery, application["receipt_id"]: application}
+    assert append(path, collection, delivery, None)["status"] == "already_exists"
+    for record in (delivery, application):
+        artifact.write_text(canonical_json(record))
+        code, report, _ = cli(path, *args)
+        assert (code, report["status"]) == (0, "already_exists")
+    artifact.write_text(canonical_json(resign(dict(delivery, receipt_permission_ref="different"))))
+    code, report, _ = cli(path, *args)
+    assert code != 0 and "receipt ID conflict" in report["error"]
+    assert collection.rows == before
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -169,43 +234,26 @@ def test_fresh_append_refuses_revoked_missing_stale_or_foreign_permission(store,
     assert not collection.rows
 
 
-def test_new_append_checks_permission_after_second_race_lookup_under_both_locks(store, monkeypatch):
+def test_new_append_checks_permission_after_second_race_lookup_before_add(store, monkeypatch):
     path, collection = store
     delivery, _, permission = receipts()
-    active = []
-    acquired = []
     writer = sanctioned_writer(path, collection)
-    @contextmanager
-    def mutation(*args):
-        active.append("writer")
-        acquired.append("writer")
-        try:
-            yield
-        finally:
-            active.pop()
-    writer.mutation = mutation
-    palace_lock = dream_palace.palace_mutation_lock
-    @contextmanager
-    def ordered_lock(*args, **kwargs):
-        assert "writer" in active
-        acquired.append("palace")
-        with palace_lock(*args, **kwargs):
-            yield
-    monkeypatch.setattr(dream_palace, "palace_mutation_lock", ordered_lock)
+    monkeypatch.setattr(dream_palace, "palace_mutation_lock", lambda *_: pytest.fail("local lock"))
+    order = []
+    real_read = core()._read_receipts
+    def read(*args, **kwargs):
+        order.append("read")
+        return real_read(*args, **kwargs)
+    monkeypatch.setattr(core(), "_read_receipts", read)
     def witness():
-        assert "writer" in active
-        import fcntl
-        import os
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        finally:
-            os.close(fd)
+        assert order == ["read", "read"]
+        assert not collection.rows
+        order.append("permission")
         return permission
     assert core().append_receipt(path, "w", delivery, permissions=witness,
         writer_factory=lambda: writer, clock=lambda: NOW)["status"] == "appended"
-    assert acquired[:2] == ["writer", "palace"]
+    assert order == ["read", "read", "permission", "read"]
+    assert len(core().read_receipts(path, "w", now=NOW)) == 1
 
 
 def test_lost_acknowledgment_is_unknown_and_identical_retry_has_no_new_effect(store):
@@ -307,7 +355,7 @@ def test_conflicting_durable_readback_is_unknown_then_retry_is_readonly_conflict
         body, metadata = core().record_data(different, "w")
         return collection.add("w", core().ROOM, body, core().AUTHOR, metadata)
     writer.add_drawer = conflicting
-    with pytest.raises(core().ReceiptOutcomeUnknown, match="readback mismatch"):
+    with pytest.raises(core().ReceiptOutcomeUnknown, match="readback missing or changed"):
         core().append_receipt(path, "w", delivery, permissions=lambda: permission,
                              writer_factory=lambda: writer, clock=lambda: NOW)
     assert len(collection.rows) == 1
@@ -324,16 +372,13 @@ def test_normal_chunk_page_splits_assemble_across_discovery_and_body_pages(store
     delivery, application, permission = receipts()
     append(path, collection, delivery, permission, chunk_size=5)
     append(path, collection, application, permission, chunk_size=5)
-    calls = []
-    original = collection.get
-    def observed(**kwargs):
-        calls.append(kwargs)
-        return original(**kwargs)
-    monkeypatch.setattr(collection, "get", observed)
+    hub = sanctioned_writer(path, collection)
+    monkeypatch.setattr("dream_hub.hub_call", hub.dispatch)
     assert core().read_receipts(path, "w", now=NOW) == {
         delivery["receipt_id"]: delivery, application["receipt_id"]: application}
-    assert any(call.get("offset", 0) >= 256 for call in calls)
-    assert any(len(call.get("ids", [])) == 256 for call in calls)
+    body_reads = [args["drawer_ids"] for tool, args in hub.calls if tool == "mempalace_get_drawers"]
+    assert max(map(len, body_reads)) == 500
+    assert set(collection.rows) <= {key for batch in body_reads for key in batch}
 
 
 def test_missing_chunks_corruption_and_overflow_are_not_empty_history(store):
@@ -599,19 +644,15 @@ def test_actual_5000_limit_pages_strictly_and_errors_on_5001_without_body_reads(
     collection.rows = {f"physical-{i:04}": dict(id=f"physical-{i:04}", text="unneeded",
         metadata={"wing": "w", "room": "procedural-receipts", "added_by": "dream-procedure-receipt"})
         for i in range(5000)}
-    calls = []
-    real = collection.get
-    def page(**kwargs):
-        calls.append(kwargs)
-        assert kwargs["include"] == ["metadatas"] and kwargs["limit"] == 256
-        return real(**kwargs)
-    monkeypatch.setattr(collection, "get", page)
-    assert len(core()._groups(collection, "w")) == 5000
-    assert [c["offset"] for c in calls] == list(range(0, 5120, 256)) + [5000]
+    hub = sanctioned_writer(path, collection)
+    monkeypatch.setattr("dream_hub.hub_call", hub.dispatch)
+    assert len(core()._groups(hub, "w")) == 5000
+    assert [args["offset"] for _, args in hub.calls] == list(range(0, 5000, 100))
     collection.rows["overflow"] = dict(id="overflow", text="unneeded",
         metadata={"wing": "w", "room": "procedural-receipts", "added_by": "dream-procedure-receipt"})
     with pytest.raises(ValueError, match="limit"):
         core().read_receipts(path, "w", now=NOW)
+    assert all(tool == "mempalace_list_drawers" for tool, _ in hub.calls)
 
 
 @pytest.mark.parametrize("failure", ["duplicate", "outside", "missing_metadata", "oversized"])

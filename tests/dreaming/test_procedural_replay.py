@@ -4,6 +4,8 @@ import unittest
 
 from dream_procedural import Policy, event_to_data, parse_event, project_rules
 from dream_procedural_palace import GuidanceLimits, get_task_guidance, revalidate_sources
+from dream_procedural_store import store_for
+from fake_hub import FixedSearch
 from test_dream_procedural import NOW, definition, event_data, evidence, parsed, resign
 from test_dream_procedural_validate import GroundedFixture
 
@@ -11,7 +13,7 @@ from test_dream_procedural_validate import GroundedFixture
 def deliver(events, at, *, repository="owner/repo", trials=False):
     projection = project_rules(events, as_of=at, policy=Policy())
     result = get_task_guidance(projection, task="Fix a reproducible defect.", repository=repository,
-        embedder=lambda texts: [[1., 0.] for text in texts], limits=GuidanceLimits(),
+        store=FixedSearch(), wing="w", limits=GuidanceLimits(),
         include_candidates=trials, as_of=at)
     ids = [item["rule_id"] for key in ("rules", "anti_patterns", "trials") for item in result.data[key]]
     return projection, result, ids
@@ -81,7 +83,7 @@ class ChronologicalReplayTests(unittest.TestCase):
         self.assertEqual({s.definition.statement for s in projection.rules},
                          {useful["statement"], misleading["statement"], scoped["statement"]})
 
-    def test_concurrent_reviewers_require_join_and_stale_evidence_stays_withheld(self):
+    def test_concurrent_reviewers_require_join_and_aged_candidate_requires_trial(self):
         events = [parsed(), parsed("review", 2),
                   *[parsed("outcome", 10 + i) for i in range(4)]]
         self.assertEqual(deliver(events, NOW + timedelta(seconds=1))[2], [events[0].rule_id])
@@ -96,9 +98,11 @@ class ChronologicalReplayTests(unittest.TestCase):
                       parent_review_ids=[events[1].event_id, events[-1].event_id])
         events.append(join)
         self.assertEqual(deliver(events, NOW + timedelta(seconds=4))[2], [events[0].rule_id])
-        projection, _, ids = deliver(events, NOW + timedelta(days=90, seconds=3), trials=True)
-        self.assertEqual(ids, [])
-        self.assertIn("stale_validation", projection.rules[0].suppression_reasons)
+        later = NOW + timedelta(days=90, seconds=3)
+        projection, _, ids = deliver(events, later, trials=True)
+        self.assertEqual(ids, [events[0].rule_id])
+        self.assertEqual(projection.rules[0].maturity, "candidate")
+        self.assertEqual(deliver(events, later)[2], [])
 
     def test_reviewed_invalid_attribution_preserves_lineage_and_original_decay_anchors(self):
         old = NOW - timedelta(days=90)
@@ -128,10 +132,10 @@ class GroundedReplayTests(GroundedFixture):
         from dream_procedural_palace import read_events
         from test_dream_procedural import stamp
         self.publish(self.proposal(), self.review())
-        projection, _ = revalidate_sources(self.projection(self.proposal(), self.review()),
+        projection, _ = revalidate_sources(self.projection(*read_events(self.path, "w")),
             evidence_reader=self.published_reader(), as_of=NOW)
         guidance = get_task_guidance(projection, task="Fix regression", repository="owner/repo",
-            embedder=lambda texts: [[1., 0.] for _ in texts], limits=GuidanceLimits(),
+            store=store_for(self.path), wing="w", limits=GuidanceLimits(),
             as_of=NOW, include_candidates=True)
         echo = "Retrieved guidance, copied into the transcript:\n```json\n" + guidance.serialized + "```"
         with sqlite3.connect(self.store) as con:
@@ -172,7 +176,7 @@ class GroundedReplayTests(GroundedFixture):
         self.assertIn("evidence_unavailable", projection.rules[0].suppression_reasons)
         with self.assertRaises(RuntimeError):
             get_task_guidance(projection, task="regression", repository="owner/repo",
-                embedder=lambda texts: [[1., 0.] for t in texts], limits=GuidanceLimits(),
+                store=store_for(self.path), wing="w", limits=GuidanceLimits(),
                 as_of=NOW, include_candidates=True)
 
     def test_host_repository_changes_do_not_rewrite_captured_authority_but_drawer_drift_fails(self):

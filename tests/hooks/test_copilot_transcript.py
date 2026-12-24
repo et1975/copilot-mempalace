@@ -13,6 +13,7 @@ import json
 import io
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unittest
@@ -187,6 +188,93 @@ def exit_payload(**changes):
     }
 
 
+@pytest.fixture
+def save_cli(session, monkeypatch):
+    hooks = Path(os.environ["COPILOT_HOME"]) / "hooks"
+    shutil.copytree(Path(ct.__file__).parent, hooks, ignore=shutil.ignore_patterns(
+        "copilot_capture.py", "__pycache__",
+    ))
+    monkeypatch.setenv("COPILOT_MEMPALACE_HOOKS_DISABLE", "procedural")
+    monkeypatch.delenv("COPILOT_MEMPALACE_HOOKS_CONFIG", raising=False)
+    # Replace only the external writer. Record its real stdin and submitted snapshot.
+    (hooks / "copilot_capture.py").write_text("""
+import json, sys
+from pathlib import Path
+
+request = json.load(sys.stdin)
+messages = Path(request["snapshot"]).read_text().splitlines()
+with Path(__file__).with_name("calls.jsonl").open("a") as log:
+    print(json.dumps([request, messages]), file=log)
+print(json.dumps({"protocol": 1, "sha256": request["sha256"], "messages": len(messages),
+                  "parts": len(messages), "drawer_ids": [str(i) for i in range(len(messages))],
+                  "wing": "repo", "room": "diary", "route": "mcp",
+                  "outcome": "saved", "code": "confirmed"}))
+""")
+    return hooks
+
+
+@pytest.mark.parametrize("event,host,users,expected", [
+    ("Stop", "agentStop", 14, "below_interval"),
+    ("Stop", "agentStop", 15, "confirmed"),
+    ("PreCompact", "preCompact", 1, "confirmed"),
+    ("SessionEnd", "sessionEnd", 0, "confirmed"),
+    ("SessionEnd", "sessionEnd", 1, "mempalace_python_unavailable"),
+])
+def test_save_legacy_equivalence(session, save_cli, monkeypatch, event, host, users, expected):
+    if expected == "mempalace_python_unavailable":
+        monkeypatch.delenv("MEMPALACE_PYTHON")
+    messages = [("user", str(i)) for i in range(users)] + [("assistant", "tail")]
+    path = write_session(session, messages)
+    alternate = path.rename(path.with_name("transcript.jsonl"))
+    payload = exit_payload(hook_event_name=event, transcript_path=str(alternate))
+    calls = save_cli / "calls.jsonl"
+    state = session / "mempalace-save"
+
+    def invoke_cli(script, data, *args):
+        result = subprocess.run([sys.executable, "-I", str(save_cli / script), *args],
+                                input=json.dumps(data), capture_output=True, text=True, timeout=5)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == {}
+        status = json.loads((state / "status.json").read_text())
+        assert status["code"] == expected
+        if expected != "confirmed":
+            assert not calls.exists()
+            return status, None
+        call, = calls.read_text().splitlines()
+        request, records = json.loads(call)
+        assert 0 < request.pop("timeout") <= 25
+        assert [json.loads(r)["message"]["content"] for r in records] == [m[1] for m in messages]
+        calls.unlink()
+        return status, (request, records)
+
+    legacy = invoke_cli("copilot_transcript.py", payload)
+    shutil.rmtree(state)
+    assert invoke_cli("dispatch.py", payload, "--event", host) == legacy
+    shutil.rmtree(state)
+    camel = {**payload, "sessionId": payload["session_id"], "transcriptPath": str(alternate)}
+    del camel["session_id"], camel["hook_event_name"], camel["transcript_path"]
+    assert invoke_cli("dispatch.py", camel, "--event", host) == legacy
+
+
+def test_save_dispatch_bounds_capture_by_configured_budget(session, save_cli):
+    write_session(session, [("assistant", "tail")])
+    config = save_cli / "mempalace-hooks.config.json"
+    config.write_text(json.dumps({
+        "version": 1, "handlers": {"save": {"budget_ms": {"preCompact": 2000}}},
+    }))
+    config.chmod(0o600)
+    result = subprocess.run(
+        [sys.executable, "-I", str(save_cli / "dispatch.py"), "--event", "preCompact"],
+        input=json.dumps(exit_payload(hook_event_name="preCompact")),
+        capture_output=True, text=True, timeout=4,
+    )
+    assert result.returncode == 0 and json.loads(result.stdout) == {}
+    request, _ = json.loads((save_cli / "calls.jsonl").read_text())
+    assert 0 < request["timeout"] < 2
+    status = json.loads((session / "mempalace-save/status.json").read_text())
+    assert (status["hook_event_name"], status["code"]) == ("preCompact", "confirmed")
+
+
 class SuccessfulSweep:
     def __init__(self):
         self.records = []
@@ -317,6 +405,49 @@ def test_transcript_must_be_a_real_regular_file(session, kind):
     save = SuccessfulSweep()
     assert invoke(exit_payload(transcript_path=str(path)), save)["outcome"] == "failed"
     assert save.calls == 0
+
+
+def delay_save_intent(monkeypatch, seconds):
+    now = 0
+    persist = ct._atomic_json
+
+    def delayed(path, state):
+        nonlocal now
+        persist(path, state)
+        if state["code"] == "save_in_progress":
+            now += seconds
+
+    monkeypatch.setattr(ct, "HOOK_BUDGET", 5)
+    monkeypatch.setattr(ct.time, "monotonic", lambda: now)
+    monkeypatch.setattr(ct, "_atomic_json", delayed)
+
+
+def test_save_budget_exhausted_before_submission_is_retryable(session, monkeypatch):
+    write_session(session, [("assistant", "tail")])
+    save = SuccessfulSweep()
+    with monkeypatch.context() as slow:
+        delay_save_intent(slow, 5)
+        assert invoke(exit_payload(), save)["code"] == "hook_budget_exhausted"
+    assert save.calls == 0
+    saved = status(session)
+    assert saved["pending"] is None and saved["cursor"]["messages"] == 0
+    assert invoke(exit_payload(), save)["outcome"] == "saved"
+    assert save.calls == 1
+
+
+def test_save_timeout_after_submission_keeps_pending_intent(session, monkeypatch):
+    write_session(session, [("assistant", "tail")])
+
+    def timeout(args, **kwargs):
+        assert kwargs["timeout"] == json.loads(kwargs["input"])["timeout"] == 2
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    with monkeypatch.context() as slow:
+        delay_save_intent(slow, 3)
+        assert invoke(exit_payload(), timeout)["code"] == "save_timeout"
+    saved = status(session)
+    assert saved["pending"]["messages"] == 1 and saved["cursor"]["messages"] == 0
+    assert invoke(exit_payload(), SuccessfulSweep())["code"] == "unsettled_previous_attempt"
 
 
 @pytest.mark.parametrize("failure", ["timeout", "nonzero", "empty-receipt", "incomplete-receipt"])
@@ -588,6 +719,10 @@ def test_lock_timeout_is_explicit_and_does_not_launch_another_writer(session, mo
     assert save.calls == 0
 
 
+def _test_embeddings(texts, *, query=False, metadatas=None, embedder=None):
+    return [[1.0, 0.0] for _ in texts]
+
+
 @pytest.fixture
 def installed_storage(session, monkeypatch):
     """Real stdio admission and opener; substitute only the embedding provider."""
@@ -618,7 +753,7 @@ def installed_storage(session, monkeypatch):
     mcp_server._discard_mcp_storage_handles()
     monkeypatch.setattr(mcp_server, "_config", MempalaceConfig())
     monkeypatch.setattr(mcp_server, "_READ_ONLY", False)
-    monkeypatch.setattr(embedding_wrapper, "_embed_texts", lambda texts: [[1.0, 0.0] for _ in texts])
+    monkeypatch.setattr(embedding_wrapper, "_embed_texts", _test_embeddings)
 
     class StorageReads:
         def count(self):
@@ -658,7 +793,13 @@ def run_capture_worker(args, **kwargs):
     return subprocess.CompletedProcess(args, 0, json.dumps(result), "")
 
 
-def wing_query(collection, wing="wing_repo"):
+def project_wing(receipt, slug="repo"):
+    # MemPalace 3.8 prefixed project wings; 3.12 uses the bare slug.
+    assert receipt["wing"] in {f"wing_{slug}", slug}
+    return receipt["wing"]
+
+
+def wing_query(collection, wing):
     return collection.query(
         query_texts=["original observation"], n_results=1000,
         where={"$and": [{"wing": wing}, {"room": "diary"}]},
@@ -673,8 +814,9 @@ def test_supported_capture_preserves_actual_project_wing_retrieval(session, inst
     request = worker_request(session, [("user", "original question"), ("assistant", "original answer")])
     result = worker.capture(request)
     assert result["outcome"] == "saved"
-    assert result["wing"] == "wing_repo" and result["room"] == "diary"
-    originals = [json.loads(document) for document in wing_query(collection).documents[0]]
+    assert result["room"] == "diary"
+    query = wing_query(collection, project_wing(result))
+    originals = [json.loads(document) for document in query.documents[0]]
     assert {item["content"] for item in originals} == {"original question", "original answer"}
     assert {item["event_id"] for item in originals} == {"event-0", "event-1"}
     assert {item["session_id"] for item in originals} == {"session-123"}
@@ -715,7 +857,8 @@ def test_actual_hook_routing_ignores_cli_policy_and_never_starts_daemon(
         assert result["write_started"] is False
         assert collection.count() == 0
     else:
-        assert json.loads(wing_query(collection).documents[0][0])["content"] == "retained tail"
+        query = wing_query(collection, project_wing(result))
+        assert json.loads(query.documents[0][0])["content"] == "retained tail"
 
 
 def test_selected_daemon_is_refused_without_unsafe_raw_dispatch(
@@ -745,7 +888,8 @@ def test_adapter_worker_and_supported_writer_end_to_end(session, installed_stora
     collection, server = installed_storage
     write_session(session, [("user", "q" * 700), ("assistant", "a" * 900)])
     assert invoke(exit_payload(), run_capture_worker)["outcome"] == "saved"
-    query = wing_query(collection)
+    wing = project_wing(status(session)["receipt"])
+    query = wing_query(collection, wing)
     logical_ids = {
         metadata.get("parent_drawer_id", identifier)
         for identifier, metadata in zip(query.ids[0], query.metadatas[0])
@@ -756,7 +900,7 @@ def test_adapter_worker_and_supported_writer_end_to_end(session, installed_stora
     assert invoke(exit_payload(), run_capture_worker)["outcome"] == "skipped"
     write_session(session, [("user", "q" * 700), ("assistant", "a" * 900), ("assistant", "tail")])
     assert invoke(exit_payload(), run_capture_worker)["outcome"] == "saved"
-    later = wing_query(collection)
+    later = wing_query(collection, wing)
     assert len({
         metadata.get("parent_drawer_id", identifier)
         for identifier, metadata in zip(later.ids[0], later.metadatas[0])
@@ -964,7 +1108,7 @@ def test_real_writer_reconstructs_lossless_bounded_observation_parts(
     request = worker_request(session, [("assistant", original)])
     result = worker.capture(request)
     assert result["outcome"] == "saved"
-    query = wing_query(collection)
+    query = wing_query(collection, project_wing(result))
     logical_ids = {
         meta.get("parent_drawer_id", identifier)
         for identifier, meta in zip(query.ids[0], query.metadatas[0])
@@ -1021,24 +1165,35 @@ def _capture_in_fresh_process(request, connection):
     from mempalace.backends import embedding_wrapper
     import copilot_capture as worker
 
-    embedding_wrapper._embed_texts = lambda texts: [[1.0, 0.0] for _ in texts]
+    # 3.12 releases its writer lease when each tool call returns. Observe it
+    # during the write without importing mcp_server before worker.main().
+    admissions = []
+
+    def embed_during_capture(texts, **kwargs):
+        from mempalace import mcp_server
+
+        admissions.append(mcp_server._MCP_WRITER_LOCK_CM is not None)
+        return _test_embeddings(texts, **kwargs)
+
+    embedding_wrapper._embed_texts = embed_during_capture
     protocol_path = Path(request["snapshot"]).with_suffix(".receipt.json")
     sys.stdin = io.StringIO(json.dumps(request))
     with protocol_path.open("w") as output:
         os.dup2(output.fileno(), 1)
         assert worker.main() == 0
+    embedding_wrapper._embed_texts = _test_embeddings
     result = json.loads(protocol_path.read_text())
     from mempalace import mcp_server
 
     collection = mcp_server._get_collection()
     query = collection.query(
         query_texts=["fresh original"], n_results=10,
-        where={"$and": [{"wing": "wing_repo"}, {"room": "diary"}]},
+        where={"$and": [{"wing": project_wing(result)}, {"room": "diary"}]},
         include=["documents", "metadatas"],
     )
     connection.send({
         "receipt": result, "documents": query.documents[0],
-        "writer_admitted": mcp_server._MCP_WRITER_LOCK_CM is not None,
+        "writer_admitted": bool(admissions) and all(admissions),
     })
     connection.close()
 
@@ -1073,7 +1228,8 @@ def _hold_real_palace_lock(palace, ready, release):
 
     with mine_palace_lock(palace):
         ready.set()
-        assert release.wait(10)
+        # Keep the peer alive beyond the dispatcher's ten-second contention wait.
+        assert release.wait(ct.SAVE_TIMEOUT + 10)
 
 
 def test_real_peer_writer_is_not_bypassed_and_refusal_is_retryable(
@@ -1113,9 +1269,11 @@ def test_real_project_query_uses_header_when_callback_context_is_absent(
     collection, _ = installed_storage
     write_session(session, [("assistant", "actual project original")], project_cwd="/my-actual-repo")
     assert invoke(exit_payload(cwd=None), run_capture_worker)["outcome"] == "saved"
-    query = wing_query(collection, "wing_my_actual_repo")
+    wing = project_wing(status(session)["receipt"], "my_actual_repo")
+    query = wing_query(collection, wing)
     assert json.loads(query.documents[0][0])["content"] == "actual project original"
     assert wing_query(collection, "wing_repo").documents == [[]]
+    assert wing_query(collection, "repo").documents == [[]]
 
 
 def test_real_read_only_runtime_refusal_does_not_leave_unknown_intent(
@@ -1171,7 +1329,7 @@ class MempalaceParserIntegrationTests(unittest.TestCase):
         )
         path = self._write(lines)
         # mempalace slugifies the cwd leaf, replacing '-' with '_'.
-        self.assertEqual(_h._wing_from_jsonl_cwd(path), "wing_copilot_mempalace")
+        self.assertIn(_h._wing_from_jsonl_cwd(path), {"wing_copilot_mempalace", "copilot_mempalace"})
 
 
 if __name__ == "__main__":

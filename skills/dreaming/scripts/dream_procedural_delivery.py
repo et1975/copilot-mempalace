@@ -1,7 +1,8 @@
-"""Read-only task-bound procedural delivery and cooperative current-use checks.
+"""Task-bound procedural delivery and cooperative current-use checks.
 
 Witnesses are caller observations, not authenticated host facts or durable grants.
 This module neither captures sources nor enrolls rules nor publishes receipts.
+Hub search may update server-side salience.
 """
 from __future__ import annotations
 
@@ -17,9 +18,10 @@ from dream_metadata import canonical_json, content_hash, strict_json
 from dream_procedural import Policy, project_rules, repository_key, utc_datetime
 from dream_procedural_guidance import validate_guidance
 from dream_procedural_palace import (
-    GuidanceLimits, _wing, embed_texts, get_task_guidance, nonmutating_read,
+    GuidanceLimits, _wing, get_task_guidance,
     read_events, revalidate_sources,
 )
+from dream_procedural_store import HUB_QUERY_CHARS, store_for
 
 MAX_CONTEXT_BYTES = 20 * 1024
 MAX_CURRENT_BYTES = 21 * 1024
@@ -146,12 +148,12 @@ def consent(context, witness, now, *, receipt=False):
         _require(witness["trials"] == "allow", "trial not authorized")
 
 
-def _guidance(data, context, now):
+def _guidance(data, context, now, *, archived=False):
     return validate_guidance((canonical_json(data) + "\n").encode("utf-8"),
-                             context["repository"], mode=context["mode"], as_of=now)
+                             context["repository"], mode=context["mode"], as_of=now, archived=archived)
 
 
-def validate_packet(packet, now):
+def validate_packet(packet, now, *, archived=False):
     _object(packet, PACKET_FIELDS, "packet")
     _require(type(packet["schema_version"]) is int and packet["schema_version"] == 1,
              "invalid packet schema_version")
@@ -159,7 +161,7 @@ def validate_packet(packet, now):
              "invalid delivery packet kind/status")
     _uuid(packet["request_id"], "request_id")
     context = validate_context(packet["context"])
-    _guidance(packet["guidance"], context, now)
+    _guidance(packet["guidance"], context, now, archived=archived)
     for key in ("context", "guidance"):
         _require(packet[key + "_digest"] == hash_data(packet[key]), "packet digest mismatch")
     _bounded(packet, MAX_PACKET_BYTES, "packet", newline=True)
@@ -279,20 +281,20 @@ def preflight_use(packet, current, witness, selected, refresh, now, *,
 
 def refresh_guidance(palace, context, now):
     """Fresh projection and source index per invocation, including unchanged tasks."""
-    import dream_palace
     from dream_procedural_validate import EvidenceReader
     validate_context(context)
-    with nonmutating_read(palace):
-        projection = project_rules(read_events(palace, context["wing"]), as_of=now, policy=Policy())
-        if projection.errors:
-            raise RuntimeError("procedural projection integrity failed")
-        projection, _ = revalidate_sources(
-            projection, evidence_reader=EvidenceReader(palace, context["wing"]),
-            as_of=now, repository=context["repository"])
-        result = get_task_guidance(projection,
-            task=canonical_json({"task": context["task"], "constraints": context["constraints"]}),
-            repository=context["repository"], as_of=now,
-            include_candidates=context["mode"] == "approved_candidate_trial",
-            limits=GuidanceLimits(max_bytes=8192),
-            embedder=lambda texts: embed_texts(dream_palace.procedural_collection(palace), texts))
-        return _guidance(result.data, context, now)
+    projection = project_rules(read_events(palace, context["wing"]), as_of=now, policy=Policy())
+    if projection.errors:
+        raise RuntimeError("procedural projection integrity failed")
+    projection, _ = revalidate_sources(
+        projection, evidence_reader=EvidenceReader(palace, context["wing"]),
+        as_of=now, repository=context["repository"])
+    # Canonical key ordering puts constraints first; never let them crowd out the task.
+    query = canonical_json({"task": context["task"], "constraints": context["constraints"]})
+    result = get_task_guidance(projection,
+        task=query if len(query) <= HUB_QUERY_CHARS else context["task"],
+        repository=context["repository"], as_of=now,
+        include_candidates=context["mode"] == "approved_candidate_trial",
+        limits=GuidanceLimits(max_bytes=8192),
+        store=store_for(palace), wing=context["wing"])
+    return _guidance(result.data, context, now)
