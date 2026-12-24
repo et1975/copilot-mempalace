@@ -7,7 +7,7 @@ import pytest
 from dream_metadata import canonical_json
 from dream_procedural import Policy, confidence_band, event_to_data, parse_event, project_rules
 from dream_procedural_palace import append_event, read_events, revalidate_sources
-from dream_procedural_store import HubStore, StorageIntegrity
+from dream_procedural_store import HubStore, StorageIntegrity, event_history
 from fake_hub import fake_hub
 from test_dream_procedural import NOW, event_data, resign, sha, stamp
 from test_dream_procedural_palace import sanctioned_writer
@@ -95,6 +95,57 @@ def test_holds_refreshes_by_filing_not_recording_and_adds_no_credit(fake_hub):
     assert confidence(after).band == "high"
     assert (after.review_heads, after.maturity, after.score) == (
         before.review_heads, before.maturity, before.score)
+
+
+def duplicate_projections(hub, event, copy_id, **metadata):
+    hub.seed(copy_id, canonical_json(event), added_by="dream-procedure", **metadata)
+    rows = HubStore(hub).list_room("project", "procedural")
+    for order in (rows, reversed(rows)):
+        history = event_history(order)
+        assert len(history.retained) == len(history.events) + 1
+        for events in (history.events, history.retained, reversed(history.retained)):
+            yield project_rules(events, as_of=NOW, policy=Policy())
+
+
+@pytest.mark.parametrize("copy_id", ["!", "z"])
+def test_refiling_identical_holds_cannot_refresh_confidence(fake_hub, copy_id):
+    holds = verdict_data(at=NOW - timedelta(days=35))
+    history(fake_hub, age=timedelta(days=40), extras=[holds])
+    for result in duplicate_projections(fake_hub, holds, copy_id, filed_at=stamp()):
+        rule, = result.rules
+        assert rule.eligible and confidence(rule).band == "low"
+    retry = HubStore(fake_hub).append("project", "procedural", canonical_json(holds), {})
+    assert not retry.created and retry.drawer_id == holds["event_id"]
+
+
+def test_refiling_losing_creation_does_not_change_winner(fake_hub):
+    for key, number, at in (("b", 1, NOW), ("z", 2, NOW), ("a", 2, NOW + timedelta(days=1))):
+        fake_hub.seed(key, canonical_json(event_data(number=number)), added_by="dream-procedure",
+                      filed_at=stamp(at))
+    records = event_history(HubStore(fake_hub).list_room("project", "procedural"))
+    assert [e.drawer_id for e in records.events] == ["b"]
+    assert records.duplicate_create == ("z",)
+    assert len(records.retained) == 3
+
+
+@pytest.mark.parametrize("index", [1, 2])
+def test_duplicate_cannot_hide_invalid_review_or_outcome_date(fake_hub, index):
+    event = history(fake_hub)[index]
+    early = stamp(NOW - timedelta(minutes=6))
+    for result in duplicate_projections(fake_hub, event, "z", filed_at=early):
+        assert [e.code for e in result.errors] == ["future_event"]
+        assert not result.rules[0].eligible
+    with pytest.raises(StorageIntegrity, match="future_event"):
+        HubStore(fake_hub).append("project", "procedural", canonical_json(event), {})
+
+
+@pytest.mark.parametrize("metadata", [{}, {"filed_at": stamp(), "authored_at_source": "unknown"}])
+def test_unverified_duplicate_still_caps_confidence(fake_hub, metadata):
+    event = history(fake_hub)[0]
+    for result in duplicate_projections(fake_hub, event, "z", **metadata):
+        rule, = result.rules
+        assert rule.eligible and confidence(rule).band == "medium"
+        assert "date_unverified" in confidence(rule).reasons
 
 
 def test_s1_clamps_validation_to_filing_within_skew_without_changing_digest(fake_hub):

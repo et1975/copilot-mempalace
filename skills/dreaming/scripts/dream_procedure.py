@@ -372,14 +372,16 @@ def _receipts(args, palace, as_of):
         return receipts.append_receipt(palace, args.wing, record, permissions=permissions, clock=now_utc)
     if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
         raise RequestError("expected receipt envelope and payload")
+    if not args.prepare:
+        receipts._shape(record, as_of, archived=True)
     records, count = receipts._read_receipts(palace, args.wing, as_of, True)
     parent = records.get(record["payload"].get("delivery_receipt_id"))
     if args.prepare:
         record = receipts.prepare_receipt(record, as_of, parent=parent, wing=args.wing)
-    else:
-        receipts.validate_receipt(record, as_of, parent=parent, wing=args.wing)
     if receipts._prior(records, record):
         return receipts._result("already_exists", record)
+    if not args.prepare:
+        receipts.validate_receipt(record, as_of, parent=parent, wing=args.wing)
     if count >= receipts.MAX_RECEIPTS:
         raise RequestError("receipt limit exceeded")
     receipts.receipt_preflight(record, records, args.wing, permissions(), now_utc())

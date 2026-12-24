@@ -18,7 +18,8 @@ from mempalace._env import env_bool
 import dream_hub
 from dream_metadata import (assemble_exact_chunks, canonical_json, content_hash,
                             decode_dream_metadata, is_procedural_record, strict_json)
-from dream_procedural import ProceduralEvent, ReviewPayload, parse_event
+from dream_procedural import (Policy, ProceduralEvent, ReviewPayload, fold_event_copy,
+                              parse_event, violates_filing_time)
 
 
 HUB_QUERY_CHARS = 250
@@ -185,16 +186,17 @@ def _records(drawers):
 
 def event_history(drawers: Iterable[StoredDrawer]) -> EventHistory:
     """Fold logical event drawers, preserving losing creation IDs for status."""
-    seen, created = set(), set()
+    by_id, created = {}, set()
     events, duplicates, retained = [], [], []
-    for row, event in _records(drawers):
+    for _, event in _records(drawers):
         retained.append(event)
-        if event.event_id in seen:
-            continue
-        seen.add(event.event_id)
+        prior = by_id.get(event.event_id)
+        by_id[event.event_id] = fold_event_copy(prior, event) if prior else event
+    # Order the elected locators, not the first copy encountered for each ID.
+    for event in sorted(by_id.values(), key=lambda e: (e.recorded_at, e.drawer_id)):
         if event.event_kind == "proposal":
             if event.rule_id in created:
-                duplicates.append(row.id)
+                duplicates.append(event.drawer_id)
                 continue
             created.add(event.rule_id)
         events.append(event)
@@ -203,17 +205,22 @@ def event_history(drawers: Iterable[StoredDrawer]) -> EventHistory:
 
 def _preflight(drawers, event, expected, author):
     reviews, parents = set(), set()
+    retry = None
+    policy = Policy()
     for row, prior in _records(drawers):
+        if violates_filing_time(prior, policy=policy):
+            raise StorageIntegrity(f"future_event in committed history: {prior.event_id}")
         if prior.event_id == event.event_id:
             if prior.digest != event.digest:
                 raise StorageIntegrity("conflicting procedural event ID")
             if row.metadata.get("added_by") != author:
                 raise StorageIntegrity("procedural event author mismatch")
-            # Exact retries include native/legacy copies and superseded reviews.
-            return AppendResult(row.id, False)
+            retry = fold_event_copy(retry, prior) if retry else prior
         if prior.rule_id == event.rule_id and isinstance(prior.payload, ReviewPayload):
             reviews.add(prior.event_id)
             parents.update(prior.payload.parent_review_ids)
+    if retry is not None:
+        return AppendResult(retry.drawer_id, False)
     heads = reviews - parents
     if (expected is not None and expected != heads) or (
             isinstance(event.payload, ReviewPayload) and set(event.payload.parent_review_ids) != heads):

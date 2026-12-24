@@ -134,7 +134,7 @@ def append(path, collection, record, permission, **kwargs):
 
 
 @pytest.mark.parametrize("version", [1, 3])
-def test_only_known_archived_policy_replays_without_live_use_or_publication(store, version):
+def test_only_known_archived_policy_replays_without_live_use_or_publication(store, version, tmp_path):
     from delivery_fixtures import digest
     from dream_procedural_delivery import validate_packet
 
@@ -144,6 +144,11 @@ def test_only_known_archived_policy_replays_without_live_use_or_publication(stor
     packet["guidance"]["policy_version"] = f"procedural-v{version}"
     packet["guidance_digest"] = digest(packet["guidance"])
     delivery = resign(delivery)
+    artifact = tmp_path / "delivery.json"
+    artifact.write_text(canonical_json(delivery))
+    args = ("receipt", "--input", str(artifact), "--dry-run")
+    code, report, _ = cli(path, *args)
+    assert code != 0 and "unsupported procedural policy" in report["error"]
     with pytest.raises(ValueError, match="unsupported procedural policy"):
         validate_packet(packet, NOW)
     with pytest.raises(ValueError, match="unsupported procedural policy"):
@@ -161,6 +166,13 @@ def test_only_known_archived_policy_replays_without_live_use_or_publication(stor
     assert core().read_receipts(path, "w", now=NOW) == {
         delivery["receipt_id"]: delivery, application["receipt_id"]: application}
     assert append(path, collection, delivery, None)["status"] == "already_exists"
+    for record in (delivery, application):
+        artifact.write_text(canonical_json(record))
+        code, report, _ = cli(path, *args)
+        assert (code, report["status"]) == (0, "already_exists")
+    artifact.write_text(canonical_json(resign(dict(delivery, receipt_permission_ref="different"))))
+    code, report, _ = cli(path, *args)
+    assert code != 0 and "receipt ID conflict" in report["error"]
     assert collection.rows == before
 
 

@@ -7,7 +7,7 @@ truth or probability. No clock, storage, embedding, or KG access occurs here.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timedelta, timezone
 import math
 import re
@@ -138,10 +138,25 @@ class ProceduralEvent:
     drawer_id: str | None = None
     filed_at: datetime | None = field(default=None, compare=False)
     authored_at_source: str = field(default="unknown", compare=False)
+    unverified_copy: bool = field(default=False, compare=False)
+
+    @property
+    def date_unverified(self) -> bool:
+        return self.unverified_copy or self.filed_at is None or self.authored_at_source == "unknown"
 
     def same_drawer_snapshot(self, other: ProceduralEvent) -> bool:
         return (self == other and self.filed_at == other.filed_at
                 and self.authored_at_source == other.authored_at_source)
+
+
+def fold_event_copy(first: ProceduralEvent, other: ProceduralEvent) -> ProceduralEvent:
+    """Identical signed clocks must satisfy every filing, hence the earliest bound."""
+    def order(event):
+        return (event.filed_at is None, event.filed_at, event.drawer_id is None,
+                event.drawer_id, event.authored_at_source)
+
+    earliest = min((first, other), key=order)
+    return replace(earliest, unverified_copy=first.date_unverified or other.date_unverified)
 
 
 def policy_version(number: int) -> str:
@@ -408,7 +423,7 @@ def _data(value: Any) -> Any:
         result = {f.name: _data(getattr(value, f.name)) for f in fields(value)}
         if isinstance(value, ProceduralEvent):
             # Neither the locator nor the storage clocks belong to the signed envelope.
-            for name in ("drawer_id", "filed_at", "authored_at_source"):
+            for name in ("drawer_id", "filed_at", "authored_at_source", "unverified_copy"):
                 del result[name]
         if isinstance(value, ReviewPayload) and value.approval_ref is None:
             del result["approval_ref"]  # Preserve canonical v1 reviews and their digests.
@@ -626,7 +641,7 @@ def confidence_band(rule: RuleProjection, *, as_of: datetime, policy: Policy) ->
         caps.append("candidate")
     if not rule.eligible:
         caps.extend(rule.suppression_reasons)
-    if any(e.filed_at is None or e.authored_at_source == "unknown" for e in rule.events):
+    if any(e.date_unverified for e in rule.events):
         caps.append("date_unverified")
     if low or caps:
         return Confidence("low" if low else "medium", low + caps)
@@ -773,8 +788,9 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
     for index, event in enumerate(events):
         if index >= policy.max_events:
             return Projection((), (ProjectionError("event_limit", ()),))
-        event = parse_event(event_to_data(event), drawer_id=event.drawer_id,
-                            filed_at=event.filed_at, authored_at_source=event.authored_at_source)
+        parsed = parse_event(event_to_data(event), drawer_id=event.drawer_id,
+                             filed_at=event.filed_at, authored_at_source=event.authored_at_source)
+        event = replace(parsed, unverified_copy=True) if event.unverified_copy else parsed
         if event.drawer_id is not None:
             if isinstance(event.payload, (DreamVerdictPayload, DreamProposalPayload)):
                 dream_drawers.add(event.drawer_id)
@@ -786,9 +802,7 @@ def project_rules(events: Iterable[ProceduralEvent], *, as_of: datetime,
             if isinstance(event.payload, DreamProposalPayload) and locator != event.drawer_id:
                 raise ValueError("ambiguous proposal drawer_id")
             duplicates += 1
-            # A historical copy can be filed in multiple drawers. Keep one deterministic locator.
-            if event.drawer_id is None or (locator is not None and locator <= event.drawer_id):
-                continue
+            event = fold_event_copy(copies[event.digest], event)
         copies[event.digest] = event
     for copies in by_event.values():
         for event in copies.values():
