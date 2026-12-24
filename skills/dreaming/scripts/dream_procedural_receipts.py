@@ -9,6 +9,8 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import re
 
+from mempalace.config import wing_aliases
+
 from dream_metadata import canonical_json, decode_dream_metadata, strict_json
 from dream_procedural import utc_datetime
 from dream_procedural_delivery import (
@@ -130,7 +132,9 @@ def validate_receipt(record, now, *, parent=None, wing=None, archived=False):
                for item in packet["guidance"][section]}
         _require(payload["rule_id"] in ids, "application rule is not a parent packet member")
         context = packet["context"]
-    _require(wing is None or context["wing"] == wing, "receipt wing mismatch")
+    _require(wing is None or context["wing"] == wing
+             or (archived and context["wing"] in wing_aliases(wing, known=[context["wing"]])),
+             "receipt wing mismatch")
     record_data(record, context["wing"])
     return record
 

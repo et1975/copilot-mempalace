@@ -67,6 +67,16 @@ def test_feedback_copy_is_draft_lineage_not_original_even_when_escaped():
                 assert is_procedural_echo(wrapper.format(value))
 
 
+def test_copied_dream_events_are_not_original_observations():
+    from dream_procedural_drafts import is_procedural_echo
+    from test_procedural_verdicts import proposal_data, verdict_data
+
+    for event in (proposal_data(), verdict_data()):
+        body = canonical_json(event)
+        for value in (body, canonical_json(body), canonical_json(event["payload"])):
+            assert is_procedural_echo(f"Copied:\n```json\n{value}\n```")
+
+
 class StatusTests(DraftFixture):
     def test_empty_health_needs_no_host_writer_or_embedder(self):
         before = deepcopy(self.collection.rows)

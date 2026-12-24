@@ -206,8 +206,9 @@ def _event(item):
             or len(set(refs)) != len(refs)):
         raise ValueError("review requires a reason and original evidence references")
     # A retry of the same adjudicated artifact must replay the exact envelope.
-    event_id = str(uuid5(NAMESPACE_URL, _digest(dict(item, decision=None))))
-    run = _digest(item) + ":" + _digest(_signals(item))
+    adjudication = _digest(item)
+    event_id = str(uuid5(NAMESPACE_URL, adjudication))
+    run = adjudication + ":" + _digest(_signals(item))
     if action in ("holds", "weakened", "needs_review"):
         payload = dict(kind="dream_verdict", verdict=action, origin="dream", dream_run_id=run,
                        evidence_refs=refs, observed_at=item["as_of"])
@@ -280,13 +281,21 @@ def adopt_review(store: HubStore, decisions: list[ReviewItem], *, clock=None,
         except (TypeError, KeyError, AttributeError) as exc:
             raise ValueError("malformed procedural review evidence") from exc
         wing = item["wing"]
+        # Earlier writers keyed by the harvest alone. Replay only an exact
+        # legacy envelope, never a different decision on the same harvest.
+        legacy_id = str(uuid5(NAMESPACE_URL, _digest(dict(item, decision=None))))
+        history = read_events(store, wing)
+        legacy = dict(event_to_data(event), event_id=legacy_id, session_id=f"dream:{legacy_id}")
+        del legacy["digest"]
+        if any(e.event_id == legacy_id and e.digest == _digest(legacy) for e in history):
+            event = parse_event(dict(legacy, digest=_digest(legacy)))
 
         def check(event, projection):
             _check(store, item, event, projection, utc_datetime(clock()))
 
         if dry_run:
             at = utc_datetime(clock())
-            projection = project_rules(read_events(store, wing), as_of=at, policy=Policy())
+            projection = project_rules(history, as_of=at, policy=Policy())
             prior = next((e for rule in projection.rules for e in rule.events if e.event_id == event.event_id), None)
             if prior:
                 if prior.digest != event.digest:

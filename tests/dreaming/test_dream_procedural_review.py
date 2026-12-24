@@ -3,6 +3,7 @@ from copy import deepcopy
 from datetime import timedelta
 import json
 import sqlite3
+from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 
@@ -87,6 +88,32 @@ def test_harvest_triggers_after_7d(palace):
     assert {ref["source_id"] for ref in item["evidence"]} == {"source", "source-1", "source-2"}
     assert all(ref["captured_at"] == ref["observed_at"] == stamp() for ref in item["evidence"])
     assert not any(tool == "mempalace_add_drawer" for tool, _ in palace.calls)
+
+
+def test_concurrent_decisions_do_not_conflict_in_history(palace):
+    from dream_procedural_review import _event
+
+    item, = harvest(palace)
+    decisions = [decide(item), decide(item, "weakened"), decide(item, reason="Verified again.")]
+    events = [_event(decision) for decision in decisions]
+    projection = project_rules([*read_events(palace, "w"), *events], as_of=LATER, policy=Policy())
+    assert not projection.errors
+    assert len(projection.rules[0].events) == 5
+
+
+def test_identical_legacy_adjudication_remains_replayable(palace):
+    from dream_procedural_review import _event, adopt_review
+
+    item, = harvest(palace)
+    decision = decide(item)
+    legacy_id = str(uuid5(NAMESPACE_URL, sha(item)))
+    raw = dict(event_to_data(_event(decision)), event_id=legacy_id, session_id=f"dream:{legacy_id}")
+    append_event(palace, "w", parse_event(resign(raw)), clock=lambda: LATER)
+    assert adopt_review(palace, [decision], clock=lambda: LATER, dry_run=True) == []
+    result, = adopt(palace, decision)
+    assert (result.status, result.event_id) == ("already_exists", legacy_id)
+    with pytest.raises(ValueError):
+        adopt(palace, decide(item, "weakened"))
 
 
 def test_holds_refreshes_band_high(palace, tmp_path):

@@ -119,6 +119,26 @@ def test_receipts_cannot_relabel_foreign_scope_or_add_transfer_authority():
             core().validate_receipt(resign(application), NOW, parent=delivery)
 
 
+def test_archived_alias_preserves_signed_history_not_current_consent(store):
+    from delivery_fixtures import digest
+
+    path, collection = store
+    delivery, application, permission = receipts()
+    packet = delivery["payload"]["packet"]
+    packet["context"]["wing"] = permission["wing"] = "old-wing"
+    delivery["context_digest"] = application["context_digest"] = packet["context_digest"] = digest(packet["context"])
+    delivery, application = resign(delivery), resign(application)
+    for record in (delivery, application):
+        body, meta = core().record_data(record, "old-wing")
+        collection.add("old-wing", core().ROOM, body, core().AUTHOR, meta)
+    assert core().read_receipts(path, "old_wing", now=NOW) == {
+        delivery["receipt_id"]: delivery, application["receipt_id"]: application}
+    with pytest.raises(ValueError, match="wing mismatch"):
+        core().receipt_preflight(delivery, {}, "old_wing", permission, NOW)
+    with pytest.raises(ValueError, match="wing mismatch"):
+        core().validate_receipt(delivery, NOW, wing="foreign", archived=True)
+
+
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     collection = DrawerCollection()
