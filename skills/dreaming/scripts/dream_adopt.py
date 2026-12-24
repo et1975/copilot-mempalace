@@ -330,7 +330,7 @@ def _task_from_worklist(worklist: dict[str, Any]) -> str:
     look at item kind to determine the sub-task (e.g. ``"derive"``).
     """
     task = worklist.get("task")
-    if task in ("merge", "contradiction", "pattern", "prune"):
+    if task in ("merge", "contradiction", "pattern", "prune", "procedural-review"):
         return task
     # "contemplate" and unknown labels: infer from item kind
     items = worklist.get("items", [])
@@ -567,7 +567,9 @@ def _verify_reharvest(task: str, worklist: dict[str, Any], path: str) -> int:
     with tempfile.TemporaryDirectory() as td:
         out = os.path.join(td, "verify.json")
         argv = ["--palace", path, "--task", task, "--out", out]
-        if task == "merge":
+        if task == "procedural-review":
+            argv += ["--wing", scope["wing"]]
+        elif task == "merge":
             if scope.get("wing"):
                 argv += ["--wing", scope["wing"]]
             if scope.get("room"):
@@ -618,7 +620,7 @@ def _main(argv):
     ap.add_argument("--palace", default=None, help="Path to the mempalace palace directory")
     ap.add_argument("--decisions", required=True, help="Path to the adjudicated decisions.json")
     ap.add_argument("--task", default=None,
-                    choices=["merge", "contradiction", "pattern", "prune", "derive", "reflect"],
+                    choices=["merge", "contradiction", "pattern", "prune", "derive", "reflect", "procedural-review"],
                     help="Override task (default: derived from worklist)")
     ap.add_argument("--archive-file", default=None,
                     help="Append-only archive JSONL path for merge/prune deletes (default: <palace>/dream-archive.jsonl)")
@@ -654,11 +656,41 @@ def _main(argv):
     if args.archive_file is None:
         args.archive_file = os.path.join(path, "dream-archive.jsonl")
     with open(args.decisions, encoding="utf-8") as fh:
-        worklist = json.load(fh)
+        text = fh.read()
+        worklist = json.loads(text)
     task = args.task or _task_from_worklist(worklist)
     destructive = task in {"merge", "prune"} and not args.dry_run
     if args.offline and not destructive:
         ap.error("--offline is only for applying merge/prune decisions")
+    if task == "procedural-review" or worklist.get("task") == "procedural-review":
+        from dream_metadata import strict_json
+        from dream_procedural_review import adopt_review
+        from dream_procedural_store import store_for
+        try:
+            worklist = strict_json(text)
+            scope, items = worklist.get("scope"), worklist.get("items")
+            if (task != worklist.get("task") or not isinstance(scope, dict)
+                    or scope.get("palace") != path or not scope.get("wing")
+                    or not isinstance(items, list) or not all(isinstance(i, dict) and
+                        i.get("wing") == scope["wing"] for i in items)):
+                raise ValueError("procedural review scope mismatch")
+            results = adopt_review(store_for(path), items, dry_run=args.dry_run)
+            if args.dry_run:
+                for item in items:
+                    if item["decision"]:
+                        print(f"[dry-run] {item['rule_id']}: {item['decision']['action']}")
+                return 0
+            for result in results:
+                print(f"{result.status}: {result.event_id} {','.join(result.drawer_ids)}")
+            if args.verify:
+                residual = _verify_reharvest(task, worklist, path)
+                print(f"verify: {residual} residual {task} candidate(s) after re-harvest", file=sys.stderr)
+                if args.strict and residual:
+                    return 1
+            return 0
+        except (ValueError, RuntimeError) as exc:
+            print(f"procedural-review failed: {exc}", file=sys.stderr)
+            return 1
     if destructive:
         from mempalace.hub_client import HubClient
         if not args.offline and HubClient.discover(path) is not None:

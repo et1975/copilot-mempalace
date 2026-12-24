@@ -89,10 +89,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--palace", help="Path to the mempalace palace directory (default: mempalace config)")
     ap.add_argument("--task", choices=[
-        "merge", "contradiction", "pattern", "prune", "derive", "gaps", "suggest-rules", "induce-rules", "reflect"
+        "merge", "contradiction", "pattern", "prune", "derive", "gaps", "suggest-rules", "induce-rules", "reflect",
+        "procedural-review",
     ], default="merge",
                     help="Dreaming task to harvest (default merge)")
-    ap.add_argument("--wing", help="Scope merge harvest to this wing (ignored for contradiction)")
+    ap.add_argument("--wing", help="Project wing (required for procedural-review; ignored for contradiction)")
     ap.add_argument("--room", help="Scope merge harvest to this room (ignored for contradiction)")
     ap.add_argument("--tau", type=float,
                     help="Cosine-similarity threshold; defaults to 0.9 for merge and 0.75 for pattern")
@@ -143,6 +144,24 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     path = dream_palace.bind_palace(effective_palace)
+    if args.task == "procedural-review":
+        from dream_procedural_review import harvest_review, now
+        from dream_procedural_store import store_for
+        if not args.wing:
+            print("error: procedural-review requires --wing", file=sys.stderr)
+            return 2
+        try:
+            items = harvest_review(store_for(path), args.wing, as_of=now())
+        except (ValueError, RuntimeError) as exc:
+            print(f"procedural-review harvest blocked: {exc}", file=sys.stderr)
+            return 1
+        worklist = {"task": args.task, "scope": {"palace": path, "wing": args.wing},
+                    "instructions": args.instructions, "items": items}
+        with open(args.out, "w", encoding="utf-8") as fh:
+            json.dump(worklist, fh, indent=2, ensure_ascii=False)
+        print(f"procedural-review: {len(items)} candidate(s) -> {args.out}", file=sys.stderr)
+        return 0
+
     if args.task == "contradiction":
         triples = dream_palace.load_premises(path, purpose="audit")
         worklist = build_contradiction_worklist(

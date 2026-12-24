@@ -32,9 +32,9 @@ import dream_harvest
 import dream_ontology
 import dream_palace
 
-DEFAULT_TASKS = ["contradiction", "induce-rules", "pattern", "reflect", "merge", "prune"]
+DEFAULT_TASKS = ["contradiction", "induce-rules", "pattern", "reflect", "merge", "prune", "procedural-review"]
 PALACE_WIDE = {"contradiction", "induce-rules"}
-WING_SCOPED = {"merge", "pattern", "reflect", "prune"}
+WING_SCOPED = {"merge", "pattern", "reflect", "prune", "procedural-review"}
 
 
 def _default_palace() -> str | None:
@@ -62,6 +62,8 @@ def _snippet(text: str, width: int = 80) -> str:
 
 
 def _example_for(kind: str, item: dict) -> dict:
+    if kind == "procedural-review":
+        return {"rule_id": item["rule_id"], "reasons": item["reasons"]}
     if kind == "merge":
         ev = item.get("evidence") or {}
         sims = ev.get("pair_sims") or []
@@ -218,7 +220,9 @@ def harvest(task: str, palace: str, wing: str | None = None, *, tau: float = 0.9
     with tempfile.TemporaryDirectory() as td:
         out = os.path.join(td, "wl.json")
         argv = ["--palace", palace, "--task", task, "--out", out]
-        if task == "merge":
+        if task == "procedural-review" and wing:
+            argv += ["--wing", wing]
+        elif task == "merge":
             argv += ["--tau", str(tau)]
             if wing:
                 argv += ["--wing", wing]
@@ -256,8 +260,13 @@ def survey(palace: str, wings: list | None = None, tasks: list | None = None, *,
     palace = os.path.abspath(os.path.expanduser(palace))
     dream_palace.bind_palace(palace)
     tasks = tasks or list(DEFAULT_TASKS)
+    review_wings = wings
     if wings is None:
-        wings = dream_palace.list_wings(palace)
+        if "procedural-review" in tasks:
+            from dream_procedural_review import list_wings
+            from dream_procedural_store import store_for
+            review_wings = list_wings(store_for(palace))
+        wings = dream_palace.list_wings(palace) if set(tasks) - {"procedural-review"} else review_wings
 
     if worklists_dir:
         os.makedirs(worklists_dir, exist_ok=True)
@@ -276,7 +285,7 @@ def survey(palace: str, wings: list | None = None, tasks: list | None = None, *,
                 _dump(worklists_dir, f"{task}.json", wl)
         else:
             by_wing = {}
-            for wing in wings:
+            for wing in review_wings if task == "procedural-review" else wings:
                 wl = harvest(task, palace, wing=wing, tau=tau, min_support=min_support,
                              v_min=v_min, age_floor_days=age_floor_days)
                 by_wing[wing] = wl
