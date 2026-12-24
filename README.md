@@ -6,6 +6,15 @@ Copilot customization pack that turns [MemPalace](https://github.com/mempalace/m
 Three hard rules — recall before external fact-finding, save every new fact, end-of-turn diary — plus a `PreToolUse`
 audit hook that nags when an external tool is about to run without a prior `mempalace_search`.
 
+> [!IMPORTANT]
+> **Dreaming requires a custom MemPalace build with two unmerged upstream PRs.**
+> [MemPalace/mempalace#1950](https://github.com/MemPalace/mempalace/pull/1950)
+> supplies drawer salience for pruning.
+> [MemPalace/mempalace#1951](https://github.com/MemPalace/mempalace/pull/1951)
+> supplies duplicate detection for merge and verification. Official 3.13.0
+> is not equivalent. Use the [verified combined wheel](tests/README.md#mempalace-wheel)
+> for both the Python scripts and the hub.
+
 ## What's Included
 
 - **[copilot-instructions.md](copilot-instructions.md)** — Rule 1 (read-first), Rule 2 (save-every-fact),
@@ -74,8 +83,8 @@ audit hook that nags when an external tool is about to run without a prior `memp
   Both merge and prune archive full originals before sanctioned deletion; semantic preservation still
   requires review. Re-harvest measures residual work, not a guaranteed global fixpoint. Existing KG
   premise loading can reconcile legacy provenance and ontology candidate commands explicitly write,
-  so the whole pipeline is not strictly read-only. Native drawer usage-frequency
-  is proposed upstream as MemPalace/mempalace#1921.
+  so the whole pipeline is not strictly read-only. Recorded use can protect
+  a drawer from pruning; no recorded use is not a reason to delete it.
   See [`skills/dreaming/references/pipeline.md`](skills/dreaming/references/pipeline.md) for the contract.
 - **[Repository procedural guidance](skills/dreaming/references/procedural.md)** —
   `guidance_drafts` is on by default for eligible Git sessions. After ordinary
@@ -155,10 +164,10 @@ audit hook that nags when an external tool is about to run without a prior `memp
 
 ## Requirements
 
-- The user's preprovisioned **custom MemPalace build** (3.12.x with the hub APIs),
-  not the public distribution. Verify `mempalace status` and use the matching
-  interpreter and running hub for the selected palace. Hook installation does
-  not provision or start the hub.
+- The [custom MemPalace build](tests/README.md#mempalace-wheel) with both
+  unmerged PRs above. Check `mempalace status` for the selected palace and
+  verify that the running hub lists `mempalace_drawer_salience` and
+  `mempalace_find_duplicates`. Hook installation does not install or start the hub.
 - MemPalace exposed as an MCP server in your harness — see [Step 0](#step-0--register-mempalace-as-an-mcp-server) below.
 - Python 3 on `PATH` (for the hook). If Python is missing, the adapter cannot run or report capture status.
 - For save hooks, `MEMPALACE_PYTHON` must name the absolute path of an executable Python

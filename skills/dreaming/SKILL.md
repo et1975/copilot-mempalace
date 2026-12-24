@@ -16,6 +16,13 @@ mechanics live in Python scripts; storage stays in mempalace.
 > Current-task salience contaminates consolidation. Dispatch it as a subagent or
 > run it off-hours.
 
+> **Required build:** use the same custom MemPalace build for `$MPY` and the
+> hub. Official 3.13.0 lacks two unmerged PRs:
+> [MemPalace/mempalace#1950](https://github.com/MemPalace/mempalace/pull/1950)
+> for prune salience and [MemPalace/mempalace#1951](https://github.com/MemPalace/mempalace/pull/1951)
+> for merge discovery and verification. Check the [native requirements](references/pipeline.md#native-mempalace-requirements)
+> before running. Never interpret a blocked worklist as zero candidates.
+
 ## Execution model — keep it unattended
 
 A dream is meant to run **unattended**: the only judgement calls are *semantic*
@@ -83,6 +90,13 @@ tables below are shorthand for `"$MPY" "$DREAM_SCRIPTS/<name>"`.
 > `contradiction, induce-rules, pattern, reflect, merge, prune, procedural-review`.
 > The procedural pass discovers wings from the hub's `procedural` room.
 >
+> If a wing exceeds **512 physical rows** (including chunks and protected
+> drawers), its merge scan stops the survey. Survey accepts `--wings` but
+> not `--room`. Run the other tasks with
+> `--tasks contradiction,induce-rules,pattern,reflect,prune,procedural-review`,
+> then run `dream_harvest.py --task merge --palace <p> --wing <w> --room <r> --out worklist.json`
+> separately for each room. Report any oversized room as unverified.
+>
 > **Legacy read boundary:** "read-only" here means no adoption, not a universal
 > filesystem guarantee. Existing collection opens and KG premise loading can
 > initialize/reconcile legacy state; ontology candidate commands write explicit
@@ -98,7 +112,7 @@ tables below are shorthand for `"$MPY" "$DREAM_SCRIPTS/<name>"`.
 | 2 | Adjudicate | **you** | fill each `worklist.json` item's `decision`; save as `decisions.json` |
 | 3 | Review | human/auto | diff proposed merge text vs the originals; approve a subset |
 | 4 | Adopt | script | `dream_adopt.py --palace <p> --decisions decisions.json [--verify]` (merge: add merged/delete originals; contradiction: soft-invalidate stale KG facts; pattern: add surfaced lessons only; prune: archive to JSONL then delete; procedural-review: append confidence verdict or pending proposal only) |
-| 5 | Verify | script | pass `--verify` to Phase 4 to re-harvest the same scope in the *same* call and print the residual count (no separate command). Expect resolved merge clusters or functional contradictions to disappear. For pattern and prune, treat this as a maintenance loop. Non-empty ⇒ didn't converge or was intentionally skipped |
+| 5 | Verify | script | Pass `--verify` to Phase 4 to re-harvest the same scope. For a report-only merge check, run `dream_verify.py --palace <p> --wing <w> --room <r> --tau 0.9 --strict` with the original scope and threshold. Residuals can include intentionally skipped items. |
 
 For an *attended* run, `dream_adopt.py --dry-run` first previews the exact
 writes. For an *unattended* dream (the default), skip the separate dry-run and
@@ -236,7 +250,9 @@ eval gate that measures task-success improvement versus drift using
 LongMemEval/LoCoMo-style methodology is deferred.
 
 For each `"kind": "prune"` item, read the drawer text and salience components
-(`age_days`, `kg_degree`, `redundancy`, `negatives`, `v`). Default to **KEEP**:
+(`age_days`, `kg_degree`, `redundancy`, `negatives`, `usage`, `usage_boost`, `v`).
+Usage can only increase retention; missing or zero access is not evidence
+against a drawer. Re-harvest if usage changes before adoption. Default to **KEEP**:
 omitted decisions are treated as keep, and pruning should be deliberate even
 though it is archived to JSONL and reversible.
 
@@ -296,7 +312,7 @@ entries without it contribute no pattern support.
 `tau` is the cosine threshold for "near-duplicate". Start at `0.9`. Lower it
 (e.g. `0.85`) to catch looser paraphrases at the risk of over-merging; raise it
 (`0.95`) to merge only near-identical drawers. Inspect the worklist's
-`evidence.pair_sims` before adopting.
+`evidence.pair_sims` before adopting. Changing `tau` does not raise the scan limit.
 
 ## Task scope
 
@@ -442,9 +458,7 @@ External deletion is still possible; never claim tamper-proof storage.
 
 Future `kind`s are reserved — see [`references/pipeline.md`](references/pipeline.md)
 for the full contract, formal task formulations, and the mempalace API facts the
-scripts rely on. A shadow palace for search-based preview (instead of file-based
-review) and upstream native drawer salience (MemPalace/mempalace#1921) are
-documented future enhancements.
+scripts rely on. A shadow palace for search-based preview remains future work.
 
 ## Tests
 

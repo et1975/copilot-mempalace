@@ -47,6 +47,8 @@ def test_exclusive_adoption_uses_private_hub_without_losing_archive(tmp_path, ta
         stored = server.tool_add_drawer("w", "procedural", canonical_json(event), added_by="dream-procedure")
         assert stored["success"], stored
         texts = ["alpha original", "beta original"] if task == "merge" else ["prune original"]
+        if task == "prune":
+            assert server.tool_add_drawer("w", "notes", "retained topic peer")["success"]
         members = []
         for text in texts:
             stored = server.tool_add_drawer("w", "notes", text)
@@ -55,7 +57,8 @@ def test_exclusive_adoption_uses_private_hub_without_losing_archive(tmp_path, ta
                             "text": text, "content_hash": content_hash(text)})
         item = {**members[0], "members": members, "decision": {"action": task, "text": "merged result"}}
         decisions = tmp_path / "decisions.json"
-        decisions.write_text(json.dumps({"task": task, "items": [item]}))
+        params = {"age_floor_days": 0, "v_min": 1.} if task == "prune" else {}
+        decisions.write_text(json.dumps({"task": task, "items": [item], "params": params}))
         archive = tmp_path / "archive.jsonl"
         command = [sys.executable, dream_adopt.__file__, "--palace", str(path),
                    "--decisions", str(decisions), "--archive-file", str(archive), "--offline"]
@@ -79,7 +82,7 @@ def test_exclusive_adoption_uses_private_hub_without_losing_archive(tmp_path, ta
     assert blocked.returncode == 1, blocked.stdout + blocked.stderr
     assert "procedural evidence/event drawer" in blocked.stderr
     assert not archive.exists()
-    decisions.write_text(json.dumps({"task": task, "items": [item]}))
+    decisions.write_text(json.dumps({"task": task, "items": [item], "params": params}))
     result = subprocess.run(command + ["--verify"], text=True, capture_output=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "verify:" in result.stderr
@@ -177,6 +180,19 @@ def test_harvest_blocked_when_protection_unavailable(tmp_path, monkeypatch, task
     assert blocked["items"] == []
     assert blocked["status"] == "blocked"
     assert blocked["reason"] == "protection_unavailable"
+
+
+@pytest.mark.parametrize("task", ["merge", "prune"])
+@pytest.mark.parametrize("reason,status", [("native_scan_failed", 2), ("protection_unavailable", 3)])
+@pytest.mark.parametrize("flags", [["--dry-run"], ["--offline"], ["--offline", "--verify", "--strict"]])
+def test_blocked_worklist_never_dispatches(tmp_path, monkeypatch, capsys, task, reason, status, flags):
+    decisions = tmp_path / "work.json"
+    decisions.write_text(json.dumps({"status": "blocked", "reason": reason, "task": task, "items": []}))
+    monkeypatch.setattr(dream_palace, "exclusive_adoption", lambda _: pytest.fail("opened lease"))
+    monkeypatch.setattr(dream_adopt, "_apply", lambda *a: pytest.fail("dispatched blocked worklist"))
+    assert dream_adopt.main(["--palace", str(tmp_path), "--decisions", str(decisions), *flags]) == status
+    err = capsys.readouterr().err
+    assert reason in err and "0 residual" not in err
 
 
 @pytest.mark.parametrize("task", ["merge", "prune"])

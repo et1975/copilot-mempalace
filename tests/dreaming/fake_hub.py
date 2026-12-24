@@ -72,6 +72,9 @@ class CollectionHub(HubStore):
                     value = {"success": False, "error": str(exc)}
             elif tool == "mempalace_search":
                 value = self.collection.search(**args)
+            elif tool == "mempalace_find_duplicates":
+                from mempalace.duplicate_clusters import find_duplicate_clusters
+                value = find_duplicate_clusters(self.collection, **args)
             elif tool == "mempalace_status":
                 value = {"backend": "sqlite_exact", "total_drawers": len(self.collection.rows)}
             else:

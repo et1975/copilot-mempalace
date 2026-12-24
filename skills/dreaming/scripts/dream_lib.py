@@ -258,6 +258,22 @@ def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, value))
 
 
+def validate_usage(usage: dict) -> None:
+    if not isinstance(usage, dict):
+        raise ValueError("usage must be a telemetry dictionary")
+    count = usage.get("access_count", 0)
+    if type(count) is not int or count < 0:
+        raise ValueError("usage access_count must be a nonnegative integer")
+    for key in ("strength", "stability"):
+        value = usage.get(key, 1.)
+        if (type(value) not in (int, float) or not math.isfinite(value) or value < 0
+                or key == "stability" and value == 0):
+            raise ValueError(f"invalid usage {key}")
+    if "last_activated" in usage and (not isinstance(usage["last_activated"], str)
+                                      or _parse_iso(usage["last_activated"]) is None):
+        raise ValueError("invalid usage last_activated")
+
+
 def drawer_salience(
     drawer: dict[str, Any],
     redundancy: float,
@@ -265,8 +281,9 @@ def drawer_salience(
     now: datetime,
     half_life_days: float = 180.0,
     weights: dict[str, float] | None = None,
+    usage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Score one drawer for pruning; lower ``v`` means weaker / more prunable."""
+    """Lower means more prunable. Usage only adds protection, never evidence of usefulness."""
     age_days = _age_days(drawer.get("filed_at"), now)
     negatives = _detect_ephemeral(drawer.get("text", ""))
     recency = math.exp(-age_days / half_life_days) if half_life_days > 0.0 else 0.0
@@ -277,15 +294,25 @@ def drawer_salience(
         "kg_degree": 0.4,
         "redundancy": 0.3,
         "negatives": 0.5,
+        "usage": 0.2,
     }
     if weights is not None:
         w.update(weights)
+    usage = {} if usage is None else usage
+    validate_usage(usage)
+    weight = w["usage"]
+    if type(weight) not in (int, float) or not math.isfinite(weight) or weight < 0:
+        raise ValueError("invalid usage weight")
+    count = usage.get("access_count", 0)
+    strength = _clamp01((usage.get("strength", .05) - .05) / 4.95)
+    boost = weight * (count / (count + 1) + strength) / 2 if count else 0.
 
     v = _clamp01(
         w["recency"] * recency
         + w["kg_degree"] * deg
         - w["redundancy"] * _clamp01(redundancy)
         - (w["negatives"] if negatives else 0.0)
+        + boost
     )
     return {
         "id": drawer["id"],
@@ -294,6 +321,8 @@ def drawer_salience(
         "redundancy": round(redundancy, 4),
         "negatives": negatives,
         "v": round(v, 4),
+        "usage": dict(usage),
+        "usage_boost": round(boost, 4),
     }
 
 
@@ -419,14 +448,18 @@ def build_worklist(
     adjudicate phase (``{"action": "merge", "text", "wing", "room", "supersedes"}``
     or ``{"action": "skip"}``).
     """
-    clusters = cluster_duplicates(drawers, tau)
+    return merge_worklist_from_clusters(cluster_duplicates(drawers, tau), tau, scope, instructions)
+
+
+def merge_worklist_from_clusters(clusters, tau, scope, instructions=None):
+    """Format logical candidates without recomputing similarities or exposing vectors."""
     items = []
     cluster_id = 0
     for c in clusters:
         partitions: dict[tuple[Any, Any], list[dict[str, Any]]] = {}
         for m in c["members"]:
             partitions.setdefault((m.get("wing"), m.get("room")), []).append(m)
-        mixed_room_split = len(partitions) > 1
+        mixed_room_split = len(partitions) > 1 or c.get("mixed_room_split")
         for members in partitions.values():
             if len(members) < 2:
                 continue

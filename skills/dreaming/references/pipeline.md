@@ -9,6 +9,28 @@ skill's `scripts/` directory. Use the provisioned interpreter, not a parsed
 launcher shebang. Run from the external session workspace so relative artifacts
 remain outside the checkout and installed skill.
 
+## Native MemPalace requirements
+
+Dreaming depends on **two unmerged upstream PRs**. Run the scripts and hub
+from the same combined build, not the official 3.13.0 package.
+
+| Required change | Consumer |
+|---|---|
+| [MemPalace/mempalace#1950](https://github.com/MemPalace/mempalace/pull/1950) | Prune uses `mempalace.dynamics.drawer_salience` on each physical drawer's metadata. |
+| [MemPalace/mempalace#1951](https://github.com/MemPalace/mempalace/pull/1951) | Merge harvest and verification call `mempalace_find_duplicates` for logical groups and pair distances. |
+
+Check that the hub advertises `mempalace_drawer_salience` and
+`mempalace_find_duplicates`. A version string alone cannot establish this.
+Use the running hub for harvest and standalone verification. For destructive
+adoption follow the [exclusive maintenance procedure](procedural.md#storage-and-support-boundary):
+the leased writer verifies against the updated palace, not the earlier
+protection snapshot.
+
+If a native scan fails, harvest writes a **blocked** worklist (exit 2).
+Unavailable procedural protection blocks harvest with exit 3. Neither is an
+empty successful scan. Resolve the cause and re-harvest; do not adopt a
+blocked worklist.
+
 ## Layered responsibilities
 
 - **Substrate — mempalace** (passive): stores drawers + embeddings + KG; serves
@@ -35,9 +57,18 @@ equivalent to "no filesystem writes."
 
 ### Task: dedup / merge (v1)
 
-- Similarity `sim(a,b) = cos(mean_embed(a), mean_embed(b))`.
-- Near-duplicate `a ~_τ b ⟺ sim ≥ τ`. Symmetric but **not transitive** →
-  clusters are connected components of the `~_τ` graph (union-find).
+- The finder queries each logical drawer's longest nonempty chunk against
+  physical neighbors. Similarity is `1 - distance` using the smallest reported
+  cosine distance for a logical pair, not cosine of averaged embeddings.
+  `--tau` is inclusive (0 to 1, default 0.9); filtering precedes rounding.
+- The combined build limits a scan to **512 physical rows** in the selected
+  scope, before exclusions. If a large wing stops `dream_survey.py`, omit
+  `merge` from its `--tasks` list and use `dream_harvest.py --task merge`
+  with both `--wing` and `--room`. An oversized room stays unverified. A
+  truncated, vector-disabled or incomplete scan cannot establish convergence.
+- Remove protected drawers and edges across wings or rooms, then rebuild
+  connected components. A protected drawer cannot link two otherwise
+  unrelated candidates. Keep physical IDs for drift checks and archival.
 - Fold `μ(C)` = one synthesised drawer per cluster (the agent's job, Phase 2).
 - Soundness constraint: `μ(C)` must preserve every atomic fact in `C`.
   This is an agent review obligation, not proved by cosine similarity.
@@ -45,6 +76,16 @@ equivalent to "no filesystem writes."
   sanctioned deletion. A successful add or an archive alone does not establish
   semantic preservation. Re-harvest is a residual-work measurement; skipped
   groups and concurrent changes mean zero clusters is not guaranteed.
+
+For a report without adoption, reuse the harvest scope and threshold:
+
+```bash
+"$MPY" "$DREAM_SCRIPTS/dream_verify.py" --palace "$PALACE" --wing "$WING" --room "$ROOM" --tau 0.9 --strict
+```
+
+The JSON report gives `complete`, `converged` and `residual`. A complete scan
+exits 0 unless `--strict` finds residual clusters (1). Failures exit 2 or 3
+as above and report `residual: null`, not zero.
 
 ### Task: contradiction / staleness
 
@@ -129,13 +170,12 @@ Harvest:
   is therefore inverted: **remove carefully, reversibly**. `merge` preserves
   source facts by add-then-delete, `contradiction` soft-invalidates KG facts,
   and `pattern` is add-only; `prune` may delete drawers after approval.
-- Ideal salience is `v(d) = usage-freq × recency × KG-degree`. Because
-  mempalace v1 has no per-drawer usage counter and only `filed_at` (filing
-  time, not last-use time), the shipped score is a composite of observable
-  signals: age from `filed_at`, KG source-degree (`source_drawer_id` triple
-  count), redundancy (maximum cosine similarity to neighbours), and ephemeral
-  marker negatives (`for now`, `one-off`, `scratch`, etc.). True usage-frequency
-  is deferred to a session-store oracle or native upstream salience.
+- The score combines age from `filed_at`, KG source degree, redundancy and
+  ephemeral markers with a **retention-only** usage boost. The native helper
+  decays copies of chunk metadata at one instant, without a search. Positive
+  access adds up to 0.2 based on the maximum access count and effective
+  strength across chunks. Missing or zero access adds nothing. Retrieval
+  does not establish usefulness or change procedural confidence.
 - Candidate selection is the guardrail heart: **multi-gate AND**, never OR. A
   drawer is proposed only when `v < v_min` AND `age_days >= age_floor_days` AND
   `kg_degree == 0` AND it is not pinned. The `kg_degree == 0` gate also means the
@@ -145,8 +185,11 @@ Harvest:
   flushed and `fsync`ed, and only then deleted through the sanctioned
   `mempalace_delete_drawer` handler, which purges the closet/AAAK index. A
   failed archive deletes nothing; the archive is lossless and reversible.
-- Apply has a protected re-check: drawers with `kg_degree > 0` or `pinned` are
-  refused even if adjudication said `prune`.
+- Dry-run and apply recompute eligibility, including pins, KG degree, physical
+  membership and topic retention. A batch cannot remove the last drawer on
+  a topic. Missing or inconsistent embeddings block scoring. New access,
+  stronger usage signals or lost telemetry require re-harvest; passive decay
+  alone does not invalidate a decision.
 - All retained procedural events and their original source/lineage drawers
   are excluded at harvest and checked live under the shared mutation lock at
   apply, including logical/physical chunk IDs. Terminal/out-of-scope history
@@ -164,13 +207,14 @@ Harvest:
   --room <room> --v-min 0.35 --age-floor-days 30 --out worklist.json
 ```
 
-Adopt:
+Preview with the hub running. For the second command, first arrange
+[exclusive maintenance](procedural.md#storage-and-support-boundary).
 
 ```bash
 "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --palace <palace> --decisions decisions.json \
   --archive-file archive.jsonl --dry-run
-"$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --palace <palace> --decisions decisions.json \
-  --archive-file archive.jsonl
+"$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --offline --palace <palace> --decisions decisions.json \
+  --archive-file archive.jsonl --verify
 ```
 
 ### Future task shape
@@ -332,7 +376,9 @@ Prune worklist:
         "kg_degree": 0,
         "redundancy": 0.94,
         "negatives": true,
-        "v": 0.12
+        "usage": {},
+        "usage_boost": 0.0,
+        "v": 0.0
       },
       "decision": null
     }
@@ -427,9 +473,9 @@ Prune:
 {"action": "keep"}
 ```
 
-If a prune decision is omitted, adoption defaults to `keep` (conservative). A
-`prune` decision may also repeat `id`, `member_ids`, `wing`, `room`, `text`, or
-`salience`; omitted values fall back to the worklist item.
+If a prune decision is omitted, adoption defaults to `keep`. Leave the
+harvested `salience` intact. A decision cannot override the usage snapshot;
+the archive records the fresh score.
 
 ```jsonc
 {"action": "skip"}
@@ -507,23 +553,11 @@ exact chunk reads and strict nonmutation boundary.
 | Bounded cost | scope by wing/room; `tau` gates the pairwise graph |
 | Procedural authority | optional reviewed advice only; explicit attributed outcomes, no feedback from retrieval and no automatic KG/ontology authority |
 
-## Upstream evolution (why harvest imports mempalace)
+## Why the Python package is required
 
-Harvest reads the ChromaDB collection directly (via `mempalace.palace.get_collection`)
-because **no MCP tool exposes raw embeddings or a bulk near-duplicate scan** —
-`mempalace_search` is query-based top-N only, and `mempalace dedup` is
-destructive keep-longest, not a cluster finder. That direct read is the sole
-reason the scripts need a Python that can `import mempalace`.
-
-The clean long-term fix is a **read-only server-side cluster finder** upstream in
-MemPalace, which would make this pipeline fully MCP-native (no library/venv
-coupling), exact-cosine, and scalable. See
-[`upstream-find-duplicates-proposal.md`](upstream-find-duplicates-proposal.md)
-for the paste-ready proposal. Until that lands, the script-based harvest here is
-the working approach.
-
-For prune, the clean long-term fix is native per-drawer salience dynamics:
-MemPalace/mempalace#1921 would add drawer usage-frequency / last-activated
-signals so `usage-freq` becomes native instead of proxied by host session data or
-observable heuristics. See
-[`upstream-drawer-salience-proposal.md`](upstream-drawer-salience-proposal.md).
+Merge uses the native finder, but prune still needs physical embeddings to
+compute redundancy. It reads those rows through the Python collection API
+and checks membership against the hub inventory. A capped salience listing
+cannot replace that scan. The original [duplicate finder](upstream-find-duplicates-proposal.md)
+and [salience](upstream-drawer-salience-proposal.md) proposals are historical;
+use the [current requirements](#native-mempalace-requirements) above.

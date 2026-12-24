@@ -25,15 +25,15 @@ import sys
 
 import dream_ontology
 import dream_palace
-from dream_metadata import is_generated_observation
-from dream_procedural_palace import exclude_protected_drawers, ProtectionUnavailable
+from dream_metadata import is_generated_observation, is_procedural_record
+from dream_procedural_palace import live_protected_drawer_ids, ProtectionUnavailable
 from dream_lib import (
     build_contradiction_worklist,
     build_gap_worklist,
     build_pattern_worklist,
     build_prune_worklist,
     build_reflect_worklist,
-    build_worklist,
+    merge_worklist_from_clusters,
     compute_redundancy,
     deductive_closure,
     drawer_salience,
@@ -44,6 +44,10 @@ from dream_lib import (
     ontology_version,
     select_prune_candidates,
 )
+
+DEFAULT_V_MIN = .35
+DEFAULT_AGE_FLOOR_DAYS = 30
+
 
 def _content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -85,6 +89,38 @@ def _degree_for(drawer: dict, degrees: dict[str, int]) -> int:
     return sum(degrees.get(drawer_id, 0) for drawer_id in ids)
 
 
+def harvest_merge_worklist(path, *, wing=None, room=None, tau=.9, instructions=None):
+    if type(tau) not in (int, float) or not 0 <= tau <= 1:
+        raise ValueError("merge tau must be finite and between zero and one")
+    clusters = dream_palace.find_duplicate_clusters(
+        path, wing=wing, room=room, tau=tau, exclude_ids=live_protected_drawer_ids(path))
+    worklist = merge_worklist_from_clusters(
+        clusters, tau, {"palace": path, "wing": wing, "room": room}, instructions)
+    _stamp_merge_hashes(worklist)
+    return worklist
+
+
+def score_prune_drawers(path, *, wing, room, protected):
+    """Resolve protection before calculating redundancy and topic retention."""
+    drawers = [d for d in dream_palace.load_prune_drawers(path, wing=wing, room=room)
+               if not protected.intersection([d["id"], *d["member_ids"]]) and not is_procedural_record(d)]
+    degrees = dream_palace.kg_protection_degree(path)
+    redundancy = compute_redundancy(drawers)
+    now = datetime.now()
+    scored = []
+    for drawer in drawers:
+        metadata = drawer.get("metadata") or {}
+        scoring_input = {**drawer, "filed_at": metadata.get("filed_at", drawer.get("filed_at"))}
+        scored.append({
+            **drawer,
+            "salience": drawer_salience(
+                scoring_input, redundancy[drawer["id"]], _degree_for(drawer, degrees),
+                now=now, usage=drawer.get("usage")),
+            "pinned": bool(drawer.get("pinned") or metadata.get("pinned")),
+        })
+    return scored
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--palace", help="Path to the mempalace palace directory (default: mempalace config)")
@@ -99,9 +135,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="Cosine-similarity threshold; defaults to 0.9 for merge and 0.75 for pattern")
     ap.add_argument("--min-support", type=int, default=None,
                     help="Minimum support for pattern themes (default 3) or induced ontology rules (default 2)")
-    ap.add_argument("--v-min", type=float, default=0.35,
+    ap.add_argument("--v-min", type=float, default=DEFAULT_V_MIN,
                     help="Maximum salience value for prune candidates (default 0.35)")
-    ap.add_argument("--age-floor-days", type=int, default=30,
+    ap.add_argument("--age-floor-days", type=int, default=DEFAULT_AGE_FLOOR_DAYS,
                     help="Minimum drawer age for prune candidates (default 30)")
     ap.add_argument("--rooms", default="diary",
                     help=(
@@ -180,34 +216,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.task in {"prune", "merge"}:
         try:
-            drawers = exclude_protected_drawers(path, dream_palace.load_logical_drawers(
-                path, wing=args.wing, room=args.room))
-        except ProtectionUnavailable as exc:
+            if args.task == "merge":
+                worklist = harvest_merge_worklist(
+                    path, wing=args.wing, room=args.room, tau=args.tau if args.tau is not None else .9,
+                    instructions=args.instructions)
+            else:
+                scored = score_prune_drawers(path, wing=args.wing, room=args.room,
+                                             protected=live_protected_drawer_ids(path))
+        except Exception as exc:  # Never leave a previous worklist actionable after a failed scan.
+            protection = isinstance(exc, ProtectionUnavailable)
+            reason = "protection_unavailable" if protection else "native_scan_failed"
             with open(args.out, "w", encoding="utf-8") as fh:
-                json.dump({"status": "blocked", "reason": "protection_unavailable",
+                json.dump({"status": "blocked", "reason": reason,
                            "task": args.task, "items": []}, fh)
             print(str(exc), file=sys.stderr)
-            return 3
+            return 3 if protection else 2
     if args.task == "prune":
-        degrees = dream_palace.kg_protection_degree(path)
-        redundancy = compute_redundancy(drawers)
-        now = datetime.now()
-        scored = []
-        for drawer in drawers:
-            metadata = drawer.get("metadata") or {}
-            drawer_for_salience = {**drawer, "filed_at": metadata.get("filed_at", drawer.get("filed_at"))}
-            scored.append(
-                {
-                    **drawer,
-                    "salience": drawer_salience(
-                        drawer_for_salience,
-                        redundancy[drawer["id"]],
-                        _degree_for(drawer, degrees),
-                        now=now,
-                    ),
-                    "pinned": metadata.get("pinned", False),
-                }
-            )
         candidates = select_prune_candidates(
             scored,
             v_min=args.v_min,
@@ -223,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
         with open(args.out, "w", encoding="utf-8") as fh:
             json.dump(worklist, fh, indent=2, ensure_ascii=False)
         print(
-            f"harvested {len(drawers)} drawers -> {len(worklist['items'])} prune candidate(s) "
+            f"harvested {len(scored)} drawers -> {len(worklist['items'])} prune candidate(s) "
             f"(v<v_min, age>=floor, kg_degree=0) -> {args.out}",
             file=sys.stderr,
         )
@@ -361,22 +385,13 @@ def main(argv: list[str] | None = None) -> int:
             json.dump(worklist, fh, indent=2, ensure_ascii=False)
         return 0
 
-    tau = args.tau if args.tau is not None else 0.9
-    worklist = build_worklist(
-        drawers,
-        tau=tau,
-        scope={"palace": path, "wing": args.wing, "room": args.room},
-        instructions=args.instructions,
-    )
-    _stamp_merge_hashes(worklist)
-
     with open(args.out, "w", encoding="utf-8") as fh:
         json.dump(worklist, fh, indent=2, ensure_ascii=False)
 
     n_items = len(worklist["items"])
     n_drawers = sum(item["evidence"]["size"] for item in worklist["items"])
     print(
-        f"harvested {len(drawers)} logical drawers -> {n_items} merge cluster(s) "
+        f"harvested {n_items} merge cluster(s) "
         f"covering {n_drawers} drawers -> {args.out}",
         file=sys.stderr,
     )
