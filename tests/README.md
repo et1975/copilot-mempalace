@@ -170,7 +170,9 @@ execution: tests share process-global module and environment state.
 Use **only the maintainer's PR-inclusive build**, even for offline testing or
 lock regeneration. A version number alone is not provenance. The public
 distribution is not a substitute, even from a local package cache. Dreaming
-requires the fork's `drawer_salience` and `tool_find_duplicates` APIs. Results
+requires two unmerged upstream changes: [MemPalace/mempalace#1950](https://github.com/MemPalace/mempalace/pull/1950)
+for `drawer_salience` and [MemPalace/mempalace#1951](https://github.com/MemPalace/mempalace/pull/1951)
+for `tool_find_duplicates`. Results
 from other builds are comparison baselines, not release evidence.
 
 The approved `mempalace-3.13.0-py3-none-any.whl` corresponds to source
