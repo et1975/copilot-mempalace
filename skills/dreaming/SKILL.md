@@ -9,8 +9,7 @@ Offline consolidation for a mempalace palace, modelled on Anthropic's Claude
 "dreaming": between sessions, review the store, merge duplicates, surface KG
 contradiction/staleness candidates, induce recurring cross-session lessons, and
 construct new quote-grounded reflections, then prune stale low-salience drawers
-to keep it high-signal — **without** the palace
-itself needing any model. Cognition lives here (in you, the agent);
+to keep it high-signal. Cognition lives here (in you, the agent);
 mechanics live in Python scripts; storage stays in mempalace.
 
 > **Run this in a dedicated/fresh session, never inline during feature work.**
@@ -81,30 +80,33 @@ tables below are shorthand for `"$MPY" "$DREAM_SCRIPTS/<name>"`.
 > `dream_survey.py` is read-only: `induce-rules` candidates go to a throwaway
 > ontology, and it never adopts. Adjudication/adopt still use the per-task
 > `dream_harvest.py` + `dream_adopt.py` flow. The default task set is
-> `contradiction, induce-rules, pattern, reflect, merge, prune` — so a default
-> survey now includes the constructive **reflect** pass (bounded cluster seeds,
-> read-only) alongside the consolidation tasks.
+> `contradiction, induce-rules, pattern, reflect, merge, prune, procedural-review`.
+> The procedural pass discovers wings from the hub's `procedural` room.
 >
 > **Legacy read boundary:** "read-only" here means no adoption, not a universal
 > filesystem guarantee. Existing collection opens and KG premise loading can
 > initialize/reconcile legacy state; ontology candidate commands write explicit
-> artifacts. The new procedural read commands have a separate strict contract
-> ([procedural reference](references/procedural.md)).
+> artifacts. Procedural storage uses only the running custom MemPalace hub.
+> Search may potentiate salience, never evidence. Merge/prune must stop if
+> procedural protection cannot be verified. See the [procedural reference](references/procedural.md).
 
 | # | Phase | Who | Command / action |
 |---|-------|-----|------------------|
-| 0 | Scope | you | pick task: merge (`--wing`, optional `--room`, `--tau`), contradiction (`--task contradiction`), pattern (`--task pattern`, `--wing`, `--rooms`, `--min-support`, `--source {diary,sessions,both}`), reflect (`--task reflect`, `--source {diary,sessions,both}`, `--wing`, `--rooms`, `--min-support`), rule induction (`--task induce-rules`, `--min-support`, `--ontology-out`), or prune (`--task prune`, `--wing`, optional `--room`, `--v-min`, `--age-floor-days`) + optional `--instructions` |
+| 0 | Scope | you | pick task: merge (`--wing`, optional `--room`, `--tau`), contradiction (`--task contradiction`), pattern (`--task pattern`, `--wing`, `--rooms`, `--min-support`, `--source {diary,sessions,both}`), reflect (`--task reflect`, `--source {diary,sessions,both}`, `--wing`, `--rooms`, `--min-support`), rule induction (`--task induce-rules`, `--min-support`, `--ontology-out`), prune (`--task prune`, `--wing`, optional `--room`, `--v-min`, `--age-floor-days`) or [procedural-review](references/procedural.md#procedural-review) (`--task procedural-review`, `--wing`) + optional `--instructions` |
 | 1 | Harvest | script | merge: `dream_harvest.py --palace <p> --wing <w> --tau 0.9 --out worklist.json`; contradiction: `dream_harvest.py --palace <p> --task contradiction --out worklist.json`; pattern: `dream_harvest.py --palace <p> --task pattern --wing <w> --rooms diary --min-support 3 --out worklist.json`; reflect: `dream_harvest.py --palace <p> --task reflect --wing <w> --rooms diary --source diary --min-support 2 --out worklist.json`; rule induction: `dream_harvest.py --palace <p> --task induce-rules --min-support 2 --ontology-out <p>/ontology.json`; prune: `dream_harvest.py --palace <p> --task prune --wing <w> --room <r> --v-min 0.35 --age-floor-days 30 --out worklist.json` (READ-ONLY except ontology candidate writes for `induce-rules`) |
+| 1 | Harvest procedural-review | script | `dream_harvest.py --palace <p> --task procedural-review --wing <w> --out worklist.json` (no adoption) |
 | 2 | Adjudicate | **you** | fill each `worklist.json` item's `decision`; save as `decisions.json` |
 | 3 | Review | human/auto | diff proposed merge text vs the originals; approve a subset |
-| 4 | Adopt | script | `dream_adopt.py --palace <p> --decisions decisions.json [--verify]` (merge: add merged/delete originals; contradiction: soft-invalidate stale KG facts; pattern: add surfaced lessons only; prune: archive to JSONL then delete) |
+| 4 | Adopt | script | `dream_adopt.py --palace <p> --decisions decisions.json [--verify]` (merge: add merged/delete originals; contradiction: soft-invalidate stale KG facts; pattern: add surfaced lessons only; prune: archive to JSONL then delete; procedural-review: append confidence verdict or pending proposal only) |
 | 5 | Verify | script | pass `--verify` to Phase 4 to re-harvest the same scope in the *same* call and print the residual count (no separate command). Expect resolved merge clusters or functional contradictions to disappear. For pattern and prune, treat this as a maintenance loop. Non-empty ⇒ didn't converge or was intentionally skipped |
 
 For an *attended* run, `dream_adopt.py --dry-run` first previews the exact
 writes. For an *unattended* dream (the default), skip the separate dry-run and
-adopt with `--verify` in one call — the adjudication already is the decision.
+adopt with `--verify` in one call, subject to each task's authority limits.
+Destructive merge/prune requires [exclusive maintenance](references/procedural.md#storage-and-support-boundary);
+never stop a live hub or bypass protection to run unattended.
 
-For a mempalace tool install, prefer the interpreter that owns the package:
+Use the preprovisioned custom MemPalace interpreter:
 
 ```bash
 "$MPY" "$DREAM_SCRIPTS/dream_harvest.py" --palace <palace> --task pattern --wing <wing> \
@@ -381,12 +383,24 @@ there is no separate skill.
   novelty gate and review-before-adopt are the anti-resurfacing mechanisms; a
   re-harvest naturally produces different clusters and is not a fixpoint test.
 
-## Optional procedural enrollment — empirical advice, not proof
+## Procedural review and explicit enrollment
 
-**Only when the user opts into procedural learning for one repository**, use
-`scripts/dream_procedure.py`; normal reflect, pattern, survey and recall must
-not implicitly enroll rules or record feedback. No new skill/agent is required.
+The dispatcher defaults to `guidance_drafts` in eligible private Git sessions.
+`COPILOT_MEMPALACE_HOOKS_DISABLE=procedural` opts out of automatic offers and
+drafts. Neither delivery nor dreaming enrolls rules or records outcomes.
 Read [the exact artifact/CLI contract](references/procedural.md) first.
+
+**`procedural-review`:** inspect the rule, dated originals, adverse outcomes,
+contrast hits and ended KG references. More than seven days triggers review,
+not expiry. Cite unchanged original source IDs and give a reason or skip.
+`holds` refreshes confidence; `weakened` and `needs_review` cap it at `low`.
+These verdicts need no human approval but cannot dismiss harm or change
+maturity. `replace`, `retire` and `maturity` are **pending proposals only**;
+wait for human approval. Keep the adjudicated file for rationale and retries.
+See [decision format and checks](references/procedural.md#procedural-review).
+
+**Enrollment and trials require explicit permission for the target repository.**
+Use `dream_procedure.py` with the resolved wing and palace:
 
 1. **Propose:** explicitly author a scoped rule/anti-pattern, applicability and
    exceptions. Cite at least three independent original source sessions.
@@ -396,15 +410,17 @@ Read [the exact artifact/CLI contract](references/procedural.md) first.
    every bounded support/contrast result with a reason and exact reference.
    Resolve all current review heads and adverse evidence. No counterexample
    found means none within this search. Approval is not helpful feedback.
-3. **Cold start:** at task start, after ordinary recall, `guidance --task
+3. **Delivery:** at task start, after ordinary recall, `guidance --task
    --repository` returns eligible established/proven advice only.
    `--include-candidates` deliberately opts into labeled approved trials;
    choose a safe bounded task, never expose harm just to gather data.
    `status --repository` provides strict read-only source health, coverage,
    capacity and suppression counts without embeddings or host-session input.
-   Hook consumers may request `guidance --max-bytes 8192`; core formatting
-   retains the existing combined five-item / 6,000-character limits and drops
-   whole lowest-ranked items, never applicability or exceptions.
+   Confidence is not maturity. A clean established/proven rule is `high`
+   through day 7 after human approval or `holds`, `medium` through day 30,
+   then `low`. Treat `low` as a hypothesis to verify, not an action guide.
+   Budget limits (five items, 6,000 characters, 8,192 bytes) drop whole low
+   items first, never applicability or exceptions.
    `draft --repository --input RECEIPT --out NEW_FILE` optionally reads an
    explicit `--session-store`, otherwise uses bounded captured originals.
    It creates only a review packet outside the palace. Missing current turns
@@ -418,12 +434,10 @@ Read [the exact artifact/CLI contract](references/procedural.md) first.
    lineage. Do not negate harmful wording automatically, delete adverse
    evidence, or promote maturity labels to ontology/KG authority.
 
-All commands require explicit `--palace` and `--wing`. These commands need an
-existing SQLite-exact palace and installed local MiniLM. WAL-aware read-only
-access supports an open writer; incomplete WAL/SHM states fail explicitly.
-Commands never download, convert backends or checkpoint storage. Guidance is at most
-five combined items / 6,000 serialized characters, not tokens. Retained events
-protect source drawers at harvest and locked apply even after retirement.
+`resolve-wing` and `precheck` accept optional palace/wing overrides; other
+`dream_procedure.py` commands require `--palace` and `--wing`. Reuse the unique
+project wing, including legacy aliases; abstain on ambiguity. Retained events
+protect source drawers at harvest and apply even after retirement.
 External deletion is still possible; never claim tamper-proof storage.
 
 Future `kind`s are reserved — see [`references/pipeline.md`](references/pipeline.md)

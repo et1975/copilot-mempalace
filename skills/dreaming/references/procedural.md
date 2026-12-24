@@ -1,4 +1,21 @@
-# Opt-in procedural memory (procedural-v2)
+# Repository procedural memory (procedural-v2)
+
+**Default: `guidance_drafts`.** The installed Copilot dispatcher offers advice
+after successful ordinary recall in eligible private Git sessions. For nonempty
+offers it can file a review pointer at `agentStop` or `preCompact`. Neither
+is permission to act, enroll a rule, run a candidate trial, persist a historical
+receipt or infer an outcome. Treat **low confidence as a hypothesis to verify,
+not an action guide**. [Procedural review](#procedural-review) reassesses
+evidence instead of expiring advice.
+
+To opt out before launching, set `COPILOT_MEMPALACE_HOOKS_DISABLE=procedural`
+or put `{"version":1,"handlers":{"procedural":{"enabled":false}}}` in the
+private `${COPILOT_HOME:-~/.copilot}/hooks/mempalace-hooks.config.json`.
+`handlers.procedural.config` also accepts `{"mode":"off"}` or a `path` to
+a private legacy config. Missing dispatcher files always mean defaults, even
+with `--config` or `COPILOT_MEMPALACE_HOOKS_CONFIG`. Invalid or unreadable
+dispatcher files disable procedural and steering. A missing or invalid
+referenced legacy config keeps procedural off; never fall back to discovery.
 
 Procedural advice is empirically reviewed guidance, not a deductive premise.
 Quote/hash checks establish provenance, not whether a conclusion follows or
@@ -10,38 +27,31 @@ reconciles KG provenance or changes KG authority.
 
 ## Storage and support boundary
 
-Events are ordinary drawers in an explicit wing's `procedural`
-room. Each holds `kind=procedural_event`, `schema_version=1`, and `event`
-metadata, natively or in the existing `<!--dreaming-meta: ...-->` trailer.
+**Server only for procedural storage.** Use the preprovisioned custom
+MemPalace build and running hub for the selected palace (including Chroma).
+The client never opens a local palace backend as fallback, starts the hub,
+downloads models or converts storage. Other dreaming tasks retain their
+existing palace access. KG premise loading may reconcile provenance and
+explicit ontology commands can write.
+
+Merge/prune **fail closed** if procedural protection is unavailable. Harvest
+checks through the hub. Destructive adoption needs exclusive maintenance,
+not a live shared hub: arrange downtime for the hub, raw writers and sync
+and verify a checkpointed database first. Under the writer lease a private
+read-only MCP server inspects a disposable copy for protection; the sanctioned
+writer applies ordinary changes to the original. `--offline` cannot bypass
+exclusion, protection or integrity checks. Never remove WAL files to proceed.
+
+Within one project wing, use `procedural` for events, `procedural-sources`
+for original witnesses, `procedural-receipts` for separately consented history
+and `procedural-drafts` for review pointers. Schema-1 event drawers carry
+`kind=procedural_event`, `schema_version=1`, and `event` metadata natively
+or in a `<!--dreaming-meta: ...-->` trailer. Schema-2 events store the
+canonical JSON envelope directly as the drawer body.
 Event chunks are reassembled without inserted delimiters. Records are historic,
 not instructions: resolve them through `guidance`/`explain` before use.
 
-New procedural commands support **existing SQLite-exact palaces only**, except
-[`impact` inventory-only diagnostics](#recorded-evidence-impact-report), which
-can inspect Chroma metadata read-only without validating procedural history or
-enabling advice. Strict
-read commands (`validate`, `guidance`, `task-guidance`, `use-check`, `explain`, `status`, `draft --out`,
-`feedback-prepare`, `feedback-adjudicate`,
-`receipt-get`, `delivery-status`, and write-command preparation/
-dry-run) use WAL-aware read-only connections, including while a writer remains
-open. They observe committed, uncheckpointed data and prohibit application-data
-and schema writes. SQLite may update SHM reader-coordination bytes; those are
-not procedural state changes. Incomplete WAL/SHM pairs fail explicitly before
-opening the backend. Reads never checkpoint, ignore pending WAL, or require
-writer shutdown. Do not delete WAL/SHM files. A shared directory lock excludes
-this package's mutations during the read without taking a write lock;
-unrelated external writers are not coordinated. Write commands acquire and
-release the installed MCP writer lease as well as the package's directory lock;
-ownership refusals are errors, not an invitation to bypass the owning writer.
-
-The installed Chroma backend does not honor read-only opening; commands refuse it
-rather than silently migrate/initialize storage. There is no automatic backend
-conversion. Legacy dreaming operations still use their ordinary backend;
-their live procedural protection lookup reuses that backend and does not claim
-strict nonmutation. Legacy contemplation may reconcile provenance on premise
-loading and explicit ontology commands can write; it is not uniformly read-only.
-
-Guidance uses the selected MemPalace hub's configured embedder through
+Guidance and contrast searches use the selected hub's configured embedder through
 `mempalace_search`. The client does not load or download a local model.
 Search may update salience on the server, including for hits later excluded
 from guidance. The client never changes those settings or uses salience or
@@ -63,8 +73,8 @@ verified repository, original session, observation timestamp and source hash.
 Its key includes the exact as-written source ID, including a physical chunk ID,
 but excludes the quotation. Capture actor/time are audit data, not new sessions.
 
-Every append path, including direct `append_event` without a callback, performs
-mandatory admission under the package mutation lock. It first recognizes an
+Event publication, including direct `append_event`, performs mandatory
+admission through the hub. It first recognizes an
 already committed event, then checks policy and original/captured sources,
 preflights every missing record's size, captures missing sources, verifies fresh
 palace-only readback, and finally appends/verifies the event. Source capture may
@@ -144,7 +154,40 @@ Set `MPY` to the absolute path of the Python interpreter that already owns
 MemPalace, and `DREAM_SCRIPTS` to the absolute path of the dreaming skill's
 `scripts/` directory. Examples also use `$PALACE`, `$ARTIFACTS` and `$STORE`
 (session-store.db). `$ARTIFACTS` must be outside the palace and checkout.
-All commands require `--palace PATH --wing PROJECT`.
+`dream_procedure.py` requires `--palace PATH --wing PROJECT` except for the
+two discovery commands below.
+
+### Repository and wing discovery
+
+For automatic discovery, `sessionStart` requires one local/worktree GitHub
+`origin` URL (HTTPS, `ssh://git@github.com/…` or `git@github.com:…`), unchanged
+by URL rewrites. It binds the resolved root and lowercase `owner/repository`
+to the session. Shared sessions, uncertain pairing or changed scope stop
+automatic delivery. For explicit checks supply the real checkout and observed
+repository, not a guess based on the directory:
+
+```bash
+"$MPY" "$DREAM_SCRIPTS/dream_procedure.py" resolve-wing --cwd "$CHECKOUT" --repository owner/repository
+"$MPY" "$DREAM_SCRIPTS/dream_procedure.py" precheck --cwd "$CHECKOUT" --repository owner/repository
+```
+
+Both accept `--palace` (otherwise `MEMPALACE_PALACE_PATH`, then configured
+palace) and `--wing`. `resolve-wing` alone permits omitting `--repository`.
+An explicit wing wins, then the project config's wing. Otherwise compare
+the normalized remote name and main worktree directory against known wings,
+including spelling aliases, and active `has_remote` facts for the full
+repository. Reuse one match, propose the normalized directory if none, and
+abstain on multiple matches. Reads expand aliases; leave legacy drawers in
+place. Both commands can record an observed `<wing> has_remote owner/repository`
+KG fact when names differ and the mapping is unambiguous. This is not rule
+authority. Check `alias_fact` for `written`, `exists` or `skipped`.
+
+Inspect JSON, not exit status alone. Require `health:"ok"` **and** a resolved
+`wing`; `wing_status:"ambiguous"`, `hub_unavailable` or blocked health is not
+healthy empty. Only `precheck` checks deliverable rules. With healthy scope,
+`has_rules:false` skips automatic guidance and drafts, including when only
+candidates exist. The dispatcher caches one startup check per session; use
+`status` to inspect coverage and start a new session after correcting setup.
 
 ### Manual delivery in ordinary work
 
@@ -187,10 +230,9 @@ For a procedure that could affect the next action:
 | Unknown receipt write outcome | Preserve and retry the exact immutable artifact/ID/digest. A new occurrence is not a retry; committed acknowledgment is not new permission. |
 
 Offered pointer ≠ full reading ≠ intention ≠ performed application ≠ helpfulness.
-The optional hook emits only the first; Stop or PreCompact may file a
-review-only pointer, never automatic attribution. Manual delivery does not require authenticated
-host certification. Automatic registration/enablement and stronger pinned-cache
-capabilities remain separate, unproven deployment decisions.
+The hook emits only the first; Stop or PreCompact may file a review-only
+pointer, never automatic attribution. Manual delivery does not require or
+establish authenticated host interception or pinned-cache capabilities.
 
 ### Separately consented historical receipts
 
@@ -248,13 +290,12 @@ permissions for the packet's exact repository/wing/session/actor; both must be
 `allow`, with distinct user-message references. The receipt's
 `receipt_permission_ref` must equal current `receipts_ref`. The witness expires
 after 60 seconds and future times fail. Publication rereads the permission file
-under the sanctioned MCP writer lease **and** palace mutation lock, after a
-second race lookup. Receipt-only opt-out leaves ordinary advice possible;
+after a second lookup and before submitting to the hub. Receipt-only opt-out leaves ordinary advice possible;
 advice opt-out also stops fresh receipt publication. These are cooperative
 checks, not host-authenticated consent or an atomic guarantee against an
 external revocation after the last check.
 
-An initial **read-only exact-ID/digest lookup precedes writer construction and
+An initial **read-only exact-ID/digest lookup precedes submission and
 permission access**. Identical committed retries return `already_exists` even
 after opt-out, without `--permissions`, or when the installed writer is disabled.
 A changed envelope at that ID is a conflict. New records return `appended` only
@@ -305,8 +346,8 @@ Existing event envelopes and historical receipts retain their original
 digests; reading an old receipt does not authorize using its packet. The
 `task-guidance` command offers complete eligible advice in a bounded packet;
 it is not acknowledgment, intention, application, helpfulness, enrollment or
-an authorization token. Ordinary recall and actual repository opt-in precede
-these commands. They never write palace records or construct a writer.
+an authorization token. Ordinary recall and explicit target permission precede
+these manual commands. They append no records; search may potentiate salience.
 
 ```bash
 "$MPY" "$DREAM_SCRIPTS/dream_procedure.py" task-guidance \
@@ -466,10 +507,10 @@ tool, event or time intervened. No atomic guarantee spans a cooperative check
 and later work; external writers or user changes require another check.
 Compaction/resume independently refreshes identity, context and permissions.
 Cached text, compact projections, old grants and future receipts cannot renew
-permission or postpone revocation. Hooks remain off; this is an explicit CLI
+permission or postpone revocation. This is an explicit CLI
 path, not a claim of authenticated host interception.
 
-The optional adapter resolves shared validation from the trusted configured
+The adapter resolves shared validation from the trusted resolved
 `procedure_script` directory, not from the hook's installation directory.
 Keep `dream_procedural_guidance.py`, `dream_procedural.py` and
 `dream_metadata.py` beside that script. Both delivery and retained-packet
@@ -547,7 +588,8 @@ invalid request. A missing source/store is not a successful empty validation.
 Schema 1 reports `repository`, UTC `as_of`, `status` (`ok`/`blocked`),
 `readiness` (`no_rules`, `ready`, `requires_review`, `blocked`),
 `capture_coverage`, `rule_counts`, `suppression_counts`, `evidence_errors`,
-`record_count`, `encoded_bytes`, `warnings` and `capacity`.
+`record_count`, `encoded_bytes`, `warnings`, `capacity`, `duplicate_create`
+and `needs_review`.
 `ready` means at least one eligible established/proven rule, **not** evidence
 that any rule is useful for the current task. A healthy empty repository is
 `no_rules`, not an unavailable palace disguised as empty.
@@ -586,11 +628,11 @@ Schema 1 separates wing-wide `native_inventory` from repository-scoped rule
 history. Inventory reports `physical` storage records and reconstructed `logical`
 drawers for `events`, `sources`, and `receipts`. The explicit inventory scope has
 `repository_filter:"unavailable"`: counts do not establish which repository a
-record belongs to. Wing matching is exact, without ordinary-retrieval aliases.
+record belongs to. Wing reads include legacy spellings.
 Incomplete pages, chunks, conflicting markers and exceeded bounds fail rather
 than return partial counts.
 
-On the supported SQLite-exact backend, `validated_history:"available"` uses the
+Through the hub, `validated_history:"available"` uses the
 existing event projection, published-source validation and receipt readers.
 `rules` lists current definitions, maturity, eligibility and suppression reasons,
 including held, older or retired rules and receipt-only rule IDs whose current
@@ -604,17 +646,8 @@ with harmful precedence. No application/outcome pairing or conversion rate is
 inferred. Source failures return `status:"blocked"` and nonzero with diagnostics;
 unreadable event or receipt storage is an error, not empty history.
 
-For a Chroma palace, the same command provides **diagnostics only** by opening its
-existing SQLite metadata read-only, with a consistent committed-WAL snapshot and
-no persistent Chroma client. It reports `validated_history:"unsupported_backend"`
-and `rules:null`: native metadata/chunk inventory is not procedural body,
-source, receipt or rule-history validation and does not enable advice, enrollment
-or feedback. The configured collection and one metadata segment must exist in a
-recognized schema. Unsupported schemas, missing documents, ambiguous storage
-or incomplete WAL/SHM pairs fail explicitly; the command never repairs storage.
-
-`evidence_status:"no_recorded_evidence"` means no native records were found in
-the exact wing, not that no advice was offered, read or applied.
+`evidence_status:"no_recorded_evidence"` means no inventoried records were found
+in the selected wing, not that no advice was offered, read or applied.
 `native_records_present` means stored records exist, not that they are valid
 guidance or useful. `status:"ok"` means the requested report succeeded, not that
 the procedural backend is enabled or the rules work. `unmeasured_stages`
@@ -890,6 +923,70 @@ must refer to an existing proposal, and cannot create a cycle. Retired/replaced
 identities cannot be revived by later/concurrent approval. Validation packets
 do not expire, but admission still checks current heads and original support.
 
+### Procedural-review
+
+The default `dream_survey.py` task set includes `procedural-review`. A survey
+or harvest produces worklists, never verdicts. With no explicit survey wings,
+the hub's `procedural` room supplies them. To survey just this task or harvest
+one wing:
+
+```bash
+"$MPY" "$DREAM_SCRIPTS/dream_survey.py" --palace "$PALACE" \
+  --tasks procedural-review --worklists-dir "$ARTIFACTS/worklists"
+"$MPY" "$DREAM_SCRIPTS/dream_harvest.py" --palace "$PALACE" \
+  --task procedural-review --wing project --out "$ARTIFACTS/worklist.json"
+```
+
+Review nonterminal rules after **more than seven days** since the latest
+human approval or `holds` (falling back to validation or proposal time).
+Other triggers include unacknowledged harmful outcomes, post-capture changes,
+hash drift, recent bounded contrast hits and ended referenced KG facts.
+`KG_REF: {"subject":"parser","predicate":"uses","object":"v1"}` on its own line in rule
+text, conditions, exceptions or evidence quotes, or a `kg_refs` list in
+evidence drawer metadata, names a complete triple. The end second is
+inclusive (date-only: through 23:59:59 UTC); a future end is not expiry.
+Neither age nor a contrast hit proves that a rule is wrong.
+
+Inspect the complete definition, dated originals, adverse outcomes, contrasts
+and ended facts. Leave `decision` null or `{"action":"skip"}` to abstain.
+Otherwise give a reason and cite actual, unchanged `evidence[].source_id`
+values. Drafts, dream events, generated copies and unverified hits are not
+independent support. Example `decision`:
+
+```json
+{"action":"holds","reason":"The original cases still exercise this trigger and no exception applies.","evidence_refs":["original-source-id"]}
+```
+
+| Action | Authority |
+|---|---|
+| `holds` | Append `dream_verdict` refreshing confidence after checking all originals. Never dismiss harm or override eligibility. |
+| `weakened`, `needs_review` | Append `dream_verdict` capping confidence at `low`. |
+| `replace`, `retire`, `maturity` | Append `dream_proposal` with `pending_approval` only. Human approval is required. For `replace`, also supply `replacement_rule_id` for a distinct, nonterminal same-repository proposal with current original support. |
+
+Confidence verdicts need no human approval. They never enroll, approve,
+change maturity, delete, retire, replace or grant outcome credit. Retain
+the adjudicated JSON as the rationale: the verdict's `dream_run_id` binds
+the decision and evidence-change digests, not a separate reason field.
+
+To approve a proposed `replace` or `retire`, use a separate `review` with
+`schema_version:2`, `actor_kind:"human"` and the normal grounded review
+payload plus `approval_ref` naming the prior **proposal drawer ID**, not
+its event ID. Match the rule, action and replacement target. Never label an
+agent decision human. A `maturity` request has no terminal review action or
+manual score override; the maturity projection still depends on outcomes.
+
+```bash
+"$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --palace "$PALACE" \
+  --decisions "$ARTIFACTS/decisions.json" --dry-run
+"$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --palace "$PALACE" \
+  --decisions "$ARTIFACTS/decisions.json" --verify --strict
+```
+
+Dry-run does not append. Adoption rechecks current history, cited originals
+and review signals. Re-harvest and reassess changed work; for an unknown
+append outcome retry the **identical** adjudicated file. Verification measures
+residual work, not approval. `--strict` exits nonzero for remaining items.
+
 ### Explicit outcomes
 
 Outcome `payload`:
@@ -954,7 +1051,8 @@ For deliberate one-task candidate use, follow the
 [bounded trial playbook](procedural-trials.md), including compatible-local reuse,
 target-original enrollment, current permission and fresh applicability/use checks.
 
-After ordinary evidence recall, explicitly opt into repository-scoped advice:
+After ordinary evidence recall, inspect repository-scoped advice. Only run
+the second command for a separately authorized candidate trial:
 
 ```bash
 "$MPY" "$DREAM_SCRIPTS/dream_procedure.py" guidance --palace "$PALACE" --wing project \
@@ -969,9 +1067,11 @@ After ordinary evidence recall, explicitly opt into repository-scoped advice:
 
 Guidance returns `policy_version`, `ranking_strategy` (`embedder`),
 `embedder_fingerprint` (`null` when undisclosed), `as_of`, `repository`, `status`,
-`item_count`, `omitted_count`, `rules`, `anti_patterns`, and `trials`. Items
+`item_count`, `omitted_count`, `low_confidence_omitted_count`, `rules`,
+`anti_patterns`, and `trials`. Items
 include immutable ID/type/statement, applicability, **all** exceptions,
-maturity, effective score, cosine relevance, latest validation and up to three
+maturity, `confidence` (`band` and `reasons`), effective score, relevance,
+latest validation and up to three
 compact original source references. Trial items carry
 `delivery="approved_candidate_trial"`. `explain` includes all retained events,
 review heads, dispositions, score terms/decay anchors, duplicate count,
@@ -981,8 +1081,9 @@ snapshot query: missing live evidence is reported even for retired rules.
 Exact repository matching and eligibility precede ranking. Search requests
 up to 100 vector hits in the selected wing's `procedural` room. Only verified
 proposal IDs and exact stored text or chunks can contribute a score. Reviews,
-outcomes and `also_in` references cannot supply matches. Results sort by best
-raw similarity descending, then effective score descending, then rule ID.
+outcomes and `also_in` references cannot supply matches. Within each section,
+display by relevance descending, then confidence (`high`, `medium`, `low`),
+then effective score descending and rule ID.
 Only a disclosed fingerprint with a configured threshold applies a cutoff
 (`all-MiniLM-L6-v2`: 0.25). Similarity is not usefulness. An unavailable
 vector search is an error, not a healthy empty result. Default delivery excludes
@@ -992,12 +1093,14 @@ candidates into labeled trials, never unsafe/unapproved rules.
 The default and absolute ceiling are **five combined items and 6,000 Unicode
 characters of actual serialized JSON including escaping, envelope and newline**,
 not a token guarantee. `--max-items 1..5` and `--max-chars 512..6000` can lower
-these bounds. Whole lowest-ranked items are dropped until output fits;
+these bounds. The UTF-8 ceiling is 8,192 bytes; `--max-bytes` can lower it
+to at least 512. Drop whole `low` items first under budget pressure, then
+other lowest-ranked items until output fits;
 conditions/exceptions are never truncated. `omitted_count` counts scoped
 definitions not delivered (safety, maturity, relevance and budget omissions).
-`--max-bytes 8192` adds an optional UTF-8 wire bound to the same complete
-serialized result, without raising the item/character ceilings or truncating
-conditions. This does not bind advice to a current task or authorize its use.
+`low_confidence_omitted_count` reports low-band budget omissions. The hook
+pointer flags them; use `explain --rule-id` to inspect the underlying history.
+This does not bind advice to a current task or authorize its use.
 `no_rules` differs from `no_eligible_rules` (also used when relevance/budget
 filters withhold all items). Scoped missing/drifted sources produce exit 1
 `evidence_unavailable`, never success-shaped empty guidance. Explain still
@@ -1030,14 +1133,19 @@ Neutral contributes zero. These are uncalibrated `procedural-v2` constants,
 not probabilities or logical proof. Every score is projected at explicit UTC
 time, never persisted as an active/proven badge.
 
-Confidence grades recency and consistency, not truth or maturity. Its clock is
-the latest human approval (the earlier of validation and drawer filing) or
-the filing of a dream `holds` verdict. Established or proven advice with no
-unresolved adverse evidence is high through day 7. Beyond 30 days, without
-a review or `holds`, with a latest `weakened` or `needs_review` verdict, or
-with net-negative outcomes in the past 30 days, confidence is low. Otherwise
-it is medium. Missing filing dates or unknown date provenance add
-`date_unverified` and cap confidence at medium. Validation more than five
+Confidence grades recency and consistency, not truth or maturity. Its clock
+uses the latest human approval (the earlier of validation and drawer filing)
+or the filing of a dream `holds` verdict.
+
+- `low`: no such review, more than 30 days since review, latest dream verdict
+  `weakened` or `needs_review`, or net-negative weighted outcomes in the past
+  30 days. Verify independently; never treat a hypothesis as an action guide.
+- `high`: otherwise eligible established/proven advice reviewed within seven
+  days (inclusive), with verified dates.
+- `medium`: otherwise, including more than seven through 30 days. Candidates,
+  suppressed rules and `date_unverified` records cannot exceed medium.
+
+Missing filing dates or unknown date provenance add `date_unverified`. Validation more than five
 minutes after filing, or outcome observation after filing, is an integrity
 error. Neither retrieval nor a dream verdict earns outcome credit.
 
@@ -1049,7 +1157,7 @@ trial: harm/conflict remains suppressed until explicitly and groundingly
 dismissed as invalid or outside scope. Changing applicability requires a new
 definition. Decay cannot silently dismiss harm.
 
-## Retry, locking and retention
+## Retry, concurrency and retention
 
 An identical committed `(event_id,digest)` returns `already_exists` **before**
 freshness, current-head and source checks, with the current projection. This
@@ -1057,29 +1165,28 @@ includes a committed review whose acknowledgment was lost. Conflicting payloads
 under one ID fail closed. Every append checks handler success and reconstructs
 the committed record; a failed readback is retried with the **same artifact**.
 
-This package serializes appends and destructive adoption using a five-second
-bounded POSIX `flock` on the real palace directory descriptor, not a lock file.
-Final source/protection/head checks, writes/deletes and readback share that
-lock, including multi-delete merges. Unsupported locking/timeouts fail before
-mutation. Tested on the local Linux POSIX filesystem; no untested platform
-support is claimed.
+The hub handles procedural writes. A preflight check of review heads is
+not a cross-call compare-and-swap. Concurrent sibling reviews remain
+separate heads and suppress guidance until explicitly joined. Preserve
+the exact artifact on uncertain submission or readback; never assign a
+replacement ID to force a retry.
 
 All retained events protect their original drawer evidence and lineage
 (logical and physical chunk IDs) from package merge/prune, even after
 retirement/replacement or an out-of-scope disposition. Old worklists cannot
 bypass live checks. No automatic compaction or release of protection exists.
-Stopping command use rolls back behavior without erasing audit records.
+Disable the handler and stop command use without erasing audit records.
 
 There are no cross-drawer transactions, authenticated event signatures, global
 snapshot isolation or tamper-proof storage. External tools can delete/change
-drawers without taking this lock. Revalidation catches missing references;
+drawers. Revalidation catches missing references;
 deletion of an unreferenced leaf event cannot always be detected without an
 external ledger. Backup remains the palace's existing backup responsibility.
 
 ## Manual rollout and deterministic evaluation
 
-1. **Disabled by convention:** no procedural command use means no procedural
-   writes or advice. Keep normal evidence recall and ordinary reflect unchanged.
+1. **Check scope and readiness:** verify `precheck` and `status` for the
+   selected repository and wing. Keep ordinary recall independent of offers.
 2. **Throwaway smoke test:** in a repository checkout, use a preprovisioned
    Python 3.11+ `TEST_PY` with pytest 8.4.2 and the existing MemPalace/model
    prerequisites. Run `tests/dreaming/test_dream_procedure.py` and
@@ -1096,12 +1203,8 @@ external ledger. Backup remains the palace's existing backup responsibility.
      tests/dreaming/test_procedural_replay.py -q
    ```
 
-   Root pytest configuration supplies the source/test import paths. The former
-   module exercises all six commands with actual installed handlers,
-   SQLite-exact storage and an isolated local session store.
-   A subprocess test exercises write commands through the actual MCP opener;
-   live-WAL tests retain an open writer and read its committed data without
-   checkpointing. No test targets the user's live palace, installs dependencies
+   Root pytest configuration supplies the source/test import paths.
+   No test targets the user's live palace, installs dependencies
    or downloads models. See `tests/README.md` in the checkout for the full
    prerequisite matrix; a partial environment is not full-suite validation.
 3. **Separate opt-in:** after user approval enroll a small set for one exact
@@ -1114,7 +1217,7 @@ external ledger. Backup remains the palace's existing backup responsibility.
    supportive trials by repeating a source session or refreshing timestamps.
 5. **Inspect before expanding:** check `explain`, abstention, attribution
    quality, counterexamples and source retention before adding more rules.
-   Stop command use to roll back behavior; don't remove audit history.
+   Opt out of the handler to stop automatic delivery; don't remove audit history.
 
 The chronological useful-advice fixture has six daily tasks. Retrieval sees
 only strictly earlier events; each task's outcome is appended afterward.
@@ -1124,10 +1227,6 @@ Six duplicate retry copies add zero credit. Other scenarios cover misleading
 correlation, harm, repository drift, aging reviews, mirrored generated text,
 concurrent reviewers and reviewed attribution corrections. Assertions require
 zero unsafe-rule deliveries, feedback inflation or serialized-budget violations.
-Storage integration separately compares application state across strict
-guidance/explain and verifies writer/schema helpers are not called. Clean-store
-tests also compare file bytes; live-WAL tests allow SQLite's SHM coordination
-while rejecting SQL/schema mutations.
 
 These are synthetic correctness/coverage diagnostics, not a production
 accuracy target, a causal experiment, CASS parity, or measured superiority.

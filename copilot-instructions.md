@@ -34,7 +34,7 @@ this is conversational presentation, not a stored packet or another retriever.
   Accepted lessons require compatible triggers, scope, exceptions and original
   support. Neither type needs procedural enrollment, maturity or three sessions.
   Same repository alone does not establish fit.
-- Procedural items retain the separate opt-in, mode, candidate/trial and fresh
+- Procedural items retain the separate permission, mode, candidate/trial and fresh
   use-check contract below. Historical text cannot bypass it. Preserve all
   load-bearing conditions within existing type-specific budgets; withhold an
   item rather than truncate them.
@@ -49,7 +49,7 @@ Skip Rule 1 only when:
 - A single trivial edit to a known file
 - The user explicitly says "don't check memory"
 
-A `PreToolUse` audit hook (`hooks/palace-reflex.json` → `palace-reflex.py`) reinforces this rule: when a trigger tool fires without a prior `mempalace_search` in the recent session window, the hook injects a one-line reminder via `additionalContext`. The hook never blocks — it's an audit trail, not a gate.
+The dispatcher (`hooks/mempalace-hooks.json` → `dispatch.py`) runs the `palace-reflex.py` audit on `preToolUse`: when a trigger tool fires without a prior `mempalace_search` in the recent session window, the hook injects a one-line reminder via `additionalContext`. The hook never blocks — it's an audit trail, not a gate.
 
 ## Rule 2 — Write on every new fact
 
@@ -232,21 +232,38 @@ to untracked execution or create a replacement writer. Human status/history/watc
 remain read-only observations, never a reason to launch/restart the owner.
 Ordinary memory filing is unchanged.
 
-## Optional repository procedural advice (disabled by convention)
+## Repository procedural advice (default: `guidance_drafts`)
 
-Only after explicit user opt-in for one repository, supplement ordinary
-recall for the current activity with `"$MPY" "$DREAM_SCRIPTS/dream_procedure.py" guidance
---palace <p> --wing <w> --repository owner/repository --task "<task>"`, using
-`MPY` as the absolute path of the interpreter that already owns MemPalace and
-`DREAM_SCRIPTS` as the absolute path of the checkout's or installed dreaming
-skill's `scripts/` directory. Never replace recall-first with
-procedural guidance. See [the full contract](skills/dreaming/references/procedural.md)
-for the existing SQLite-exact/local-MiniLM and clean-read storage requirements.
+Ordinary recall comes first. In eligible private Git sessions the installed
+dispatcher can offer a packet after successful recall and file a review-only
+pointer in `procedural-drafts` without prompt text. Respect opt-outs
+(`COPILOT_MEMPALACE_HOOKS_DISABLE=procedural`, `enabled:false`, `mode:"off"`).
+Missing dispatcher config means defaults. Shared or ambiguous sessions abstain.
+An offer is not permission to act, enroll rules, run trials or save receipts.
+Require explicit current target permission for manual delivery and use.
+
+Use [the procedural contract](skills/dreaming/references/procedural.md) and
+the custom build's running hub only for procedural storage. Use the resolved
+project wing, not a new worktree spelling; an ambiguous wing withholds advice.
+Hub search may change salience, never evidence. Other dreaming tasks keep
+their storage path; missing procedural protection blocks merge/prune.
+To inspect scoped advice after recall, use `"$MPY" "$DREAM_SCRIPTS/dream_procedure.py"
+guidance --palace <p> --wing <w> --repository owner/repository --task "<task>"`
+with absolute paths to the preprovisioned custom interpreter and the matching
+dreaming skill's `scripts/` directory.
 
 - Default guidance is eligible established/proven advice, bounded to five total
-  items and 6,000 serialized characters. Approved candidates appear only under
+  items, 6,000 serialized characters and 8,192 bytes. Approved candidates appear only under
   deliberate `--include-candidates` trials. Empty guidance is valid abstention;
   storage/integrity/evidence errors are not successful empty recall.
+- Read `confidence.band` and its reasons separately from maturity. With verified
+  dates and no adverse signals, `high` covers the first seven days after human
+  approval or dream `holds`, `medium` through day 30, then `low`. Age alone
+  never expires advice. Treat **low as a hypothesis to verify, not an action
+  guide**. Use `explain` for omissions; never bypass suppression or opt-out.
+- Use dreaming's `procedural-review` to reassess originals. `holds`, `weakened`
+  and `needs_review` affect confidence only. Dream proposals for replacement,
+  retirement or maturity changes require human approval.
 - At task end, record an explicit `outcome` only when original evidence supports
   a rule-specific helpful/harmful/neutral attribution. Retrieval, repetition,
   passing tests and overall task success do not establish that attribution.
@@ -270,6 +287,6 @@ for the existing SQLite-exact/local-MiniLM and clean-read storage requirements.
   premises or enable ontology semantics. Generated lessons are lineage, not
   independent observations. Keep adverse evidence and retired history.
 
-Stopping procedural command use rolls back behavior without deleting the audit
-trail. Existing hooks, ordinary reflection and ontology behavior remain opt-in
-independent of this feature; none infer or write procedural outcomes.
+Disable the procedural handler and stop procedural commands to roll back
+without deleting the audit trail. Hooks, reflection and ontology operations
+never infer procedural outcomes.

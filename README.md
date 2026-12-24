@@ -77,15 +77,12 @@ audit hook that nags when an external tool is about to run without a prior `memp
   so the whole pipeline is not strictly read-only. Native drawer usage-frequency
   is proposed upstream as MemPalace/mempalace#1921.
   See [`skills/dreaming/references/pipeline.md`](skills/dreaming/references/pipeline.md) for the contract.
-- **[Drawer-backed procedural learning](skills/dreaming/references/procedural.md)** — an optional
-  `dream_procedure.py` CLI (`propose`, `validate`, `review`, `outcome`, `guidance`, `explain`, `impact`).
-  Immutable event drawers retain original evidence, explicit reviewed outcomes and full lineage;
-  deterministic decay/maturity is observed usefulness, never KG authority or logical truth.
-  Guidance is exact-repository, read-only and bounded to five combined items / 6,000 serialized
-  characters. No automatic enrollment, inferred feedback, textual inversion, new database or model
-  download. Supported boundary: existing SQLite-exact palace, installed local MiniLM; WAL-aware
-  read-only access works with an open writer. Other backends/loaders are refused, not converted,
-  except for the `impact` command's Chroma inventory-only diagnostics.
+- **[Repository procedural guidance](skills/dreaming/references/procedural.md)** —
+  `guidance_drafts` is on by default for eligible Git sessions. After ordinary
+  recall, the dispatcher can offer confidence-graded advice and file review
+  pointers, not enroll rules or infer feedback. [Opt out before launching](#step-1--copy-or-symlink-the-customization-pack).
+  Procedural storage uses the MemPalace hub only, including on Chroma.
+  `procedural-review` is part of the default dreaming survey.
 - **[skills/contemplate/SKILL.md](skills/contemplate/SKILL.md)** — on-demand deductive reasoning over the
   MemPalace KG: run `derive` inline when the user asks what follows, then adjudicate
   `materialize` / `skip` / `reject_rule` candidates. It shares the same Python mechanics in
@@ -114,7 +111,10 @@ audit hook that nags when an external tool is about to run without a prior `memp
   is required. Restore does not undo external effects. The runbook owns the
   exact helper flags and current platform/refusal limits.
   Scenario runbook in [references/disaster-recovery.md](skills/mempalace-restore/references/disaster-recovery.md).
-- **[hooks/palace-reflex.json](hooks/palace-reflex.json) + [hooks/palace-reflex.py](hooks/palace-reflex.py)** —
+- **[hooks/mempalace-hooks.json](hooks/mempalace-hooks.json)** — the single
+  registration for [dispatch.py](hooks/dispatch.py). It routes events to
+  reflex, steering (disabled by default), procedural and save handlers.
+- **[hooks/palace-reflex.py](hooks/palace-reflex.py)** —
   `PreToolUse` audit hook. Maintains a per-session ring buffer of recent tool calls under `$TMPDIR`. Fires when
   a trigger tool runs without a recent `mempalace_search`, injecting a one-line reminder via
   `hookSpecificOutput.additionalContext`. Non-blocking — audit, not gate. Triggers: `fetch_webpage`,
@@ -122,8 +122,7 @@ audit hook that nags when an external tool is about to run without a prior `memp
   `agentName == "Explore"`, second-or-later `grep_search`/`file_search` in the same window, and
   `run_in_terminal` commands matching broad-probe patterns (`find ./…`, `grep -r/-R`, `ls -*R`, `locate`,
   `(apt-cache|brew|npm|pip|cargo|gem) search`).
-- **[hooks/mempalace-save.json](hooks/mempalace-save.json) +
-  [hooks/copilot_transcript.py](hooks/copilot_transcript.py) +
+- **[hooks/copilot_transcript.py](hooks/copilot_transcript.py) +
   [hooks/copilot_capture.py](hooks/copilot_capture.py)** —
   `Stop` + `PreCompact` + `SessionEnd` **save** hooks (the automated counterpart to the read-first nudge).
   The stdlib adapter validates Copilot's `events.jsonl` and invokes its companion helper with an
@@ -140,11 +139,11 @@ audit hook that nags when an external tool is about to run without a prior `memp
   The installed **hooks** policy must permit the supported MCP route, whose normal writer
   admission still applies. A daemon-selected route is explicitly unsupported; there is no
   silent fallback or daemon auto-start.
-  The version-1 registration uses PascalCase event names and snake_case payloads.
+  The dispatcher adapts `agentStop`, `preCompact` and `sessionEnd` for capture.
   POSIX-only (`python3` `command`); Windows is untested. See
   [save-hook verification](#verifying-the-save-hook) for lifecycle and notification limits.
 - **[hooks/task_steering.py](hooks/task_steering.py) +
-  [hooks/task-steering.json.example](hooks/task-steering.json.example)** — optional, unregistered
+  [hooks/hooks.config.example.json](hooks/hooks.config.example.json)** — optional
   parent-side steering for [tracked native goals](sidecar/README.md#native-lifecycle). Off without a
   config. Subagent tool events (carrying an agent ID) only update per-agent call/failure counters.
   Parent prompt/tool events read a throttled `mempalace-tasks list --needs-attention --json` view and
@@ -156,13 +155,15 @@ audit hook that nags when an external tool is about to run without a prior `memp
 
 ## Requirements
 
-- [MemPalace](https://github.com/mempalace/mempalace) installed (`uv tool install mempalace` or `pip install mempalace`).
-  Verify with `mempalace status`.
+- The user's preprovisioned **custom MemPalace build** (3.12.x with the hub APIs),
+  not the public distribution. Verify `mempalace status` and use the matching
+  interpreter and running hub for the selected palace. Hook installation does
+  not provision or start the hub.
 - MemPalace exposed as an MCP server in your harness — see [Step 0](#step-0--register-mempalace-as-an-mcp-server) below.
 - Python 3 on `PATH` (for the hook). If Python is missing, the adapter cannot run or report capture status.
 - For save hooks, `MEMPALACE_PYTHON` must name the absolute path of an executable Python
   interpreter with the compatible MemPalace APIs and model prerequisites already provisioned.
-  Configure it persistently in each installed save-hook entry as shown below. Neither the
+  Configure it in the CLI environment or each installed dispatcher command as shown below. Neither the
   adapter nor helper downloads/installs dependencies or guesses an interpreter from a CLI launcher.
 - For the backup/restore skills only: [`restic`](https://restic.net/) on `PATH`
   (`zypper in restic`, `apt install restic`, `brew install restic`, …).
@@ -196,7 +197,26 @@ download missing prerequisites.
 `SESSION_FILES` must be an existing external session artifact directory. Each
 pytest `--basetemp` names a disposable child, never that directory itself.
 
-## Opt-in procedural rollout
+## Procedural guidance and review
+
+With the [dispatcher installed](#step-1--copy-or-symlink-the-customization-pack),
+`sessionStart` checks an unambiguous GitHub `origin`, palace and project wing
+once per private session. Healthy `has_rules:false` means no deliverable rules:
+no automatic guidance or draft. Shared sessions and unsafe or unavailable
+discovery abstain. To disable just this handler, launch with
+`COPILOT_MEMPALACE_HOOKS_DISABLE=procedural`. Deleting its dispatcher config
+restores defaults, **not** an opt-out.
+
+An explicit wing wins. Otherwise reuse the unique canonical match across
+remote, main worktree and observed `has_remote` aliases; propose the normalized
+directory name if none matches. Ambiguity stops delivery. Reads include legacy
+spellings without moving drawers. Within the wing, `procedural` holds events,
+`procedural-sources` original witnesses, `procedural-receipts` separately
+consented history and `procedural-drafts` review pointers without prompt text.
+Non-procedural dreaming keeps its existing storage access; merge/prune fail
+closed without [server-side protection checks](skills/dreaming/references/procedural.md#storage-and-support-boundary).
+Destructive adoption needs exclusive maintenance. Hub search
+may potentiate salience; neither salience nor access counts are evidence.
 
 Ordinary recall remains the baseline for current work, including **untracked
 activities and procedural-off sessions**. Before the relevant decision, the
@@ -213,15 +233,12 @@ use-checks before action. Context/permission/source changes and compaction
 require independent refresh. Offered, read, intended, performed and helpful
 are distinct; optional separately consented receipts record only agent-reported
 history. Advice/receipt refusal never suppresses independent ordinary context.
-No automatic hook registration, live consent, outcome attribution or pinned-cache
-host capability is enabled here.
+The automatic offer grants no permission to act, run trials or persist receipts.
 
 Use `dream_procedure.py impact --palace PATH --wing PROJECT --repository owner/repository`
 to inspect recorded evidence without enabling advice. The report separates stored
 receipt/application history and explicit outcomes from scoring and unmeasured
-activity; missing records do not establish that advice was never used. On Chroma,
-the report provides a read-only native inventory and marks validated procedural
-history unavailable; it does not enable advice or procedural publication there.
+activity; missing records do not establish that advice was never used.
 Neither inventory counts nor recorded successful outcomes establish causal benefit
 or time saved. See the [reporting contract](skills/dreaming/references/procedural.md).
 
@@ -246,13 +263,21 @@ waits for eligible established/proven maturity; use `explain` for abstention.
 The [reference](skills/dreaming/references/procedural.md) includes executable
 commands, exact artifact schemas and `--prepare` digest handling.
 
+Confidence is separate from maturity. With reliable dates and no adverse
+signals, eligible established/proven advice is `high` through seven days
+since human approval or dream `holds`, `medium` through day 30, then `low`.
+Treat **low as a hypothesis to verify**, not an action guide. Age does not
+expire advice. The [procedural-review task](skills/dreaming/references/procedural.md#procedural-review)
+can refresh or lower confidence without human approval. Replacement,
+retirement and maturity changes proposed by dreaming require human approval.
+
 Chronological synthetic replay checks no lookahead, unsafe delivery, feedback
 inflation or output-budget violations. It reports coverage/abstention against
 an unscored evidence-only baseline, **not production superiority or CASS parity**.
 Declared-fixture delivery traces retain inputs, source references and observable
 before-decision ordering; they establish protocol conformance in those fixtures,
 not universal host/agent compliance, empirical usefulness or causal credit.
-Stop using procedural commands to roll back behavior; retain events and protected
+Disable the handler and stop procedural commands to roll back behavior; retain events and protected
 source drawers, including retired rules and counterexamples. External deletion
 is not prevented and no cross-drawer transaction/global snapshot is claimed.
 
@@ -277,7 +302,7 @@ register the server once per harness. The canonical command (`mempalace mcp` pri
 mempalace-mcp
 ```
 
-This binary ships with the `mempalace` install and is on `PATH` after `uv tool install` / `pip install`.
+Use the custom build's binary on `PATH` or its absolute path.
 
 **GitHub Copilot CLI:**
 
@@ -465,7 +490,7 @@ diff -u hooks/mempalace-hooks.json "$COPILOT_HOOKS_DIR/mempalace-hooks.json"
 
 The JSON comparison normally exits 1 for those intentional interpreter additions;
 review any other difference rather than overwriting local settings blindly.
-The config regression covers version 1, all three event registrations, and command
+The config regression covers version 1, all three capture events, and command
 resolution against an isolated fixture adapter under default, empty and custom
 `COPILOT_HOME` values. It does not invoke live memory writes or prove that an
 already-running CLI has loaded the registration. Start a fresh disposable CLI
@@ -480,13 +505,13 @@ distinguishes these events:
 
 | Registration | Capture opportunity | What it does not prove |
 | --- | --- | --- |
-| `Stop` | Main-agent turn completion; capture after 15 unsaved user messages | CLI exit or capture of a short session's final tail |
-| `PreCompact` | Flush pending messages before context compaction, including assistant-only tails | A session-end callback |
-| `SessionEnd` | Flush pending messages at session termination, including graceful CLI exit | Delivery after an abrupt kill, crash or power loss |
+| `agentStop` → `Stop` | Main-agent turn completion; capture after 15 unsaved user messages | CLI exit or capture of a short session's final tail |
+| `preCompact` → `PreCompact` | Flush pending messages before context compaction, including assistant-only tails | A session-end callback |
+| `sessionEnd` → `SessionEnd` | Flush pending messages at session termination, including graceful CLI exit | Delivery after an abrupt kill, crash or power loss |
 
 `SessionEnd` supplies `hook_event_name`, `session_id`, ISO `timestamp`, `cwd`
 and `reason`; the documented payload does **not** include `transcript_path`.
-Register the PascalCase event to retain the adapter's snake_case input contract.
+Use the single dispatcher registration; the save handler normalizes payloads.
 The adapter resolves the transcript as
 `$COPILOT_HOME/session-state/<session_id>/events.jsonl` (default home: `~/.copilot`).
 Legacy payloads with an explicit `transcript_path` remain supported. Session identity,

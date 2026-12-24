@@ -10,7 +10,7 @@ this session once per (task, attempt, level).
 Dispatcher: set ``handlers.steering.enabled`` to true and put the following
 object in ``handlers.steering.config``. Standalone: ``--config PATH`` or
 ``MPTASK_STEERING_CONFIG``; no config means off.
-Shape (see ``task-steering.json.example`` for hook registration)::
+Shape (see ``hooks.config.example.json``; register only ``mempalace-hooks.json``)::
 
     {"command": ["/abs/sidecar/.venv/bin/mempalace-tasks", "--config", "/abs/mptask.json"],
      "throttle_seconds": 120, "timeout_seconds": 2.5,

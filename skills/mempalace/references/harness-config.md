@@ -15,7 +15,8 @@ Canonical stdio command (any harness):
 mempalace-mcp
 ```
 
-Installed on `PATH` by `uv tool install mempalace` / `pip install mempalace`. Optional `--palace /path/to/palace`
+Use the preprovisioned custom build's executable on `PATH` or its absolute
+path, not the public distribution. Optional `--palace /path/to/palace`
 to override the default `~/.mempalace`. Run `mempalace mcp` for the authoritative setup snippet.
 
 ## Optional task sidecar
@@ -65,29 +66,54 @@ All sessions share one owner. The workflow agent's tool selectors assume
 registrations. MCP connectivity alone does not supply a native fleet dispatcher
 or host heartbeat/recovery adapter.
 
-## Optional procedural context adapter — off and unregistered
+## Procedural context
 
-`hooks/procedural_context.py` is separate from MCP registration and the ordinary
-recall/save hooks, including session-finalization capture. It is POSIX-only and
-uses the preinstalled MemPalace Python environment, an existing SQLite-exact
-palace and the existing local MiniLM cache. Keep the complete
-`skills/dreaming/scripts/` directory together. No dependency download, backend
-conversion, task-service registration, rule publication or outcome follows.
+Copilot CLI uses a **single** `hooks/mempalace-hooks.json` registration,
+separate from MCP. Follow the [runtime installation and migration](../../../README.md#step-1--copy-or-symlink-the-customization-pack):
+keep `dispatch.py`, `_hooklib/`, `handlers/` and all companion helpers together
+in `COPILOT_HOOK_DIR`; install the complete `skills/dreaming/scripts/` tree
+under `${COPILOT_HOME:-~/.copilot}`. Remove only this pack's four old
+registrations, not private configs or other hooks. A leftover registration
+beside the dispatcher suppresses that handler to avoid duplicate effects.
 
-The two files `hooks/procedural-context.config.example.json` and
-`hooks/procedural-context.json.example` are **examples only**. The configuration
-ships with `mode: "off"`; do not install the hook example into active runtime
-configuration as part of foundation setup. Authenticated native-host delivery
-requires separate approval and isolated capability evidence before activation.
-Synthetic subprocess tests do not establish that capability.
+`python3` runs the dispatcher. Procedural discovery uses `MEMPALACE_PYTHON`
+or the executable `~/.local/share/uv/tools/mempalace/bin/python` with the
+custom build. Save requires the explicit setting. Procedural storage needs
+the running MemPalace hub for `MEMPALACE_PALACE_PATH` or the configured palace;
+no local backend fallback, install, hub startup or task sidecar is implied.
+Hub search may update salience; that is not outcome evidence.
 
-For a separately authorized isolated assessment, use exact absolute
-interpreter/script paths and a worktree-root/repository/palace/wing mapping.
-Repository keys normalize to lowercase; wing spelling is preserved. The state
-root must already be private (0700), outside the palace and repository; the
-config must be private (0600). Shared/symlinked state or configuration is
-refused; normal virtualenv interpreter symlinks are supported. Never concatenate
-the example into an existing hook object or remove ordinary memory hooks.
+Dispatcher settings: `--config PATH`, then `COPILOT_MEMPALACE_HOOKS_CONFIG`,
+then `${COPILOT_HOME:-~/.copilot}/hooks/mempalace-hooks.config.json`. Use a
+private, non-linked file (0600). A **missing file at any selected path** means
+defaults: reflex and save enabled, steering disabled, procedural
+`guidance_drafts`. Invalid or unreadable dispatcher files keep reflex and
+save defaults but disable steering and procedural.
+
+To opt out of automatic procedural delivery and drafts, set
+`COPILOT_MEMPALACE_HOOKS_DISABLE=procedural` before launch or use:
+
+```json
+{"version":1,"handlers":{"procedural":{"enabled":false}}}
+```
+
+Alternatively set `handlers.procedural.config` to `{"mode":"off"}` or
+`{"path":"/absolute/private/legacy-config.json"}`. A missing or invalid
+**referenced legacy config** keeps procedural off. A valid mapping requires
+the exact worktree root, absolute interpreter/script paths and a private
+state root (0700) outside the palace and repository. A legacy `off` remains
+off. The standalone adapter requires its own config; don't register it too.
+
+Automatic discovery needs POSIX `fcntl`, a private session and exactly one
+local/worktree GitHub `origin` (HTTPS or Git SSH, no URL rewrites). It binds
+the resolved root and lowercase `owner/repository` to one startup `precheck`.
+The explicit project wing wins; otherwise use the unique alias/name match
+or propose the normalized main worktree name. Never guess between wings.
+`health:"ok"` with a resolved wing and `has_rules:false` skips guidance
+and drafts. Shared sessions, uncertain pairing, missing runtime or private
+state, unavailable hub, timeout and ambiguous scope stop automatic delivery.
+Check startup diagnostics, correct the cause and start a new session; a prompt
+does not reset a latch. A missing session ID or `fcntl` is a silent no-op.
 
 The optional session-store path is ingestion input, not an operational
 dependency for guidance/bookkeeping. Its configured absolute spelling remains
@@ -102,20 +128,18 @@ recognized. Unknown wrappers or semantically failed search results abstain.
 Pre-tool bookkeeping preserves start-generation identity; post-tool output
 offers a bounded private-packet pointer, not an acknowledgment or replacement
 search result. For nonempty offers, Stop or PreCompact can file a review
-pointer in the configured wing's `procedural-drafts` room through the hub.
+pointer in the resolved wing's `procedural-drafts` room through the hub.
 The pointer carries rule IDs, a repository-based summary and session/generation
 reference, not prompts or turn quotes. The transport receipt stays in private
 state. Shared or ambiguous worker identity latches automatic delivery
 off; a new prompt does not prove older workers stopped. Manual commands remain
 available.
 
-Errors use `[procedural-context] unavailable:`; unavailable advice is not
-healthy empty guidance. To stop optional behavior, retain `mode: "off"` or remove
-only its separately installed registration. Keep palace source/event records
+Unavailable advice is not healthy empty guidance. Keep palace source/event records
 and adverse history. Local transport receipts are not durable learning,
 application reports or task state.
 
-### Manual delivery and recovery without automatic registration
+### Manual delivery and recovery
 
 Ordinary recall and its before-decision context view work in untracked sessions,
 with advice off, or when this adapter is unavailable. No task service or host
@@ -134,4 +158,6 @@ This manual protocol does not certify native delivery or pinned cache slots.
 Cached epochs cannot grant permission or defer revocation. Separately consented
 historical receipts are optional; unwritten acknowledgment remains valid. An
 uncertain receipt append retries the exact immutable artifact, and Stop does
-not attribute helpfulness. The examples remain off and unregistered.
+not attribute helpfulness. A `low` confidence item is a hypothesis to verify,
+not an action guide. Dreaming's `procedural-review` can change confidence, not
+grant approval, run trials or promote, retire or replace a rule.
