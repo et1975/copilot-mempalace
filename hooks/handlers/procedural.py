@@ -1,7 +1,10 @@
 """Configured procedural guidance and review-only drafts."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+import os
 from pathlib import Path
+import re
 import sys
 
 from _hooklib import state
@@ -16,6 +19,56 @@ _MODES = {
     "post_tool": "after-tool", "post_tool_failure": "after-tool",
     "pre_compact": "compact", "agent_stop": "stop",
 }
+
+
+@dataclass(frozen=True)
+class RepoScope:
+    root: Path
+    repository: str
+
+
+@dataclass(frozen=True)
+class Abstain:
+    reason: str
+
+
+_GITHUB_ORIGIN = re.compile(
+    r"(?:(?:https://|ssh://git@)github\.com/|git@github\.com:)"
+    r"([a-z0-9]+(?:-[a-z0-9]+)*)/([a-z0-9_.-]+)", re.ASCII | re.IGNORECASE)
+
+
+def derive_repository(cwd: Path) -> RepoScope | Abstain:
+    """Zero-config fallback only; configured worktrees keep their explicit scope."""
+    deadline = Deadline(1000)
+
+    def git(*args: str) -> bytes:
+        # Neither inherited GIT_DIR nor user-wide remotes identify this worktree.
+        command = ["env", "-i", f"PATH={os.environ.get('PATH', os.defpath)}",
+                   "GIT_CONFIG_NOSYSTEM=1", f"GIT_CONFIG_GLOBAL={os.devnull}",
+                   "git", "--no-pager", *args]
+        return adapter.run_child(command, cwd, 16384, timeout=deadline.remaining_ms() / 1000)
+
+    try:
+        root = Path(os.fsdecode(git("rev-parse", "--show-toplevel").removesuffix(b"\n")))
+        if not root.is_absolute() or not cwd.resolve().is_relative_to(root):
+            return Abstain("invalid_worktree")
+        # Compare the entire NUL-delimited config with Git's effective fetch
+        # URL. Extra values and insteadOf rewrites must not select a scope.
+        raw = git("config", "--null", "--get-all", "remote.origin.url").removesuffix(b"\0")
+        if git("remote", "get-url", "--all", "origin") != raw + b"\n":
+            return Abstain("ambiguous_origin")
+        url = raw.decode("ascii")
+    except (OSError, ValueError):
+        return Abstain("repository_unavailable")
+
+    match = _GITHUB_ORIGIN.fullmatch(url)
+    if not match:
+        return Abstain("invalid_origin")
+    owner, name = match.groups()
+    name = name.removesuffix(".git")
+    if len(owner) > 39 or len(name) > 100 or name in ("", ".", ".."):
+        return Abstain("invalid_origin")
+    return RepoScope(root, adapter.repository_key(f"{owner}/{name}"))
 
 
 def run(payload: Payload, config: dict, deadline: Deadline) -> str | None:

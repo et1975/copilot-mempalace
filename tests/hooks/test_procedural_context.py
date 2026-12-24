@@ -16,6 +16,8 @@ import unittest
 from unittest.mock import patch
 import uuid
 
+import pytest
+
 
 SCRIPT = Path(__file__).resolve().parents[2] / "hooks" / "procedural_context.py"
 DISPATCH = SCRIPT.with_name("dispatch.py")
@@ -1062,8 +1064,107 @@ class AdapterTests(unittest.TestCase):
         self.assertLessEqual(example["hooks"]["postToolUse"][0]["timeoutSec"], 30)
 
 
+def git(root, *args):
+    subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, timeout=5,
+                   env={"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1",
+                        "GIT_CONFIG_GLOBAL": os.devnull})
+
+
+@pytest.fixture
+def worktree(tmp_path):
+    root = tmp_path / "unrelated folder name"
+    root.mkdir()
+    git(root, "init", "--quiet")
+    return root
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("https://github.com/Some-Team/Repo.Name.git", "some-team/repo.name"),
+    ("git@github.com:Owner/.github", "owner/.github"),
+    ("ssh://git@github.com/Owner/My_Repo.git", "owner/my_repo"),
+])
+def test_subdir_cwd_resolves_toplevel(worktree, url, expected):
+    from handlers import procedural
+
+    git(worktree, "remote", "add", "origin", url)
+    git(worktree, "remote", "add", "upstream", "https://github.com/Other/Project")
+    git(worktree, "remote", "set-url", "--push", "origin", "git@github.com:Other/Push.git")
+    child = worktree / "nested"
+    child.mkdir()
+    scope = procedural.derive_repository(child)
+    assert scope == procedural.RepoScope(worktree.resolve(), expected)
+
+
+def test_linked_worktree_same_repository(worktree, tmp_path):
+    from handlers import procedural
+
+    git(worktree, "remote", "add", "origin", "git@github.com:Owner/Repo.git")
+    git(worktree, "-c", "user.name=Example", "-c", "user.email=test@example.org",
+        "commit", "--allow-empty", "-m", "initial")
+    linked = tmp_path / "linked"
+    git(worktree, "worktree", "add", "--detach", str(linked))
+    assert procedural.derive_repository(worktree) == procedural.RepoScope(worktree.resolve(), "owner/repo")
+    assert procedural.derive_repository(linked) == procedural.RepoScope(linked.resolve(), "owner/repo")
+
+
+def test_no_origin_abstains(worktree):
+    from handlers import procedural
+
+    git(worktree, "remote", "add", "upstream", "https://github.com/Other/Project")
+    assert isinstance(procedural.derive_repository(worktree), procedural.Abstain)
+
+
+def test_multiple_fetch_urls_abstain(worktree):
+    from handlers import procedural
+
+    git(worktree, "remote", "add", "origin", "https://github.com/Owner/Repo")
+    git(worktree, "remote", "set-url", "--add", "origin", "https://github.com/Other/Repo")
+    assert isinstance(procedural.derive_repository(worktree), procedural.Abstain)
+
+
+@pytest.mark.parametrize("source", ["https://example.org/", "https://github.com/Owner/"])
+def test_rewritten_origin_abstains(worktree, source):
+    from handlers import procedural
+
+    git(worktree, "remote", "add", "origin", source + "Repo")
+    git(worktree, "config", "url.https://github.com/Other/.insteadOf", source)
+    assert isinstance(procedural.derive_repository(worktree), procedural.Abstain)
+
+
+@pytest.mark.parametrize("url", [
+    "https://gitlab.com/Owner/Repo", "https://github.com.example.org/Owner/Repo",
+    "https://example.org/github.com/Owner/Repo", "https://github.com/Owner/Repo/extra",
+    "https://github.com/Owner/Repo?token=secret", "https://secret@github.com/Owner/Repo",
+    "https://github.com/Owner/..", "git@github.com:Owner/.git",
+    "https://github.com/Owner/Repo\n", "github.com/Owner/Repo",
+])
+def test_non_github_remote_abstains(worktree, url, capfd):
+    from handlers import procedural
+
+    git(worktree, "remote", "add", "origin", url)
+    result = procedural.derive_repository(worktree)
+    assert isinstance(result, procedural.Abstain)
+    assert "secret" not in result.reason
+    assert capfd.readouterr() == ("", "")
+
+
+def test_non_git_cwd_abstains(tmp_path, worktree, monkeypatch):
+    from handlers import procedural
+
+    git(worktree, "remote", "add", "origin", "https://github.com/Other/Repo")
+    monkeypatch.setenv("GIT_DIR", str(worktree / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(worktree))
+    assert isinstance(procedural.derive_repository(tmp_path), procedural.Abstain)
+
+
 class DispatchAdapterTests(AdapterTests):
     dispatched = True
+
+    def test_exact_configuration_wins_over_conflicting_origin(self):
+        git(self.repo, "init", "--quiet")
+        git(self.repo, "remote", "add", "origin", "https://github.com/Other/Repo")
+        self.deliver()
+        self.assertEqual(self.recorded_calls()[-1][6], "owner/repo")
 
     def pause_receipt_validation(self, mode):
         directory = self.pointer(self.deliver()).parent
