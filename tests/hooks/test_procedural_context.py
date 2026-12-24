@@ -1339,6 +1339,25 @@ class DispatchAdapterTests(AdapterTests):
         self.assertEqual(self.invoke("after-tool").stdout, "")
         self.assertEqual(self.recorded_calls(), [])
 
+    def test_precheck_guard_contention_shared_event_revokes_other_wing_search(self):
+        self.invoke("prompt")
+        self.invoke("before-tool")
+        lock, = self.home.rglob(".procedural-*.json.lock")
+        self.settings["repositories"][0]["wing"] = "other"
+        self.write_config()
+        with lock.open("r+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            shared = self.invoke("before-tool", self.event("before-tool", toolName="functions.task"))
+        self.settings["repositories"][0]["wing"] = "wing_demo"
+        self.write_config()
+        result = self.invoke("after-tool")
+        self.assertEqual(result.stdout, "")
+        self.assertIn("latched off (shared session)", shared.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(self.deliver().stdout, "")
+        self.assertEqual(self.recorded_calls(), [])
+        self.assertEqual(len(list(self.state.iterdir())), 1)
+
     def test_precheck_guard_rejects_an_unrelated_pairing_directory(self):
         self.invoke("prompt")
         path, = self.home.rglob("procedural-*.json")

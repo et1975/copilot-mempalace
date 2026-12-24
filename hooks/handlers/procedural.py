@@ -164,8 +164,7 @@ def session_precheck(request: Precheck, event: adapter.Event, deadline: Deadline
         return result
 
 
-def session_store(cfg: adapter.Config, event: adapter.Event) -> adapter.State | None:
-    """Pin one pairing ledger per host session, independently of configured state roots."""
+def _guard_path(event: adapter.Event) -> Path:
     try:
         state.check_name(event.session_id)
         root = defaults.state_root(event.session_id)
@@ -173,11 +172,29 @@ def session_store(cfg: adapter.Config, event: adapter.Event) -> adapter.State | 
         # Legacy session IDs are opaque strings, not necessarily path components.
         root = defaults.state_root(None)
     adapter.require(root is not None, "no_state_root")
-    name = f"procedural-{adapter.digest(event.session_id)}.json"
+    return root / f"procedural-{adapter.digest(event.session_id)}.json"
+
+
+def _revoke_pairing(guard: dict, event: adapter.Event) -> None:
+    path = adapter.trusted_path(guard.get("pairing"), directory=True, private=True)
+    value = parse_json(state.read_private(path / "state.json"))
+    identity = value.get("identity")
+    adapter.require(isinstance(identity, dict) and identity.get("session_id") == event.session_id
+                    and path.name == adapter.digest(identity), "mismatched pairing directory")
+    with state.locked_bytes(path, "uncertain") as (marker, mark):
+        if marker is None:
+            mark(b"")
+            if shared_session(event) and not value.get("disabled"):
+                print("procedural: latched off (shared session)", file=sys.stderr)
+
+
+def session_store(cfg: adapter.Config, event: adapter.Event) -> adapter.State | None:
+    """Pin one pairing ledger per host session, independently of configured state roots."""
+    path = _guard_path(event)
     scope = cfg.scope
     binding = adapter.digest([str(cfg.state_root), str(scope.root), scope.repository,
                               str(scope.palace), scope.wing, str(scope.session_store)])
-    with state.locked_bytes(root, name) as (raw, write):
+    with state.locked_bytes(path.parent, path.name) as (raw, write):
         if raw is None:
             store = adapter.State(cfg, event)
             try:
@@ -194,16 +211,7 @@ def session_store(cfg: adapter.Config, event: adapter.Event) -> adapter.State | 
 
         # Never let switching back resurrect an old search, receipt or probe.
         write(adapter.json_bytes({"disabled": True}))
-        path = adapter.trusted_path(guard.get("pairing"), directory=True, private=True)
-        value = parse_json(state.read_private(path / "state.json"))
-        identity = value.get("identity")
-        adapter.require(isinstance(identity, dict) and identity.get("session_id") == event.session_id
-                        and path.name == adapter.digest(identity), "mismatched pairing directory")
-        with state.locked_bytes(path, "uncertain") as (marker, mark):
-            if marker is None:
-                mark(b"")
-        if shared_session(event) and not value.get("disabled"):
-            print("procedural: latched off (shared session)", file=sys.stderr)
+        _revoke_pairing(guard, event)
         return None
 
 
@@ -214,7 +222,7 @@ def _active(cfg: adapter.Config, event: adapter.Event, deadline: Deadline) -> bo
     store = None
     try:
         store = session_store(cfg, event)
-        if store is None:
+        if store is None or store.uncertain():
             return False
         if event.mode == "start" or shared_session(event):
             result = session_precheck(request, event, deadline, store.locked)
@@ -229,8 +237,21 @@ def _active(cfg: adapter.Config, event: adapter.Event, deadline: Deadline) -> bo
                 adapter.require(value.get("identity") == store.identity, "mismatched precheck scope")
             result = request.cached(value)
         return bool(result and result["has_rules"])
-    except (ValueError, OSError, RecursionError):
+    except (ValueError, OSError, RecursionError) as error:
         if shared_session(event) or event.mode in ("before-tool", "prompt", "start", "compact"):
+            if store is None and isinstance(error, state.StateUnavailable):
+                # The guard is atomically replaced, never rebound. Even when its
+                # lock is busy the last published pairing is safe to revoke.
+                try:
+                    guard = parse_json(state.read_private(_guard_path(event)))
+                except FileNotFoundError:
+                    pass
+                else:
+                    if not guard.get("disabled"):
+                        _revoke_pairing(guard, event)
+                    if shared_session(event):
+                        return False
+                    raise
             if store is None:
                 store = adapter.State(cfg, event)
             store.mark_uncertain()
