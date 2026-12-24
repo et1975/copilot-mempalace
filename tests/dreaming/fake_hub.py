@@ -100,8 +100,13 @@ def installed_hub(path, server):
         return HubResult(True, server.TOOLS[tool]["handler"](**args), False)
 
     with server._build_http_server("127.0.0.1", 0) as httpd, patch.object(dream_hub, "hub_call", dispatch):
+        # Match the 3.13 hub's listener registration; 3.12 has no listener key.
+        registration = {}
+        if hasattr(server_registry, "new_listener_key"):
+            httpd.listener_key = server_registry.new_listener_key()
+            registration["listener_key"] = httpd.listener_key
         server_registry.write_serverinfo(path, host="127.0.0.1", port=httpd.server_port,
-                                         scheme="http", read_only=False)
+                                         scheme="http", read_only=False, **registration)
         thread = Thread(target=httpd.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
         thread.start()
         try:
