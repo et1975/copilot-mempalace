@@ -75,6 +75,122 @@ def derive_repository(cwd: Path) -> RepoScope | Abstain:
     return RepoScope(root, adapter.repository_key(f"{owner}/{name}"))
 
 
+@dataclass(frozen=True)
+class Precheck:
+    python: Path
+    procedure: Path
+    scope: RepoScope
+    palace: Path | None = None
+    wing: str | None = None
+
+    def probe(self, deadline: Deadline) -> dict:
+        command = [str(self.python), str(self.procedure), "precheck",
+                   "--cwd", str(self.scope.root), "--repository", self.scope.repository]
+        if self.palace is not None:
+            command.extend(["--palace", str(self.palace)])
+        if self.wing is not None:
+            command.extend(["--wing", self.wing])
+        try:
+            timeout = min(2.5, (deadline.remaining_ms() - 150) / 1000)
+            data = parse_json(adapter.run_child(command, self.scope.root, 4096, timeout=timeout))
+            if data.get("health") != "ok":
+                return {"latch": "hub_unavailable"}
+            if data.get("wing_status") == "ambiguous":
+                return {"latch": "wing_ambiguous"}
+            return self.checked(data)
+        except (ValueError, OSError, RecursionError) as error:
+            if isinstance(error, TimeoutError) or str(error) in ("backend timeout", "backend cleanup timeout"):
+                return {"latch": "precheck_timeout"}
+            return {"latch": "hub_unavailable"}
+
+    def checked(self, data: dict) -> dict:
+        wing = data.get("wing")
+        palace = adapter.canonical_path(data.get("palace"))
+        adapter.require(data.get("health") == "ok" and type(data.get("has_rules")) is bool
+                        and data.get("wing_status") in ("explicit", "existing", "proposed")
+                        and isinstance(wing, str) and re.fullmatch(r"[A-Za-z0-9_-]+", wing)
+                        and (self.palace is None or palace == self.palace)
+                        and (self.wing is None or (
+                            data["wing_status"] == "explicit" and
+                            wing in (self.wing, self.wing.lower().replace("-", "_").strip("_")))),
+                        "invalid procedural precheck")
+        # An explicit legacy wing spelling is part of the pairing identity.
+        return {"health": "ok", "wing_status": data["wing_status"], "wing": self.wing or wing,
+                "palace": str(palace), "has_rules": data["has_rules"]}
+
+    def cached(self, value: dict) -> dict | None:
+        if value.get("disabled"):
+            return None
+        if "precheck" in value:
+            cached = value["precheck"]
+            adapter.require(isinstance(cached, dict), "invalid precheck cache")
+            return None if cached.get("pending") else self.checked(cached)
+        # Configured legacy hosts can start sending events mid-session.
+        if self.wing and self.palace:
+            return {"wing": self.wing, "palace": str(self.palace), "has_rules": True}
+        return None
+
+
+def shared_session(event: adapter.Event) -> bool:
+    return (event.shared or adapter.dispatch(event.tool, event.args)
+            or any(key in event.payload for key in ("parentAgentId", "parent_agent_id")))
+
+
+def session_precheck(request: Precheck, event: adapter.Event, deadline: Deadline, locked) -> dict | None:
+    """Use a scope-bound private ledger; never hold its pairing lock during hub I/O."""
+    with locked() as value:
+        if value.get("disabled"):
+            return None
+        if shared_session(event):
+            value["disabled"] = True
+            value["precheck"] = {"latch": "shared session"}
+            print("procedural: latched off (shared session)", file=sys.stderr)
+            return None
+        if event.mode == "start" and "generation" in value:
+            adapter.invalidate(value)
+        if "precheck" in value or event.mode != "start":
+            return request.cached(value)
+        value["precheck"] = {"pending": True}
+
+    result = request.probe(deadline)
+    with locked() as value:
+        if value.get("disabled") or value.get("precheck") != {"pending": True}:
+            return None
+        value["precheck"] = result
+        if reason := result.get("latch"):
+            value["disabled"] = True
+            print(f"procedural: latched off ({reason})", file=sys.stderr)
+            return None
+        return result
+
+
+def _active(cfg: adapter.Config, event: adapter.Event, deadline: Deadline) -> bool:
+    scope = cfg.scope
+    request = Precheck(cfg.python, cfg.procedure, RepoScope(scope.root, scope.repository),
+                       scope.palace, scope.wing)
+    store = adapter.State(cfg, event)
+    try:
+        if event.mode == "start" or shared_session(event):
+            result = session_precheck(request, event, deadline, store.locked)
+        else:
+            # Atomic replacement permits an inexpensive read without an extra
+            # bookkeeping commit. The adapter rechecks pairing under lock.
+            try:
+                value = parse_json(store.read("state.json"))
+            except FileNotFoundError:
+                value = {}
+            else:
+                adapter.require(value.get("identity") == store.identity, "mismatched precheck scope")
+            result = request.cached(value)
+        return bool(result and result["has_rules"])
+    except (ValueError, OSError, RecursionError):
+        if shared_session(event) or event.mode in ("before-tool", "prompt", "start", "compact"):
+            store.mark_uncertain()
+        raise
+    finally:
+        store.close()
+
+
 def run(payload: Payload, config: dict, deadline: Deadline) -> str | None:
     if not config or config.get("mode") == "off" or not state.HAVE_FCNTL:
         return None
@@ -123,6 +239,8 @@ def run(payload: Payload, config: dict, deadline: Deadline) -> str | None:
         if payload.event == "post_tool_failure":
             data["error"] = True
         event = adapter.normalize(_MODES[payload.event], data)
+        if not _active(cfg, event, deadline) or event.mode == "start":
+            return None
         adapter.handle(cfg, event, runner, publish=publish, validator=validate,
                        format_pointer=format_pointer)
         return context

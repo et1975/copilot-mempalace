@@ -77,9 +77,16 @@ class AdapterTests(unittest.TestCase):
             "import json, pathlib, sys\n"
             "base = pathlib.Path(__file__).parent\n"
             "args = sys.argv[1:]\n"
-            "assert args[0] in ('guidance', 'draft'), args\n"
+            "assert args[0] in ('precheck', 'guidance', 'draft'), args\n"
             "with (base/'calls.jsonl').open('a') as f: f.write(json.dumps(args)+'\\n')\n"
-            "if args[0] == 'guidance':\n"
+            "if args[0] == 'precheck':\n"
+            "    import os, time\n"
+            "    time.sleep(float(os.getenv('DELAY', '0')))\n"
+            "    print(json.dumps({'health':os.getenv('HEALTH', 'ok'),\n"
+            "                      'wing':args[args.index('--wing')+1], 'wing_status':'explicit',\n"
+            "                      'palace':args[args.index('--palace')+1],\n"
+            "                      'has_rules':not os.getenv('COLD')}))\n"
+            "elif args[0] == 'guidance':\n"
             "    sys.stdout.write((base/'backend-result.json').read_text())\n"
             "else:\n"
             "    assert '--file-in-palace' in args and '--out' not in args\n"
@@ -453,12 +460,16 @@ class AdapterTests(unittest.TestCase):
             with self.subTest(name=name):
                 sid = "dispatch-" + name
                 self.invoke("prompt", self.event("prompt", sessionId=sid))
-                self.invoke("before-tool", self.event("before-tool", sessionId=sid, toolName=name))
+                shared = self.invoke("before-tool", self.event("before-tool", sessionId=sid, toolName=name))
                 self.invoke("start", self.event("start", sessionId=sid, source="resume"))
                 self.invoke("prompt", self.event("prompt", sessionId=sid))
                 self.invoke("before-tool", self.event("before-tool", sessionId=sid))
                 result = self.invoke("after-tool", self.event("after-tool", sessionId=sid))
-                self.assertIn("isolation", result.stderr)
+                if self.dispatched:
+                    self.assertIn("latched off (shared session)", shared.stderr)
+                    self.assertEqual(result.stderr, "")
+                else:
+                    self.assertIn("isolation", result.stderr)
         self.assertEqual(self.recorded_calls(), [])
 
     def test_start_and_compact_invalidate_task_and_old_completions(self):
@@ -468,7 +479,7 @@ class AdapterTests(unittest.TestCase):
                 self.invoke("before-tool")
                 self.invoke(mode)
                 self.invoke("after-tool")
-        self.assertEqual(self.recorded_calls(), [])
+        self.assertEqual([c[0] for c in self.recorded_calls()], ["precheck"] if self.dispatched else [])
 
     def test_rejects_symlink_config_and_public_state(self):
         original = self.root / "actual.json"
@@ -629,9 +640,14 @@ class AdapterTests(unittest.TestCase):
         self.invoke("after-tool")
         self.invoke("stop")
         self.assertEqual(self.recorded_calls(), [])
-        self.invoke("prompt", self.event("prompt", sessionId="child", agentId="child-id"))
+        shared = self.invoke("prompt", self.event("prompt", sessionId="child", agentId="child-id"))
         self.invoke("before-tool", self.event("before-tool", sessionId="child"))
-        self.assertIn("isolation", self.invoke("after-tool", self.event("after-tool", sessionId="child")).stderr)
+        result = self.invoke("after-tool", self.event("after-tool", sessionId="child"))
+        if self.dispatched:
+            self.assertIn("latched off (shared session)", shared.stderr)
+            self.assertEqual(result.stderr, "")
+        else:
+            self.assertIn("isolation", result.stderr)
 
     def test_new_prompt_does_not_draft_previous_receipt_but_compact_can_draft_current(self):
         self.deliver()
@@ -699,6 +715,8 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(state["identity"]["session_store"], str(source))
         self.assertEqual(list(self.state.iterdir()), [directory])
         calls = self.recorded_calls()
+        if self.dispatched:
+            self.assertEqual(calls.pop(6)[0], "precheck")
         self.assertEqual([c[0] for c in calls], ["guidance", "draft"] * 4)
         for args in calls[1::2]:
             self.assertIn("--file-in-palace", args)
@@ -1235,6 +1253,85 @@ def test_non_git_cwd_abstains(tmp_path, worktree, monkeypatch):
 class DispatchAdapterTests(AdapterTests):
     dispatched = True
 
+    def test_precheck_cached_once_per_session(self):
+        self.invoke("start")
+        self.invoke("start", self.event("start", source="resume"))
+        self.invoke("start", self.event("start", sessionId="second"))
+        self.assertEqual([c[0] for c in self.recorded_calls()], ["precheck", "precheck"])
+        check = self.recorded_calls()[0]
+        self.assertEqual(check[check.index("--cwd") + 1], str(self.repo))
+        self.assertEqual(check[check.index("--repository") + 1], "owner/repo")
+        self.assertEqual(json.loads(self.pointer(self.deliver()).read_text()), packet())
+
+    def test_no_rules_skips_guidance_child(self):
+        self.env["COLD"] = "true"
+        self.invoke("start")
+        del self.env["COLD"]
+        self.assertEqual(self.deliver().stdout, "")
+        self.invoke("compact")
+        self.invoke("stop")
+        self.assertEqual([c[0] for c in self.recorded_calls()], ["precheck"])
+        self.settings["repositories"][0]["wing"] = "new_wing"
+        self.write_config()
+        self.invoke("start")
+        self.assertEqual(json.loads(self.pointer(self.deliver()).read_text()), packet())
+        self.assertEqual([c[0] for c in self.recorded_calls()], ["precheck", "precheck", "guidance"])
+
+    def test_precheck_timeout_latches(self):
+        self.env["DELAY"] = "5"
+        start = time.monotonic()
+        result = self.invoke("start", timeout=4)
+        elapsed = time.monotonic() - start
+        self.assertGreaterEqual(elapsed, 2.45)
+        self.assertLess(elapsed, 3.0)
+        self.assertIn("precheck_timeout", result.stderr)
+        self.env.pop("DELAY")
+        self.assertEqual(self.invoke("start").stderr, "")
+        self.assertEqual(self.deliver().stdout, "")
+        self.assertEqual([c[0] for c in self.recorded_calls()], ["precheck"])
+
+    def test_precheck_respects_smaller_deadline(self):
+        self.write_dispatch_config(self.settings, budget_ms={"session_start": 600})
+        self.env["DELAY"] = "2"
+        self.assertIn("precheck_timeout", self.invoke("start", timeout=1.5).stderr)
+        self.assertEqual([c[0] for c in self.recorded_calls()], ["precheck"])
+
+    def test_precheck_unavailable_not_a_healthy_empty_session(self):
+        self.env["HEALTH"] = "hub_unavailable"
+        self.assertIn("hub_unavailable", self.invoke("start").stderr)
+        self.assertEqual(self.invoke("start").stderr, "")
+        self.assertEqual(self.deliver().stdout, "")
+        self.assertEqual([c[0] for c in self.recorded_calls()], ["precheck"])
+
+    def test_precheck_off_or_fleet_never_starts_child(self):
+        self.write_dispatch_config({"mode": "off"})
+        self.invoke("start")
+        self.assertEqual(list(self.state.iterdir()), [])
+        self.write_dispatch_config({"path": str(self.config)})
+        first = self.invoke("start", self.event("start", parentAgentId="other"))
+        self.assertIn("latched off (shared session)", first.stderr)
+        self.assertEqual(self.invoke("start").stderr, "")
+        self.assertEqual(self.deliver().stdout, "")
+        self.assertEqual(self.recorded_calls(), [])
+
+    def test_precheck_concurrent_resume_and_dispatch_cannot_revive_session(self):
+        self.block_backend()
+        process = self.start_hook("start")
+        self.wait_ready()
+        self.invoke("start", timeout=1)
+        dispatch = self.invoke("before-tool", self.event("before-tool", toolName="task"))
+        self.assertIn("latched off (shared session)", dispatch.stderr)
+        (self.root / "release").touch()
+        self.assertEqual(process.communicate(timeout=3), ("{}\n", ""))
+        self.assertEqual(self.deliver().stdout, "")
+        self.assertEqual([c[0] for c in self.recorded_calls()], ["precheck"])
+
+    def test_precheck_rejects_mismatched_wing(self):
+        self.backend.write_text(self.backend.read_text().replace("args[args.index('--wing')+1]", "'other'"))
+        self.assertIn("latched off", self.invoke("start").stderr)
+        self.assertEqual(self.deliver().stdout, "")
+        self.assertEqual([c[0] for c in self.recorded_calls()], ["precheck"])
+
     def test_pointer_shows_band_only_if_encoded_dispatch_output_fits(self):
         # The dispatcher escapes non-ASCII paths; raw UTF-8 size alone is insufficient.
         self.state = self.state / ("界" * 70) / ("界" * 40)
@@ -1281,7 +1378,7 @@ class DispatchAdapterTests(AdapterTests):
         path, process = self.pause_receipt_validation("stop")
         shared = self.invoke("before-tool", self.event("before-tool", toolName="functions.task"))
         state = self.complete_validation(process, path)
-        self.assertIn("isolation", shared.stderr)
+        self.assertIn("latched off (shared session)", shared.stderr)
         self.assertTrue(state["disabled"])
         self.assertFalse(state["drafted"])
         self.assertEqual([call[0] for call in self.recorded_calls()], ["guidance"])
@@ -1380,7 +1477,7 @@ class DispatchAdapterTests(AdapterTests):
                 self.assertEqual(json.loads(self.pointer(result).read_text()), packet())
             else:
                 self.assertEqual(json.loads(result.stdout), {})
-        self.assertEqual([call[0] for call in self.recorded_calls()], ["guidance", "draft"])
+        self.assertEqual([call[0] for call in self.recorded_calls()], ["precheck", "guidance", "draft"])
 
     def test_dispatch_routes_procedural_events(self):
         self.write_dispatch_config(self.settings)
@@ -1391,7 +1488,7 @@ class DispatchAdapterTests(AdapterTests):
         self.assertEqual(json.loads(self.pointer(self.invoke("after-tool")).read_text()), packet())
         self.invoke("compact")
         self.invoke("stop")
-        self.assertEqual([call[0] for call in self.recorded_calls()], ["guidance", "draft"])
+        self.assertEqual([call[0] for call in self.recorded_calls()], ["precheck", "guidance", "draft"])
 
     def test_validator_runs_with_configured_interpreter_not_dispatch(self):
         python = self.root / "configured-python"
@@ -1547,6 +1644,15 @@ class CoreCliTests(unittest.TestCase):
 
         def invoke(mode):
             return adapter.invoke(mode, adapter.event(mode, sessionId=session, prompt=task), timeout=35)
+
+        if adapter.dispatched:
+            result = invoke("start")
+            self.assertFalse(result.stdout, result.stderr)
+            path, = adapter.state.rglob("state.json")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            cache = json.loads(path.read_text())["precheck"]
+            self.assertTrue(cache["has_rules"], result.stderr)
+            self.assertEqual((cache["wing"], cache["palace"]), ("w", str(adapter.palace)))
 
         directory = None
         for phase in ("existing", "missing_file", "missing_directory", "reappeared"):

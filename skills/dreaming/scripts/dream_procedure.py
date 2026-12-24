@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import sys
 
-from dream_procedural_store import StorageIntegrity, store_for
+from dream_procedural_store import StorageIntegrity, StoreUnavailable, store_for
 from dream_metadata import canonical_json, content_hash, strict_json
 from dream_procedural import (
     Policy, ProposalPayload, canonical_rule_id, event_to_data, parse_definition, parse_event,
@@ -39,6 +39,12 @@ class Parser(argparse.ArgumentParser):
 def _parser():
     parser = Parser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
+    for name in ("resolve-wing", "precheck"):
+        sub = commands.add_parser(name)
+        sub.add_argument("--cwd", type=Path, required=True)
+        sub.add_argument("--repository", required=name == "precheck")
+        sub.add_argument("--palace")
+        sub.add_argument("--wing")
     for name in ("propose", "review", "outcome", "validate", "guidance", "explain",
                  "capture-sources", "status", "impact", "draft", "task-guidance", "use-check",
                  "receipt", "receipt-get", "delivery-status", "feedback-prepare", "feedback-adjudicate"):
@@ -193,14 +199,56 @@ def _delivery(args, palace, as_of):
             "notice": "Cooperative current check, not semantic proof or a durable authorization token; recheck before action."}
 
 
+def _precheck(args):
+    from dream_hub import palace_path
+    from dream_procedural import repository_key
+    from dream_procedural_palace import _wing, procedural_status
+    from dream_wing import record_alias_fact, resolve_wing
+
+    if not args.cwd.is_dir():
+        raise RequestError("--cwd must be a directory")
+    repository = repository_key(args.repository) if args.repository is not None else None
+    override = _wing(args.wing) if args.wing is not None else None
+    palace = os.path.realpath(os.path.expanduser(args.palace or palace_path()))
+    store = store_for(palace)
+    unavailable = {"palace": palace, "health": "hub_unavailable", "wing": None,
+                   "wing_status": None, "has_rules": False, "alias_fact": "skipped"}
+    try:
+        if not store.health().ok:
+            return unavailable
+        wings = {} if override else store._read("mempalace_list_wings", {}).get("wings")
+        if not isinstance(wings, dict) or not all(
+                isinstance(name, str) and name.strip() and type(count) is int and count >= 0
+                for name, count in wings.items()):
+            return unavailable
+        resolution = resolve_wing(args.cwd, known_wings=wings, override=override,
+                                  remote_repo=repository, call=store.call)
+        result = {**unavailable, "health": "ok", "wing": resolution.wing,
+                  "wing_status": resolution.status}
+        if resolution.wing is None:
+            return result
+        _wing(resolution.wing)
+        if args.command == "precheck":
+            status = procedural_status(palace, resolution.wing, repository, as_of=now_utc())
+            if status["status"] != "ok":
+                return {**result, "health": "blocked"}
+            result["has_rules"] = status["rule_counts"]["deliverable"] > 0
+        result["alias_fact"] = record_alias_fact(resolution, repository, call=store.call)
+        return result
+    except (StoreUnavailable, StorageIntegrity):
+        return unavailable
+
+
 def _execute(args):
+    # Offline before any installed-library lazy import (including storage).
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    if args.command in {"resolve-wing", "precheck"}:
+        return _precheck(args)
     palace = os.path.realpath(os.path.expanduser(args.palace))
     from dream_procedural_palace import _wing
     _wing(args.wing)
     as_of = now_utc()
-    # Offline before any installed-library lazy import (including storage).
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["TRANSFORMERS_OFFLINE"] = "1"
     if args.command in {"task-guidance", "use-check"}:
         return _delivery(args, palace, as_of)
     if args.command in {"receipt", "receipt-get", "delivery-status"}:
