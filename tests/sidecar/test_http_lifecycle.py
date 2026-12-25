@@ -4,6 +4,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
+from secrets import token_hex
 import threading
 import time
 import unittest
@@ -350,17 +351,26 @@ class PortableHttpTests(unittest.TestCase):
             request = {key: value for key, value in create(20).items() if key != "operation"}
             request["expected_epoch"] = service.info.instance_id
             writing = pool.submit(service.client.call_tool, "mptask_create", request)
-            self.assertTrue(entered.wait(2))
-            stopping = pool.submit(stop, service.config, expected_instance_id=service.info.instance_id)
             try:
-                with httpx.Client(trust_env=False) as http:
-                    for _ in range(60):
-                        proof = http.get(service.info.url.removesuffix("/mcp")
-                                         + "/identity?nonce=" + "c" * 64).json()
-                        if proof["ready"] is False:
-                            break
+                self.assertTrue(entered.wait(2))
+                connector_url = service.info.url.removesuffix("/mcp") + "/connector"
+                with httpx.Client(trust_env=False, timeout=1) as http:
+                    def connected():
+                        nonce = token_hex(32)
+                        response = http.get(connector_url, params={"nonce": nonce})
+                        self.assertEqual(response.status_code, 200)
+                        return verify_connector_proof(service.identity, ROOT_TOKEN, nonce,
+                                                      response.json())
+
+                    # Identity readiness is false even while an in-flight mutation is only busy.
+                    self.assertTrue(connected(), "Intake closed before stop was requested")
+                    stopping = pool.submit(stop, service.config,
+                                           expected_instance_id=service.info.instance_id)
+                    deadline = time.monotonic() + 2
+                    while connected():
+                        if time.monotonic() >= deadline:
+                            self.fail("Stop did not close intake while the append was held")
                         time.sleep(0.01)
-                self.assertFalse(proof["ready"])
                 self.assertFalse(stopping.done())
                 with self.assertRaises(PlatformError):
                     LifetimeLock(service.config.runtime_dir / "authority.lock").acquire()
