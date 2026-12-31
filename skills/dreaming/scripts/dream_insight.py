@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from dream_lib import cosine_similarity
+from dream_lib import cosine_rows, cosine_similarity
 from dream_palace import (
     MempalaceWriter,
     _palace_embed,
@@ -357,15 +357,6 @@ def _snippet(text, limit=120) -> str:
     return normalized[: max(0, int(limit) - 3)].rstrip() + "..."
 
 
-def _cosine_matrix(vectors) -> np.ndarray:
-    matrix = np.asarray(vectors, dtype=np.float32)
-    if matrix.size == 0:
-        return np.zeros((0, 0), dtype=np.float32)
-    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-    matrix = matrix / norms
-    return matrix @ matrix.T
-
-
 def rank_survey_clusters(
     drawers,
     *,
@@ -409,10 +400,11 @@ def rank_survey_clusters(
         groups.setdefault(len(item["embedding"]), []).append(item)
 
     for group in groups.values():
-        similarities = _cosine_matrix([item["embedding"] for item in group])
         ids = np.asarray([item["id"] for item in group], dtype=object)
-        for anchor_index, anchor in enumerate(group):
-            row = similarities[anchor_index]
+        for anchor_index, row in cosine_rows(
+            [item["embedding"] for item in group], dtype=np.float32, zero_norm_as_zero=False
+        ):
+            anchor = group[anchor_index]
             mask = (float(min_sim) <= row) & (row <= float(max_sim)) & (ids != anchor["id"])
             neighbor_indices = np.flatnonzero(mask)
             if neighbor_limit <= 0 or len(neighbor_indices) == 0:

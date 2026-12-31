@@ -683,6 +683,8 @@ def _main(argv):
     ap.add_argument("--dry-run", action="store_true", help="Print planned changes; write nothing")
     ap.add_argument("--offline", action="store_true",
                     help="Merge/prune under an exclusive lease; stop hub, raw writers and sync first")
+    ap.add_argument("--mcp-hub", action="store_true",
+                    help="Use the bound palace's live hub for add-only pattern or reflect adoption")
     ap.add_argument("--rules", default=None,
                     help="Path to ontology config (default: <palace>/ontology.json)")
     ap.add_argument("--skips", default=None,
@@ -720,6 +722,12 @@ def _main(argv):
         return 3 if reason == "protection_unavailable" else 2
     task = args.task or _task_from_worklist(worklist)
     destructive = task in {"merge", "prune"} and not args.dry_run
+    if args.mcp_hub:
+        if task not in {"pattern", "reflect"} or worklist.get("task") == "procedural-review":
+            ap.error("--mcp-hub only supports add-only pattern or reflect adoption")
+        if task == "reflect" and any(dec.get("reflect_kind") == "connect"
+                                     for dec in _resolve_reflect_decisions(worklist)):
+            ap.error("--mcp-hub cannot apply connect decisions that may need a drawer rollback")
     if args.offline and not destructive:
         ap.error("--offline is only for applying merge/prune decisions")
     if task == "procedural-review" or worklist.get("task") == "procedural-review":
@@ -882,7 +890,8 @@ def _apply(args, path, worklist, task):
         )
     elif task == "pattern":
         decisions = _resolve_pattern_decisions(worklist)
-        report = apply_pattern_decisions(decisions, dream_palace.MempalaceWriter(), _min_support(worklist))
+        writer = dream_palace.HubDrawerWriter(path) if args.mcp_hub else dream_palace.MempalaceWriter()
+        report = apply_pattern_decisions(decisions, writer, _min_support(worklist))
         print(
             f"adopted (pattern): surfaced {report['surfaced']}, skipped {report['skipped']}, "
             f"errors {len(report['errors'])}",
@@ -952,9 +961,10 @@ def _apply(args, path, worklist, task):
     elif task == "reflect":
         decisions = _resolve_reflect_decisions(worklist)
         decisions, errs = _preflight_reflect_decisions(path, decisions)
+        writer = dream_palace.HubDrawerWriter(path) if args.mcp_hub else dream_palace.MempalaceWriter()
+        tunneler = None if args.mcp_hub else dream_palace.MempalaceTunneler()
         report = _add_preflight_errors(
-            apply_reflect_decisions(decisions, dream_palace.MempalaceWriter(),
-                                    tunneler=dream_palace.MempalaceTunneler()), errs)
+            apply_reflect_decisions(decisions, writer, tunneler=tunneler), errs)
         _print_errors(report)
         print(
             f"adopted (reflect): surfaced {report['surfaced']}, skipped {report['skipped']}, "

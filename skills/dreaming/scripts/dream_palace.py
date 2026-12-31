@@ -873,6 +873,23 @@ def _rows_from_collection_result(res: Any) -> list[dict[str, Any]]:
     return rows
 
 
+def _paged_collection_rows(collection: Any, **kwargs: Any) -> Iterator[dict[str, Any]]:
+    page_size = 500
+    seen: set[str] = set()
+    for page in range(100_000):
+        rows = _rows_from_collection_result(
+            collection.get(limit=page_size, offset=page * page_size, **kwargs)
+        )
+        for row in rows:
+            if row["id"] in seen:
+                raise RuntimeError("collection changed or repeated rows during paginated read")
+            seen.add(row["id"])
+            yield row
+        if len(rows) < page_size:
+            return
+    raise RuntimeError("collection pagination exceeded its page limit")
+
+
 def _mean_vectors(vectors: list[list[float]]) -> list[float]:
     vectors = [v for v in vectors if v]
     if not vectors:
@@ -1023,8 +1040,7 @@ def load_logical_drawers(
     where = _where(wing, room)
     if where:
         kwargs["where"] = where
-    res = col.get(**kwargs)
-    rows = _rows_from_collection_result(res)
+    rows = _paged_collection_rows(col, **kwargs)
     from dream_metadata import is_source_record_metadata, is_receipt_record_metadata
     rows = [r for r in rows if not is_source_record_metadata(r.get("metadata", {}))
             and not is_receipt_record_metadata(r.get("metadata", {}))]
@@ -1254,8 +1270,7 @@ def list_wings(palace_path: str) -> list[str]:
     from mempalace.palace import get_collection  # lazy: heavy import
 
     col = get_collection(palace_path)
-    res = col.get(include=["metadatas"])
-    metas = _field(res, "metadatas") or []
+    metas = (row["metadata"] for row in _paged_collection_rows(col, include=["metadatas"]))
     wings = {meta.get("wing") for meta in metas if meta and meta.get("wing")}
     return sorted(wings)
 
@@ -1309,7 +1324,7 @@ def load_observation_entries(
         where = _where(wing, room)
         if where:
             kwargs["where"] = where
-        rows.extend(_rows_from_collection_result(col.get(**kwargs)))
+        rows.extend(_paged_collection_rows(col, **kwargs))
 
     from dream_metadata import is_source_record_metadata, is_receipt_record_metadata
     rows = [r for r in rows if not is_source_record_metadata(r.get("metadata", {}))
@@ -2018,6 +2033,41 @@ def exclusive_adoption(path):
         yield
 
 
+def _with_dream_metadata(content: str, metadata: dict[str, Any]) -> str:
+    encoded = json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return f"{content}\n\n<!--dreaming-meta: {encoded}-->"
+
+
+class HubDrawerWriter:
+    """Append drawers to the bound palace's hub without acquiring a local writer."""
+
+    def __init__(self, path: str) -> None:
+        self.palace_path = path
+        self._blocked = False
+
+    def add_drawer(self, wing, room, content, added_by="dreaming", metadata=None):
+        from dream_hub import hub_call
+
+        if self._blocked:
+            raise RuntimeError("prior hub write failed; reconcile before retrying")
+        if metadata:
+            content = _with_dream_metadata(content, metadata)
+        self._blocked = True
+        result = hub_call("mempalace_add_drawer", {
+            "wing": wing, "room": room, "content": content, "added_by": added_by,
+        }, palace=self.palace_path, timeout=120)
+        if not result.handled:
+            raise RuntimeError("no writable hub available for the bound palace")
+        value = result.value
+        if value and (value.get("success") is False or value.get("error")):
+            raise RuntimeError(f"hub add_drawer failed: {value.get('error', 'refused')}")
+        if (result.unknown_outcome or not value or value.get("success") is not True
+                or not isinstance(value.get("drawer_id"), str) or not value["drawer_id"].strip()):
+            raise RuntimeError("hub did not confirm the drawer identity; reconcile before retrying")
+        self._blocked = False
+        return value
+
+
 class MempalaceWriter:
     """Writes through the sanctioned MCP tool handlers against the bound palace."""
 
@@ -2075,8 +2125,7 @@ class MempalaceWriter:
             else:
                 # The shipped MCP add_drawer schema has no metadata field, so keep
                 # provenance reversible by appending a machine-readable trailer.
-                meta_json = json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                kwargs["content"] = f"{content}\n\n<!--dreaming-meta: {meta_json}-->"
+                kwargs["content"] = _with_dream_metadata(content, metadata)
         with self.mutation():
             result = handler(**kwargs)
         if isinstance(result, dict) and result.get("success") is False:

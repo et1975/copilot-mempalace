@@ -120,6 +120,16 @@ adopt with `--verify` in one call, subject to each task's authority limits.
 Destructive merge/prune requires [exclusive maintenance](references/procedural.md#storage-and-support-boundary);
 never stop a live hub or bypass protection to run unattended.
 
+For add-only pattern or reflect adoption while the local hub is running, pass
+`--mcp-hub`. It uses the bound palace's writable hub without falling back to a
+local writer. It refuses reflect `connect` decisions because tunnel failure can
+require a drawer rollback. If the hub cannot confirm a write, reconcile what
+landed before retrying.
+
+Wing and ordinary drawer reads use bounded pages; paging is not a snapshot of a
+changing palace. Reflection and prune redundancy compare vectors in blocks,
+reducing memory use without eliminating quadratic comparison time.
+
 Use the preprovisioned custom MemPalace interpreter:
 
 ```bash

@@ -62,13 +62,7 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
-def _cosine_matrix(vectors) -> np.ndarray:
-    """Return all-pairs cosine similarities, zeroing empty/zero/mismatched rows."""
-    n = len(vectors)
-    sims = np.zeros((n, n), dtype=float)
-    if n == 0:
-        return sims
-
+def _normalised_groups(vectors, *, dtype=float, zero_norm_as_zero=True):
     by_dim: dict[int, list[int]] = {}
     for i, vector in enumerate(vectors):
         if vector is None or len(vector) == 0:
@@ -76,16 +70,38 @@ def _cosine_matrix(vectors) -> np.ndarray:
         by_dim.setdefault(len(vector), []).append(i)
 
     for indexes in by_dim.values():
-        matrix = np.asarray([vectors[i] for i in indexes], dtype=float)
-        norms = np.linalg.norm(matrix, axis=1)
-        nonzero = norms != 0.0
-        if not np.any(nonzero):
-            continue
-        normalised = np.zeros_like(matrix, dtype=float)
-        normalised[nonzero] = matrix[nonzero] / norms[nonzero, np.newaxis]
-        sims[np.ix_(indexes, indexes)] = normalised @ normalised.T
+        matrix = np.asarray([vectors[i] for i in indexes], dtype=dtype)
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        if zero_norm_as_zero:
+            if not np.any(norms):
+                continue
+            normalised = np.zeros_like(matrix)
+            np.divide(matrix, norms, out=normalised, where=norms != 0)
+        else:
+            normalised = matrix / norms
+        yield np.asarray(indexes), normalised
 
+
+def _cosine_matrix(vectors) -> np.ndarray:
+    """Return all-pairs cosine similarities, zeroing empty/zero/mismatched rows."""
+    sims = np.zeros((len(vectors), len(vectors)), dtype=float)
+    for indexes, matrix in _normalised_groups(vectors):
+        sims[np.ix_(indexes, indexes)] = matrix @ matrix.T
     return sims
+
+
+def cosine_rows(vectors, *, dtype=float, zero_norm_as_zero=True):
+    """Yield cosine similarities in input order without allocating a dense matrix."""
+    groups = list(_normalised_groups(vectors, dtype=dtype, zero_norm_as_zero=zero_norm_as_zero))
+    for start in range(0, len(vectors), 128):
+        stop = min(start + 128, len(vectors))
+        block = np.zeros((stop - start, len(vectors)), dtype=dtype)
+        for indexes, matrix in groups:
+            selected = (indexes >= start) & (indexes < stop)
+            if np.any(selected):
+                block[np.ix_(indexes[selected] - start, indexes)] = matrix[selected] @ matrix.T
+        for index, row in enumerate(block, start):
+            yield index, row
 
 
 def _mean_vectors(vectors: list[list[float]]) -> list[float]:
@@ -162,33 +178,26 @@ def cluster_duplicates(drawers: list[dict[str, Any]], tau: float) -> list[dict[s
     """
     n = len(drawers)
     uf = _UnionFind(n)
-    sims: dict[tuple[int, int], float] = {}
-    sim_matrix = _cosine_matrix([d.get("embedding") or [] for d in drawers])
-    rows, cols = np.triu_indices(n, k=1)
-    matches = sim_matrix[rows, cols] >= tau
-    for i_np, j_np, s_np in zip(rows[matches], cols[matches], sim_matrix[rows[matches], cols[matches]]):
-        i, j = int(i_np), int(j_np)
-        s = float(s_np)
-        uf.union(i, j)
-        sims[(i, j)] = s
+    matches = []
+    for i, row in cosine_rows([d.get("embedding") or [] for d in drawers]):
+        for candidate in np.flatnonzero(row[i + 1:] >= tau) + i + 1:
+            j = int(candidate)
+            uf.union(i, j)
+            matches.append((i, j, round(float(row[j]), 4)))
 
     comps: dict[int, list[int]] = {}
     for i in range(n):
         comps.setdefault(uf.find(i), []).append(i)
 
-    clusters = []
-    for members in comps.values():
-        if len(members) < 2:
-            continue
-        members.sort()
-        pair_sims = [
-            {"a": drawers[i]["id"], "b": drawers[j]["id"], "sim": round(sims[(i, j)], 4)}
-            for i in members
-            for j in members
-            if i < j and (i, j) in sims
-        ]
-        clusters.append({"members": [drawers[k] for k in members], "pair_sims": pair_sims})
-    return clusters
+    pairs_by_root: dict[int, list[dict[str, Any]]] = {}
+    for i, j, similarity in matches:
+        pairs_by_root.setdefault(uf.find(i), []).append(
+            {"a": drawers[i]["id"], "b": drawers[j]["id"], "sim": similarity}
+        )
+    return [
+        {"members": [drawers[i] for i in members], "pair_sims": pairs_by_root[root]}
+        for root, members in comps.items() if len(members) >= 2
+    ]
 
 
 def compute_redundancy(drawers: list[dict[str, Any]]) -> dict[str, float]:
@@ -197,11 +206,9 @@ def compute_redundancy(drawers: list[dict[str, Any]]) -> dict[str, float]:
     n = len(drawers)
     if n < 2:
         return scores
-    sim_matrix = _cosine_matrix([d.get("embedding") or [] for d in drawers])
-    np.fill_diagonal(sim_matrix, 0.0)
-    row_max = np.maximum(sim_matrix, 0.0).max(axis=1)
-    for i, d in enumerate(drawers):
-        scores[d["id"]] = float(row_max[i])
+    for index, row in cosine_rows([d.get("embedding") or [] for d in drawers]):
+        row[index] = 0.0
+        scores[drawers[index]["id"]] = float(np.maximum(row, 0.0).max())
     return scores
 
 
