@@ -1,6 +1,8 @@
 """Regressions for large palace scans and add-only hub adoption."""
 
+import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -231,3 +233,222 @@ def test_hub_adoption_refuses_decisions_that_are_not_add_only(
 
     assert exc_info.value.code == 2
     assert ("drawer rollback" if task == "reflect" else "only supports add-only") in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("task,flags", [
+    ("pattern", ["--verify"]),
+    ("pattern", ["--dry-run"]),
+    ("reflect", []),
+    ("reflect", ["--task", "pattern"]),
+    ("merge", ["--task", "pattern"]),
+])
+def test_hub_rejects_local_reads_and_task_relabeling_before_binding(
+    hub_pattern, task, flags, monkeypatch, capsys,
+):
+    path = Path(hub_pattern[-1])
+    worklist = json.loads(path.read_text())
+    worklist["task"] = task
+    worklist["items"][0]["kind"] = task
+    path.write_text(json.dumps(worklist))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unsupported hub mode reached the palace")
+
+    monkeypatch.setattr(dream_palace, "bind_palace", forbidden)
+    monkeypatch.setattr(dream_hub, "hub_call", forbidden)
+    with pytest.raises(SystemExit) as exc:
+        dream_adopt.main([*hub_pattern, *flags])
+    assert exc.value.code == 2
+    assert "--mcp-hub" in capsys.readouterr().err
+
+
+def reviewed_worklist(palace, task):
+    def source(key):
+        return {"id": key, "wing": "w", "room": "notes", "member_ids": [f"chunk-{key}"],
+                "text": key, "content_hash": hashlib.sha256(key.encode()).hexdigest()}
+
+    if task == "merge":
+        item = {"kind": task, "members": [source("a"), source("b")],
+                "supersedes": ["chunk-a", "chunk-b"],
+                "decision": {"action": task, "text": "combined"}}
+    else:
+        item = {"kind": task, **source("a"), "salience": {"usage": {}, "kg_degree": 0},
+                "decision": {"action": task}}
+    return {"version": 1, "task": task, "items": [item],
+            "scope": {"palace": str(palace), "wing": "w", "room": "notes"}}
+
+
+@pytest.fixture
+def no_palace(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("accessed the palace before accepting the review")
+
+    monkeypatch.setattr(dream_adopt, "_default_palace_from_config", forbidden)
+    monkeypatch.setattr(dream_palace, "bind_palace", forbidden)
+    monkeypatch.setattr(dream_hub, "hub_call", forbidden)
+    monkeypatch.setattr(dream_palace, "exclusive_adoption", forbidden)
+
+
+@pytest.mark.parametrize("task", ["merge", "prune"])
+def test_queue_only_creates_new_attended_decisions_file(tmp_path, no_palace, task, capsys):
+    palace = tmp_path / "palace"
+    source, target = tmp_path / "reviewed.json", tmp_path / "queued.json"
+    review = reviewed_worklist(palace, task)
+    source.write_text(json.dumps(review))
+    args = ["--decisions", str(source), "--queue", str(target)]
+    previous = os.umask(0o022)
+    try:
+        assert dream_adopt.main(args) == 0
+    finally:
+        os.umask(previous)
+    assert target.stat().st_mode & 0o077 == 0
+    assert json.loads(target.read_text()) == review
+    assert "queued" in capsys.readouterr().err
+    target.write_text("do not replace")
+    assert dream_adopt.main(args) != 0
+    assert target.read_text() == "do not replace"
+    assert not palace.exists()
+
+
+@pytest.mark.parametrize("version", [None, True, 0, 2])
+def test_queue_requires_explicit_supported_version(tmp_path, no_palace, version):
+    source, target = tmp_path / "reviewed.json", tmp_path / "queued.json"
+    review = reviewed_worklist(tmp_path / "palace", "merge")
+    if version is None:
+        del review["version"]
+    else:
+        review["version"] = version
+    source.write_text(json.dumps(review))
+    assert dream_adopt.main(["--decisions", str(source), "--queue", str(target)]) != 0
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("flag", ["--verify", "--offline", "--mcp-hub", "--dry-run", "--strict"])
+def test_queue_excludes_live_and_preview_modes(tmp_path, no_palace, flag):
+    target = tmp_path / "queued.json"
+    with pytest.raises(SystemExit) as exc:
+        dream_adopt.main(["--decisions", str(tmp_path / "in"), "--queue", str(target), flag])
+    assert exc.value.code == 2
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("task,change", [
+    ("merge", "unreviewed"), ("merge", "empty"), ("merge", "missing scope"),
+    ("merge", "unscoped"), ("merge", "skip without reason"),
+    ("merge", "wrong palace"), ("merge", "wrong wing"), ("merge", "missing hash"),
+    ("merge", "wrong hash"), ("merge", "extra target"), ("merge", "duplicate"),
+    ("prune", "wrong room"), ("prune", "wrong hash"), ("prune", "override"),
+    ("prune", "extra target"), ("prune", "unknown action"), ("prune", "only keep"),
+])
+def test_queue_rejects_incomplete_or_unreviewed_worklists(tmp_path, no_palace, task, change):
+    palace = tmp_path / "palace"
+    source, target = tmp_path / "reviewed.json", tmp_path / "queued.json"
+    review = reviewed_worklist(palace, task)
+    item = review["items"][0]
+    member = item["members"][0] if task == "merge" else item
+    if change == "unreviewed":
+        item["decision"] = None
+    elif change == "empty":
+        item["decision"]["text"] = "  "
+    elif change == "missing scope":
+        del review["scope"]["palace"]
+    elif change == "unscoped":
+        review["scope"]["wing"] = None
+    elif change == "skip without reason":
+        review["items"].append({"kind": "merge", "decision": {"action": "skip", "reason": " "}})
+    elif change == "wrong palace":
+        review["scope"]["palace"] = str(tmp_path / "other")
+    elif change == "wrong wing":
+        member["wing"] = "other"
+    elif change == "wrong room":
+        item["decision"]["room"] = "other"
+    elif change == "missing hash":
+        del member["content_hash"]
+    elif change == "wrong hash":
+        member["text"] = "changed"
+    elif change == "extra target":
+        item["decision"]["supersedes" if task == "merge" else "member_ids"] = ["unreviewed"]
+    elif change == "duplicate":
+        review["items"].append(item)
+    elif change == "override":
+        item["decision"]["id"] = "other"
+    elif change == "unknown action":
+        item["decision"]["action"] = "delete"
+    else:
+        item["decision"]["action"] = "keep"
+    source.write_text(json.dumps(review))
+    assert dream_adopt.main(["--palace", str(palace), "--decisions", str(source),
+                             "--queue", str(target)]) != 0
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("task", ["merge", "prune"])
+@pytest.mark.parametrize("change", ["wrong palace", "targets", "hash", "legacy targets", "legacy wrong palace"])
+def test_attended_adoption_checks_review_before_lease(tmp_path, no_palace, task, change):
+    palace = tmp_path / "palace"
+    source = tmp_path / "reviewed.json"
+    review = reviewed_worklist(palace, task)
+    item = review["items"][0]
+    if change.startswith("legacy "):
+        del review["version"]
+        change = change.removeprefix("legacy ")
+    if change == "wrong palace":
+        review["scope"]["palace"] = str(tmp_path / "other")
+    elif change == "targets":
+        item["decision"]["supersedes" if task == "merge" else "member_ids"] = ["unreviewed"]
+    else:
+        member = item["members"][0] if task == "merge" else item
+        del member["content_hash"]
+    source.write_text(json.dumps(review))
+    assert dream_adopt.main(["--palace", str(palace), "--decisions", str(source), "--offline"]) != 0
+
+
+def test_legacy_unhashed_merge_cannot_apply_to_the_wrong_palace(tmp_path, monkeypatch, capsys):
+    from contextlib import nullcontext
+    from fake_hub import empty_inventory
+
+    source = tmp_path / "reviewed.json"
+    review = reviewed_worklist(tmp_path / "other", "merge")
+    del review["version"]
+    for member in review["items"][0]["members"]:
+        del member["content_hash"]
+    source.write_text(json.dumps(review))
+    monkeypatch.setattr(dream_hub, "hub_call", empty_inventory)
+    monkeypatch.setattr(dream_palace, "exclusive_adoption", lambda _: nullcontext())
+    monkeypatch.setattr(dream_palace, "MempalaceWriter", dream_adopt._DryRunWriter)
+    monkeypatch.setattr(dream_palace, "Archiver", lambda *a, **kw: dream_adopt._DryRunArchiver())
+    assert dream_adopt.main(["--palace", str(tmp_path), "--decisions", str(source), "--offline"]) != 0
+    assert "palace" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("task", ["merge", "prune"])
+def test_harvested_queue_rechecks_live_sources_and_lease(tmp_path, task, capsys):
+    import dream_harvest
+
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    source, target = tmp_path / "reviewed.json", tmp_path / "queued.json"
+    with installed_palace(str(palace)) as server:
+        assert server._acquire_mcp_writer_lock()[0]
+        collection = server._get_collection(create=True)
+        meta = {"wing": "w", "room": "notes", "filed_at": "2000-01-01"}
+        collection.add(ids=["a", "b"], documents=["old note"] * 2, metadatas=[meta, meta])
+        args = ["--palace", str(palace), "--task", task]
+        assert dream_harvest.main([*args, "--wing", "w", "--out", str(source)]) == 0
+        review = json.loads(source.read_text())
+        assert review["items"]
+        item = review["items"][0]
+        item["decision"] = {"action": "merge", "text": "combined"} if task == "merge" else {"action": "prune"}
+        for other in review["items"][1:]:
+            other["decision"] = {"action": "keep"}
+        source.write_text(json.dumps(review))
+        assert dream_adopt.main([*args, "--decisions", str(source), "--queue", str(target)]) == 0
+        adopt = [*args, "--decisions", str(target)]
+        assert dream_adopt.main([*adopt, "--offline"]) == 3
+        assert dream_adopt.main([*adopt, "--dry-run"]) == 0
+        changed = item["members"][0] if task == "merge" else item
+        collection.update(ids=[changed["id"]], metadatas=[{**meta, "room": "moved"}])
+        assert dream_adopt.main([*adopt, "--dry-run"]) == 1
+        assert "drift" in capsys.readouterr().err
+        assert collection.count() == 2
+        assert not (palace / "dream-archive.jsonl").exists()

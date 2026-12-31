@@ -79,7 +79,7 @@ class SearchScores:
 class ProceduralStore(Protocol):
     def list_room(self, wing: str, room: str, *, page_size: int = 200) -> list[StoredDrawer]: ...
     def iter_room(self, wing: str, room: str) -> Iterable[StoredDrawer]: ...
-    def inventory(self, wing: str | None = None) -> ContextManager[dict]: ...
+    def inventory(self, wing: str | None = None, *, room: str | None = None) -> ContextManager[dict]: ...
     def members(self, wing: str, room: str) -> dict[str, tuple[str, ...]]: ...
     def search(self, wing: str, room: str, query: str, events: Iterable[ProceduralEvent]) -> SearchScores: ...
     def search_evidence(self, wing, query, limit, *, room=None, exclude=()) -> list[tuple[str, dict]]: ...
@@ -574,11 +574,11 @@ class HubStore:
         return listing
 
     @contextmanager
-    def inventory(self, wing=None):
-        """Check membership across rooms before and after the caller's reads."""
-        before = self._listing(wing, None, 100)
+    def inventory(self, wing=None, *, room=None):
+        """Check the selected scope before and after the caller's reads."""
+        before = self._listing(wing, room, 100)
         yield before
-        after = self._listing(wing, None, 100)
+        after = self._listing(wing, room, 100)
 
         def identity(row):
             return _membership(row), row["metadata"].get("kind"), row["metadata"].get("added_by")

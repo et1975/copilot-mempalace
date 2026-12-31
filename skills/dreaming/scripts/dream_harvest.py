@@ -89,22 +89,24 @@ def _degree_for(drawer: dict, degrees: dict[str, int]) -> int:
     return sum(degrees.get(drawer_id, 0) for drawer_id in ids)
 
 
-def harvest_merge_worklist(path, *, wing=None, room=None, tau=.9, instructions=None):
+def harvest_merge_worklist(path, *, wing=None, room=None, tau=.9, instructions=None, protected=None):
     if type(tau) not in (int, float) or not 0 <= tau <= 1:
         raise ValueError("merge tau must be finite and between zero and one")
     clusters = dream_palace.find_duplicate_clusters(
-        path, wing=wing, room=room, tau=tau, exclude_ids=live_protected_drawer_ids(path))
+        path, wing=wing, room=room, tau=tau,
+        exclude_ids=live_protected_drawer_ids(path) if protected is None else protected)
     worklist = merge_worklist_from_clusters(
         clusters, tau, {"palace": path, "wing": wing, "room": room}, instructions)
     _stamp_merge_hashes(worklist)
     return worklist
 
 
-def score_prune_drawers(path, *, wing, room, protected):
+def score_prune_drawers(path, *, wing, room, protected, degrees=None):
     """Resolve protection before calculating redundancy and topic retention."""
     drawers = [d for d in dream_palace.load_prune_drawers(path, wing=wing, room=room)
                if not protected.intersection([d["id"], *d["member_ids"]]) and not is_procedural_record(d)]
-    degrees = dream_palace.kg_protection_degree(path)
+    if degrees is None:
+        degrees = dream_palace.kg_protection_degree(path)
     redundancy = compute_redundancy(drawers)
     now = datetime.now()
     scored = []
@@ -121,7 +123,7 @@ def score_prune_drawers(path, *, wing, room, protected):
     return scored
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, protected=None, degrees=None, survey_reflect=False) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--palace", help="Path to the mempalace palace directory (default: mempalace config)")
     ap.add_argument("--task", choices=[
@@ -219,10 +221,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.task == "merge":
                 worklist = harvest_merge_worklist(
                     path, wing=args.wing, room=args.room, tau=args.tau if args.tau is not None else .9,
-                    instructions=args.instructions)
+                    instructions=args.instructions, protected=protected)
             else:
+                if protected is None:
+                    protected = live_protected_drawer_ids(path)
                 scored = score_prune_drawers(path, wing=args.wing, room=args.room,
-                                             protected=live_protected_drawer_ids(path))
+                                             protected=protected, degrees=degrees)
         except Exception as exc:  # Never leave a previous worklist actionable after a failed scan.
             protection = isinstance(exc, ProtectionUnavailable)
             reason = "protection_unavailable" if protection else "native_scan_failed"
@@ -367,10 +371,10 @@ def main(argv: list[str] | None = None) -> int:
         else:            # cluster path
             seeds = dream_reflect.gather_reflect_seeds(
                 path, wing=args.wing, room=args.room, k=args.min_support or 5,
-                top_n=args.max_candidates or 10)
-            params = {"top_k": args.max_candidates or 10, "min_coverage": 2}
+                top_n=args.max_candidates or 10, survey=survey_reflect)
+            params = {"top_k": args.max_candidates or 10, "min_coverage": 3 if survey_reflect else 2}
         admitted = dream_reflect.admit_structural(
-            seeds, min_coverage=2, top_k=args.max_candidates or 10)
+            seeds, min_coverage=params["min_coverage"], top_k=params["top_k"])
         items = [{
             "kind": "reflect", "seed_id": s["anchor_id"], "member_ids": s["member_ids"],
             "members": s.get("members"), "snippets": s.get("snippets"),

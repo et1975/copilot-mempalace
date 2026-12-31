@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 import pytest
 
@@ -119,6 +120,48 @@ def test_oversized_scope_is_rejected_before_expensive_scan(native_hub, tmp_path)
     with pytest.raises(RuntimeError, match="neighbor_bound=512.*physical_rows=513.*wing='project'.*room='notes'"):
         dream_harvest.harvest_merge_worklist(str(tmp_path), wing="project", room="notes")
     assert not any(name == "mempalace_find_duplicates" for name, _ in native_hub.calls)
+
+
+def test_survey_keeps_room_scopes_and_reports_oversized_room(native_hub, tmp_path):
+    for index in range(513):
+        native_hub.seed(f"large{index}", "other", room="large")
+    for key in ("a", "b"):
+        native_hub.seed(key, key, room="notes")
+    native_hub.reply["params"] = {"neighbor_bound": 2}
+    native_hub.reply["clusters"] = [{"drawer_ids": ["a", "b"], "pairs": [
+        {"a": "a", "b": "b", "distance": 0}]}]
+    report = dream_survey.survey(str(tmp_path), ["project"], ["merge"], worklists_dir=str(tmp_path))
+    assert report["tasks"]["merge"]["by_wing"] == {"project": 1}
+    assert [row["room"] for row in report["unverified"]] == ["large"]
+    work = json.loads((tmp_path / "merge.project.notes.json").read_text())
+    assert work["scope"] == {"palace": str(tmp_path), "wing": "project", "room": "notes"}
+    assert work["items"][0]["supersedes"] == ["a", "b"]
+    assert not (tmp_path / "merge.project.json").exists()
+    assert [(args["wing"], args["room"]) for name, args in native_hub.calls
+            if name == "mempalace_find_duplicates"] == [("project", "notes")]
+    listings = [args for name, args in native_hub.calls if name == "mempalace_list_drawers"]
+    assert sum(args.get("room") == "notes" for args in listings) == 2
+    work["items"][0]["decision"] = {"action": "merge", "text": "combined"}
+    reviewed, queued = tmp_path / "review.json", tmp_path / "pending.json"
+    reviewed.write_text(json.dumps(work))
+    with pytest.raises(SystemExit):
+        dream_adopt.main(["--decisions", str(reviewed), "--queue", str(queued), "--verify"])
+    assert not queued.exists()
+    with tempfile.TemporaryDirectory() as directory:
+        queued = Path(directory) / "pending.json"
+        assert dream_adopt.main(["--decisions", str(reviewed), "--queue", str(queued)]) == 0
+        assert json.loads(queued.read_text()) == work
+
+
+def test_survey_accepts_exact_bound_and_never_queries_unscoped(native_hub, tmp_path):
+    for index in range(512):
+        native_hub.seed(f"row{index}", "text", room="notes")
+    report = dream_survey.survey(str(tmp_path), ["project"], ["merge"])
+    assert not report["unverified"]
+    with pytest.raises(RuntimeError, match="wing"):
+        dream_harvest.harvest_merge_worklist(str(tmp_path))
+    assert [(args.get("wing"), args.get("room")) for name, args in native_hub.calls
+            if name == "mempalace_find_duplicates"] == [("project", None)]
 
 
 @pytest.mark.parametrize("tau", ["nan", "inf", "-.01", "1.01"])

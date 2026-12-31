@@ -175,6 +175,132 @@ class TestBuildReport(unittest.TestCase):
         self.assertRegex(text, r"prune[^\n]*5")
 
 
+class TestSurveyExecution(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.object(ds.dream_palace, "bind_palace", side_effect=lambda p: p))
+        self.directory = self.enterContext(tempfile.TemporaryDirectory())
+
+    def test_prune_shares_only_within_one_survey(self):
+        with mock.patch.object(ds.dream_harvest, "live_protected_drawer_ids", return_value=set()) as ids, \
+             mock.patch.object(ds.dream_palace, "kg_protection_degree", return_value={}) as degrees, \
+             mock.patch.object(ds.dream_palace, "load_prune_drawers", return_value=[]) as load:
+            for expected in (1, 2):
+                report = ds.survey(self.directory, ["a", "b"], ["prune"])
+                self.assertEqual(report["tasks"]["prune"]["total"], 0)
+                self.assertEqual(load.call_count, 2 * expected)
+                self.assertEqual((ids.call_count, degrees.call_count), (expected, expected))
+            ds.harvest("prune", self.directory, "a")
+            self.assertEqual((ids.call_count, degrees.call_count), (3, 3))
+
+    def test_blocked_protection_never_scores_or_retries_per_wing(self):
+        with mock.patch.object(ds.dream_harvest, "live_protected_drawer_ids",
+                               side_effect=RuntimeError("offline")) as ids, \
+             mock.patch.object(ds.dream_palace, "load_prune_drawers") as load:
+            report = ds.survey(self.directory, ["a", "b"], ["prune"])
+            self.assertEqual([e["wing"] for e in report["unverified"]], ["a", "b"])
+            self.assertIn("offline", ds.summarize_report(report))
+            ids.assert_called_once()
+            load.assert_not_called()
+
+    def test_stale_room_outputs_blocked_when_inventory_changes_or_fails(self):
+        def run():
+            return ds.survey(self.directory, ["project"], ["merge"], worklists_dir=self.directory)
+
+        with mock.patch.object(ds.dream_harvest, "live_protected_drawer_ids", return_value=set()), \
+             mock.patch.object(ds.dream_harvest, "harvest_merge_worklist", return_value=_merge_worklist()), \
+             mock.patch.object(ds.dream_palace, "merge_survey_rooms",
+                               side_effect=[["a", "b"], [None], RuntimeError("inventory offline")]):
+            run()
+            run()
+            with open(os.path.join(self.directory, "merge.project.a.json")) as fh:
+                self.assertEqual(json.load(fh)["status"], "blocked")
+            self.assertTrue(run()["unverified"])
+            with open(os.path.join(self.directory, "merge.project.json")) as fh:
+                self.assertEqual(json.load(fh)["status"], "blocked")
+
+    def test_resume_does_not_overwrite_review_in_progress(self):
+        path = os.path.join(self.directory, "pattern.a.json")
+        original = _pattern_worklist()
+        original["items"][0]["draft"] = {"premises": [{"quote": "observation"}]}
+        with open(path, "w") as fh:
+            json.dump(original, fh)
+        with mock.patch.object(ds, "harvest", return_value=_pattern_worklist()):
+            report = ds.survey(self.directory, ["a"], ["pattern"], resume=True,
+                               worklists_dir=self.directory)
+        self.assertTrue(report["unverified"])
+        with open(path) as fh:
+            self.assertEqual(json.load(fh), original)
+
+    def test_resume_preserves_reviewed_ontology_rules(self):
+        path = os.path.join(self.directory, "induce-rules.json")
+        with mock.patch.object(ds, "induce", return_value=[{"id": "r", "enabled": False}]):
+            ds.survey(self.directory, [], ["induce-rules"], worklists_dir=self.directory)
+            with open(path, "w") as fh:
+                json.dump({"rules": [{"id": "r", "enabled": True}]}, fh)
+            report = ds.survey(self.directory, [], ["induce-rules"],
+                               worklists_dir=self.directory, resume=True)
+        self.assertTrue(report["unverified"])
+        with open(path) as fh:
+            self.assertTrue(json.load(fh)["rules"][0]["enabled"])
+
+    def test_resume_retries_failures_and_invalidates_changed_options(self):
+        def run(**options):
+            return ds.survey(self.directory, ["a", "b", "c"], ["pattern"],
+                             worklists_dir=self.directory, **options)
+
+        with mock.patch.object(ds, "harvest", side_effect=[
+                _pattern_worklist(), RuntimeError("offline"), {"items": []}]) as scan:
+            report = run()
+            self.assertEqual(report["tasks"]["pattern"]["by_wing"], {"a": 1})
+            self.assertEqual(report["unverified"][0]["wing"], "b")
+            self.assertEqual(len(report["timings"]), 3)
+        with mock.patch.object(ds, "harvest", return_value=_pattern_worklist()) as scan:
+            report = run(resume=True)
+            self.assertEqual(report["tasks"]["pattern"]["by_wing"], {"a": 1, "b": 1})
+            scan.assert_called_once()
+            self.assertEqual(scan.call_args.kwargs["wing"], "b")
+            scan.reset_mock()
+            run(resume=True, min_support=5)
+            self.assertEqual(scan.call_count, 3)
+
+    def test_reflect_filters_pairs_and_duplicate_member_sets_before_limiting(self):
+        import dream_reflect
+
+        def cluster(anchor, neighbors):
+            return {"anchor_id": anchor, "neighbor_ids": neighbors, "score": 1.4}
+
+        ranked = [cluster(str(i), ["p"]) for i in range(10)]
+        ranked += [cluster("a", ["b", "c"]), cluster("b", ["c", "a"]),
+                   cluster("d", ["e", "f"])]
+        with mock.patch.object(dream_reflect, "load_logical_drawers",
+                               return_value=[{"id": str(i)} for i in range(15)]), \
+             mock.patch.object(dream_reflect, "rank_survey_clusters",
+                               side_effect=lambda drawers, k, top_n: ranked[:top_n]):
+            wl = ds.harvest("reflect", self.directory, "w")
+            self.assertEqual([i["seed_id"] for i in wl["items"]], ["a", "d"])
+            self.assertEqual(wl["params"]["min_coverage"], 3)
+
+    def test_global_reflect_budget_reranks_resumed_wings_and_files(self):
+        def scan(task, palace, *, wing, **kwargs):
+            return {"task": "reflect", "items": [
+                {"seed_id": str(i), "score": int(wing) * 10 + i, "coverage": 3,
+                 "member_ids": [str(i), "a", "b"]} for i in range(4)]}
+
+        wings = [str(i) for i in range(18)]
+        with mock.patch.object(ds, "harvest", side_effect=scan):
+            report = ds.survey(self.directory, wings, ["reflect"], worklists_dir=self.directory)
+        stats = report["tasks"]["reflect"]
+        self.assertEqual(stats["total"], 50)
+        self.assertNotIn("0", stats["by_wing"])
+        self.assertEqual(stats["by_wing"]["1"], 2)
+        with open(os.path.join(self.directory, "reflect.1.json")) as fh:
+            self.assertEqual([i["score"] for i in json.load(fh)["items"]], [13, 12])
+        with mock.patch.object(ds, "harvest", side_effect=AssertionError("rescanned")):
+            report = ds.survey(self.directory, ["0"], ["reflect"],
+                               worklists_dir=self.directory, resume=True)
+        self.assertEqual(report["tasks"]["reflect"]["by_wing"], {"0": 3})
+
+
 class TestDefaultPalace(unittest.TestCase):
     def test_default_palace_reads_mempalace_config_env(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("DREAMING_TEST_TMPDIR")) as td:

@@ -1128,6 +1128,23 @@ def _component(graph, start):
     return component
 
 
+def merge_survey_rooms(path, wing):
+    """Plan by physical size. Each subsequent scan still checks its own live inventory."""
+    from mempalace.duplicate_clusters import FIND_DUPLICATES_MAX_NEIGHBORS
+
+    if not wing or not wing.strip():
+        raise ValueError("merge survey requires a wing")
+    with _native_store(path).inventory(wing) as listing:
+        rows = [row for row in listing.values() if row["wing"] == wing]
+        count = sum(len(row.get("chunk_ids", [None])) for row in rows)
+        if count <= FIND_DUPLICATES_MAX_NEIGHBORS:
+            return [None]
+        rooms = {row["room"] for row in rows}
+        if not all(isinstance(room, str) and room.strip() for room in rooms):
+            raise RuntimeError("cannot split an oversized wing with missing room names")
+        return sorted(rooms)
+
+
 def find_duplicate_clusters(path, *, wing, room, tau, exclude_ids):
     """Use native edges only; removing protected or cross-room bridges can split clusters."""
     from mempalace.duplicate_clusters import FIND_DUPLICATES_MAX_NEIGHBORS
@@ -1139,10 +1156,12 @@ def find_duplicate_clusters(path, *, wing, room, tau, exclude_ids):
     scope = {"wing": wing, "room": room}
     args = {k: v for k, v in scope.items() if v is not None}
     store = _native_store(path)
-    with store.inventory(wing) as listing:
+    with store.inventory(wing, room=room) as listing:
         inventory = {key: row for key, row in listing.items()
                      if all(row[k] == v for k, v in args.items())}
         count = sum(len(row.get("chunk_ids", [key])) for key, row in inventory.items())
+        if not wing or not wing.strip():
+            raise RuntimeError(f"duplicate scan requires --wing; physical_rows={count}")
         _check_scan_bound(min(count, FIND_DUPLICATES_MAX_NEIGHBORS), count, scope)
         result = store._read("mempalace_find_duplicates", {**args, "threshold": threshold})
         graph, members, edges, split = defaultdict(set), {}, {}, set()

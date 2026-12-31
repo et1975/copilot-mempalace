@@ -537,6 +537,8 @@ def build_pattern_worklist(
                     "support_ids": t["support_ids"],
                     "pair_sims": t["pair_sims"],
                 },
+                "status": "undrafted",
+                "draft": {"premises": []},
                 "decision": None,
             }
         )
@@ -551,13 +553,19 @@ def build_pattern_worklist(
 
 
 def build_reflect_worklist(items, *, scope, params, instructions=None) -> dict:
+    """Initialize new seeds in place, preserving existing drafts and decisions."""
+    items = list(items)
+    for item in items:
+        if item.setdefault("decision", None) is None:
+            item.setdefault("status", "undrafted")
+            item.setdefault("draft", {"premises": []})
     return {
         "version": WORKLIST_VERSION,
         "task": "reflect",
         "scope": scope,
         "params": params,
         "instructions": instructions or _reflect_instructions(),
-        "items": list(items),
+        "items": items,
     }
 
 

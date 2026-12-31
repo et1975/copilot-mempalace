@@ -16,9 +16,12 @@ first member's wing/room and the item's ``supersedes`` list.
 Usage:
     "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --palace ~/.mempalace/palace --decisions decisions.json
     "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --decisions decisions.json --dry-run
+    "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --decisions decisions.json --queue pending.json
     "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --decisions decisions.json --offline
     "$MPY" "$DREAM_SCRIPTS/dream_adopt.py" --decisions decisions.json  # palace_path from config
 
+--queue creates a new reviewed merge/prune file outside the palace, without
+binding or opening it. Later, use the file as --decisions for attended adoption.
 For destructive merge/prune, stop the hub, raw writers and sync first and
 use a verified checkpointed database. The default invocation and --offline
 both require exclusive ownership. A private read-only MCP server inspects
@@ -54,7 +57,127 @@ from dream_lib import (
 )
 from dream_palace import load_logical_drawers, _palace_embed
 from dream_reflect import validate_reflect, is_novel
-from dream_metadata import content_hash, is_generated_observation, is_procedural_record
+from dream_metadata import content_hash, is_generated_observation, is_procedural_record, strict_json
+
+
+def _nonblank(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _check_targets(task, item, decision, targets):
+    if task == "merge":
+        if item.get("supersedes", targets) != targets or decision.get("supersedes", targets) != targets:
+            raise ValueError("merge supersedes must match the reviewed physical targets")
+    elif any(field in decision and decision[field] != item.get(field)
+             for field in ("id", "member_ids", "wing", "room", "content_hash")):
+        raise ValueError("prune overrides a reviewed target")
+
+
+def _check_legacy_targets(worklist, task, palace):
+    """Unversioned hand-written decisions may omit scope and physical IDs."""
+    scope = worklist.get("scope") or {}
+    for item in worklist["items"]:
+        decision = item.get("decision") or {}
+        if decision.get("action") != task:
+            continue
+        sources = item.get("members", []) if task == "merge" else [item]
+        targets = [pid for source in sources for pid in source.get("member_ids", [source.get("id")])]
+        _check_targets(task, item, decision, targets)
+        if scope.get("palace") and (task == "prune" or any(source.get("content_hash") for source in sources)):
+            if scope["palace"] != os.path.abspath(os.path.expanduser(palace)):
+                raise ValueError("reviewed palace does not match --palace")
+
+
+def _validate_review(worklist, task, palace, *, queue=False):
+    """Check harvested evidence and approved targets without consulting the palace."""
+    if not queue and "version" not in worklist:
+        return _check_legacy_targets(worklist, task, palace)
+    version = worklist.get("version")
+    if type(version) is not int or version != _dream_lib.WORKLIST_VERSION:
+        raise ValueError("missing or unsupported worklist version")
+    if task not in ("merge", "prune") or worklist.get("task") != task:
+        raise ValueError("expected a merge or prune worklist")
+    scope = worklist.get("scope")
+    if not isinstance(scope, dict) or scope.get("task", task) != task:
+        raise ValueError("invalid review scope")
+    expected = scope.get("palace")
+    if not _nonblank(expected) or not os.path.isabs(expected):
+        raise ValueError("review requires an absolute scope.palace")
+    if queue and task == "merge" and not _nonblank(scope.get("wing")):
+        raise ValueError("queue requires a wing-scoped merge harvest")
+    if palace is not None and os.path.abspath(os.path.expanduser(palace)) != expected:
+        raise ValueError("reviewed palace does not match --palace")
+    logical, physical = set(), set()
+    for item in worklist["items"]:
+        if item.get("kind", task) != task:
+            raise ValueError("item kind does not match the reviewed task")
+        decision = item.get("decision")
+        if decision is None and not queue:
+            continue
+        if not isinstance(decision, dict):
+            raise ValueError("each queued item needs an explicit review decision")
+        if decision.get("action") == ("skip" if task == "merge" else "keep"):
+            if queue and task == "merge" and not _nonblank(decision.get("reason")):
+                raise ValueError("queued skip requires a reason")
+            continue
+        if decision.get("action") != task:
+            raise ValueError(f"invalid {task} review decision")
+        sources = item.get("members") if task == "merge" else [item]
+        if not isinstance(sources, list) or len(sources) < (2 if task == "merge" else 1):
+            raise ValueError("merge requires at least two reviewed sources")
+        targets, hashes = [], {}
+        for source in sources:
+            if not isinstance(source, dict) or not _nonblank(source.get("id")):
+                raise ValueError("missing reviewed drawer ID")
+            key = source["id"]
+            if key in logical:
+                raise ValueError("duplicate reviewed drawer")
+            logical.add(key)
+            for field in ("wing", "room"):
+                value = source.get(field)
+                if (not _nonblank(value) or value != sources[0].get(field)
+                        or scope.get(field) not in (None, value) or decision.get(field, value) != value):
+                    raise ValueError(f"reviewed {field} does not match scope")
+            text = source.get("text")
+            if not isinstance(text, str) or source.get("content_hash") != content_hash(text):
+                raise ValueError(f"missing or changed content hash for {key}")
+            hashes[key] = source["content_hash"]
+            ids = source.get("member_ids")
+            if not isinstance(ids, list) or not ids or not all(map(_nonblank, ids)):
+                raise ValueError("missing reviewed physical targets")
+            for target in ids:
+                if target in physical:
+                    raise ValueError("duplicate physical target")
+                physical.add(target)
+            targets.extend(ids)
+        _check_targets(task, item, decision, targets)
+        if task == "merge":
+            if not _nonblank(decision.get("text")):
+                raise ValueError("merge requires reviewed replacement text")
+            if item.get("content_hashes", hashes) != hashes:
+                raise ValueError("reviewed merge hashes disagree")
+        elif any(field in decision and decision[field] != item.get(field)
+                 for field in ("text", "pinned", "topic")):
+            raise ValueError("prune overrides a reviewed target")
+    if queue and not physical:
+        raise ValueError("no reviewed merge or prune actions to queue")
+
+
+def _queue_review(worklist, args, task):
+    try:
+        _validate_review(worklist, task, args.palace, queue=True)
+        palace = os.path.realpath(worklist["scope"]["palace"])
+        if os.path.commonpath([palace, os.path.realpath(args.queue)]) == palace:
+            raise ValueError("write the queue outside the palace")
+        with open(args.queue, "x", encoding="utf-8",
+                  opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
+            json.dump(worklist, out, indent=2)
+            out.write("\n")
+    except (OSError, ValueError) as exc:
+        print(f"queue failed: {exc}", file=sys.stderr)
+        return 2
+    print(f"queued {task} for attended adoption: {args.queue} (not applied)", file=sys.stderr)
+    return 0
 
 
 def _resolve_decisions(worklist: dict[str, Any]) -> list[dict[str, Any]]:
@@ -76,6 +199,7 @@ def _resolve_decisions(worklist: dict[str, Any]) -> list[dict[str, Any]]:
         resolved.append(
             {
                 "action": "merge",
+                "palace": (worklist.get("scope") or {}).get("palace"),
                 "wing": decision.get("wing") or first.get("wing"),
                 "room": decision.get("room") or first.get("room"),
                 "text": decision.get("text", ""),
@@ -332,7 +456,7 @@ def _task_from_worklist(worklist: dict[str, Any]) -> str:
     look at item kind to determine the sub-task (e.g. ``"derive"``).
     """
     task = worklist.get("task")
-    if task in ("merge", "contradiction", "pattern", "prune", "procedural-review"):
+    if task in ("merge", "contradiction", "pattern", "prune", "procedural-review", "derive", "reflect"):
         return task
     # "contemplate" and unknown labels: infer from item kind
     items = worklist.get("items", [])
@@ -458,6 +582,8 @@ def _filter_duplicate_adds(path: str, decisions: list[dict[str, Any]]) -> tuple[
 
 
 def _merge_drift_errors(path: str, decision: dict[str, Any]) -> list[dict[str, Any]]:
+    if decision.get("palace") not in (None, path):
+        return [{"stage": "drift", "error": "merge belongs to another palace"}]
     errors = []
     for source in decision.get("sources", []):
         expected = source.get("content_hash")
@@ -475,6 +601,8 @@ def _merge_drift_errors(path: str, decision: dict[str, Any]) -> list[dict[str, A
             errors.append({"stage": "drift", "error": "content hash changed", "drawer_id": drawer_id, "decision": decision})
         elif source.get("member_ids") and source["member_ids"] != live.get("member_ids"):
             errors.append({"stage": "drift", "error": "physical member IDs changed", "drawer_id": drawer_id})
+        elif any(decision.get(field) != live["metadata"].get(field) for field in ("wing", "room")):
+            errors.append({"stage": "drift", "error": "merge source scope changed", "drawer_id": drawer_id})
     return errors
 
 
@@ -625,8 +753,16 @@ def _verify_reharvest(task: str, worklist: dict[str, Any], path: str) -> int:
         if task == "procedural-review":
             argv += ["--wing", scope["wing"]]
         elif task == "merge":
-            if scope.get("wing"):
-                argv += ["--wing", scope["wing"]]
+            wing = scope.get("wing")
+            if not wing and "version" not in worklist:
+                # Legacy hand-authored decisions can predate scope. Never
+                # choose a representative wing for a mixed or unknown batch.
+                wings = {member.get("wing") for item in worklist["items"]
+                         for member in item.get("members", [])}
+                if len(wings) == 1:
+                    wing = wings.pop()
+            if wing:
+                argv += ["--wing", wing]
             if scope.get("room"):
                 argv += ["--room", scope["room"]]
             if params.get("tau") is not None:
@@ -675,16 +811,18 @@ def _main(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--palace", default=None, help="Path to the mempalace palace directory")
     ap.add_argument("--decisions", required=True, help="Path to the adjudicated decisions.json")
+    ap.add_argument("--queue", metavar="FILE",
+                    help="Create a new reviewed merge/prune decisions file without accessing the palace")
     ap.add_argument("--task", default=None,
                     choices=["merge", "contradiction", "pattern", "prune", "derive", "reflect", "procedural-review"],
-                    help="Override task (default: derived from worklist)")
+                    help="Specify task for unlabeled input; must agree with the worklist")
     ap.add_argument("--archive-file", default=None,
                     help="Append-only archive JSONL path for merge/prune deletes (default: <palace>/dream-archive.jsonl)")
     ap.add_argument("--dry-run", action="store_true", help="Print planned changes; write nothing")
     ap.add_argument("--offline", action="store_true",
                     help="Merge/prune under an exclusive lease; stop hub, raw writers and sync first")
     ap.add_argument("--mcp-hub", action="store_true",
-                    help="Use the bound palace's live hub for add-only pattern or reflect adoption")
+                    help="Use the bound palace's live hub for add-only legacy pattern adoption")
     ap.add_argument("--rules", default=None,
                     help="Path to ontology config (default: <palace>/ontology.json)")
     ap.add_argument("--skips", default=None,
@@ -701,6 +839,47 @@ def _main(argv):
                     help="With --verify, return exit code 1 if any residual candidates remain")
     args = ap.parse_args(argv)
 
+    if args.queue is not None and (args.offline or args.mcp_hub or args.dry_run
+                                   or args.archive_file is not None or args.verify or args.strict):
+        ap.error("--queue cannot be combined with adoption, preview, archive or verification options")
+    if args.mcp_hub and (args.verify or args.dry_run):
+        ap.error("--mcp-hub cannot use --verify or --dry-run: these require local collection reads")
+    try:
+        with open(args.decisions, encoding="utf-8") as fh:
+            worklist = strict_json(fh.read())
+        if not isinstance(worklist, dict):
+            raise ValueError("expected a worklist object")
+    except (OSError, ValueError) as exc:
+        print(f"invalid decisions: {exc}", file=sys.stderr)
+        return 2
+    if worklist.get("status") == "blocked":
+        reason = worklist.get("reason") or "unknown harvest failure"
+        print(f"adoption blocked: {reason}; re-harvest required", file=sys.stderr)
+        return 3 if reason == "protection_unavailable" else 2
+    items = worklist.get("items")
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        print("invalid decisions: expected a list of items", file=sys.stderr)
+        return 2
+    inferred = _task_from_worklist(worklist)
+    if args.task and args.task != inferred and (worklist.get("task") or (items and items[0].get("kind"))):
+        if args.mcp_hub:
+            ap.error("--mcp-hub: --task does not match the worklist")
+        print("error: --task does not match the worklist", file=sys.stderr)
+        return 2
+    task = args.task or inferred
+    if args.queue is not None:
+        return _queue_review(worklist, args, task)
+    destructive = task in {"merge", "prune"} and not args.dry_run
+    if args.mcp_hub:
+        if task == "reflect":
+            if any(dec.get("reflect_kind") == "connect" for dec in _resolve_reflect_decisions(worklist)):
+                ap.error("--mcp-hub cannot apply connect decisions that may need a drawer rollback")
+            ap.error("--mcp-hub cannot apply reflect: grounding and novelty require local collection reads")
+        if (task != "pattern" or worklist.get("task", task) != task
+                or any(item.get("kind", task) != task for item in items)):
+            ap.error("--mcp-hub only supports add-only legacy pattern adoption")
+    if args.offline and not destructive:
+        ap.error("--offline is only for applying merge/prune decisions")
     args.palace = args.palace or _default_palace_from_config()
     if not args.palace:
         print(
@@ -709,33 +888,19 @@ def _main(argv):
             file=sys.stderr,
         )
         return 2
-
+    if task in ("merge", "prune"):
+        try:
+            _validate_review(worklist, task, args.palace)
+        except ValueError as exc:
+            print(f"invalid review: {exc}", file=sys.stderr)
+            return 2
     path = dream_palace.bind_palace(args.palace)
     if args.archive_file is None:
         args.archive_file = os.path.join(path, "dream-archive.jsonl")
-    with open(args.decisions, encoding="utf-8") as fh:
-        text = fh.read()
-        worklist = json.loads(text)
-    if worklist.get("status") == "blocked":
-        reason = worklist.get("reason") or "unknown harvest failure"
-        print(f"adoption blocked: {reason}; re-harvest required", file=sys.stderr)
-        return 3 if reason == "protection_unavailable" else 2
-    task = args.task or _task_from_worklist(worklist)
-    destructive = task in {"merge", "prune"} and not args.dry_run
-    if args.mcp_hub:
-        if task not in {"pattern", "reflect"} or worklist.get("task") == "procedural-review":
-            ap.error("--mcp-hub only supports add-only pattern or reflect adoption")
-        if task == "reflect" and any(dec.get("reflect_kind") == "connect"
-                                     for dec in _resolve_reflect_decisions(worklist)):
-            ap.error("--mcp-hub cannot apply connect decisions that may need a drawer rollback")
-    if args.offline and not destructive:
-        ap.error("--offline is only for applying merge/prune decisions")
     if task == "procedural-review" or worklist.get("task") == "procedural-review":
-        from dream_metadata import strict_json
         from dream_procedural_review import adopt_review
         from dream_procedural_store import store_for
         try:
-            worklist = strict_json(text)
             scope, items = worklist.get("scope"), worklist.get("items")
             if (task != worklist.get("task") or not isinstance(scope, dict)
                     or scope.get("palace") != path or not scope.get("wing")
@@ -961,8 +1126,8 @@ def _apply(args, path, worklist, task):
     elif task == "reflect":
         decisions = _resolve_reflect_decisions(worklist)
         decisions, errs = _preflight_reflect_decisions(path, decisions)
-        writer = dream_palace.HubDrawerWriter(path) if args.mcp_hub else dream_palace.MempalaceWriter()
-        tunneler = None if args.mcp_hub else dream_palace.MempalaceTunneler()
+        writer = dream_palace.MempalaceWriter()
+        tunneler = dream_palace.MempalaceTunneler()
         report = _add_preflight_errors(
             apply_reflect_decisions(decisions, writer, tunneler=tunneler), errs)
         _print_errors(report)

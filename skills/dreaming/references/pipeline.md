@@ -31,6 +31,21 @@ Unavailable procedural protection blocks harvest with exit 3. Neither is an
 empty successful scan. Resolve the cause and re-harvest; do not adopt a
 blocked worklist.
 
+The survey reports failed scopes in `unverified`, times each harvest, and
+continues with independent scopes. `--worklists-dir DIR` keeps private raw
+checkpoints in `DIR/.survey/`; `--resume` reuses matching successful scans
+for the same palace, scope and parameters. Use a new directory for a fresh
+survey. Protection IDs and prune KG degrees are read once as needed per
+survey, not cached across runs. A saved result is not deletion authority.
+
+For each reviewed worklist save a separate decisions file. Record a reason
+for every skip; check `dream_decide.py --worklist decisions.json --check`.
+An unfinished item remains pending. Unattended merge/prune runs queue approved
+decisions with `dream_adopt.py --palace "$PALACE" --decisions decisions.json
+--queue pending.json` rather than deleting. Under exclusive attended maintenance,
+review the queued file, then use it as `--decisions` with the original palace.
+Adoption repeats live checks. Re-review drift; do not force a stale decision.
+
 ## Layered responsibilities
 
 - **Substrate — mempalace** (passive): stores drawers + embeddings + KG; serves
@@ -61,10 +76,11 @@ equivalent to "no filesystem writes."
   physical neighbors. Similarity is `1 - distance` using the smallest reported
   cosine distance for a logical pair, not cosine of averaged embeddings.
   `--tau` is inclusive (0 to 1, default 0.9); filtering precedes rounding.
-- The combined build limits a scan to **512 physical rows** in the selected
-  scope, before exclusions. If a large wing stops `dream_survey.py`, omit
-  `merge` from its `--tasks` list and use `dream_harvest.py --task merge`
-  with both `--wing` and `--room`. An oversized room stays unverified. A
+- Never call `mempalace_find_duplicates` without a wing. The combined build
+  limits a scan to **512 physical rows** in the selected scope, before
+  exclusions. `dream_survey.py` splits larger wings by room, preserving each
+  room's scope and cluster IDs in a separate worklist. Do not concatenate
+  them for adoption. An oversized room stays unverified. A
   truncated, vector-disabled or incomplete scan cannot establish convergence.
 - Remove protected drawers and edges across wings or rooms, then rebuild
   connected components. A protected drawer cannot link two otherwise
@@ -115,6 +131,13 @@ as above and report `residual: null`, not zero.
 
 ### Task: reflect / pattern
 
+- Harvest emits undrafted seeds (`decision: null`, empty `draft.premises`).
+  Inspect the members and draft a conclusion before checking quotes. Never
+  count missing quotes on a seed as a grounding rejection. For non-converge
+  drafts, put exact quotes and drawer IDs in `decision.premises`.
+  Survey clusters require three distinct drawers, deduplicate identical sets
+  and retain the top three per wing, then the best 50 overall by score.
+  Standalone harvest limits and recurrence support are independent.
 - Constructive `reflect` is the **net-new-insight** task: `distill`, `generalize`,
   `name_gap`, `connect`, `converge`, `tension`, `shared_constraint`.
   Current `--task pattern` aliases `reflect/converge` for recurrence-gated

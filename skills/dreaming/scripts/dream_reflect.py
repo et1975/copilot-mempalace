@@ -70,19 +70,27 @@ def admit_structural(candidates, *, min_coverage: int = 2, top_k: int = 10) -> l
     return kept[: max(0, int(top_k))]
 
 
-def gather_reflect_seeds(palace_path, *, wing=None, room=None, k=5, top_n=10) -> list[dict]:
+def gather_reflect_seeds(palace_path, *, wing=None, room=None, k=5, top_n=10,
+                         survey=False) -> list[dict]:
     """Return ranked >=2-drawer seed clusters (anchor + neighbors) for the
     cluster reflect kinds, reusing the insight survey ranker. Each seed carries
     full member text so the agent can quote-ground during adjudication."""
     drawers = [d for d in load_logical_drawers(palace_path, wing=wing, room=room)
                if not is_procedural_record(d)]
     by_id = {str(d.get("id")): d for d in drawers}
-    clusters = rank_survey_clusters(drawers, k=k, top_n=top_n)
+    # A high-scoring pair must not displace a qualifying survey cluster.
+    clusters = rank_survey_clusters(drawers, k=k, top_n=len(drawers) if survey else top_n)
     seeds = []
+    seen = set()
     for cluster in clusters:
         member_ids = [cluster["anchor_id"]] + list(cluster.get("neighbor_ids") or [])
         if len(member_ids) < 2:
             continue
+        if survey:
+            group = frozenset(member_ids)
+            if len(group) < 3 or group in seen:
+                continue
+            seen.add(group)
         members = [{"id": str(mid), "text": (by_id.get(str(mid)) or {}).get("text", "")}
                    for mid in member_ids]
         seeds.append({
@@ -95,6 +103,8 @@ def gather_reflect_seeds(palace_path, *, wing=None, room=None, k=5, top_n=10) ->
             "coverage": len(member_ids),
             "score": float(cluster.get("score", 0.0)),
         })
+        if survey and len(seeds) >= top_n:
+            break
     return seeds
 
 

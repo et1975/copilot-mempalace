@@ -33,7 +33,7 @@ def _task_from_worklist(worklist: dict[str, Any], override: str | None = None) -
     if override:
         return override
     task = worklist.get("task")
-    if task in {"merge", "contradiction", "pattern", "prune"}:
+    if task in {"merge", "contradiction", "pattern", "reflect", "prune"}:
         return task
     items = worklist.get("items") or []
     if items:
@@ -97,16 +97,53 @@ def _pattern_theme(item: dict[str, Any]) -> Any:
     return f"cluster:{item.get('cluster_id', '?')}"
 
 
-def _render_pattern(index: int, item: dict[str, Any], *, full: bool) -> list[str]:
-    members = item.get("members") or []
-    evidence = item.get("evidence") or {}
+def _session_support(evidence: dict[str, Any]) -> str:
     support_ids = evidence.get("support_ids") or []
     support = len(set(support_ids)) if support_ids else evidence.get("support", 0)
+    return f"support={support} distinct sessions"
+
+
+def _render_pattern(index: int, item: dict[str, Any], *, full: bool) -> list[str]:
+    members = item.get("members") or []
     snippets = "; ".join(_truncate(m.get("text"), 80, full=full) for m in members[:3])
     return [
         f"[{index}] theme={_truncate(_pattern_theme(item), 80, full=full)}  "
-        f"support={support} distinct sessions  :: {snippets}"
+        f"{_session_support(item.get('evidence') or {})}  :: {snippets}"
     ]
+
+
+def _render_reflect(index: int, item: dict[str, Any], *, full: bool) -> list[str]:
+    decision = item.get("decision")
+    conclusion = (decision or {}).get("conclusion") or {}
+    kind = ((decision or {}).get("reflect_kind") or conclusion.get("kind")
+            or item.get("reflect_kind") or "cluster-seed")
+    summary = (
+        f"[{index}] seed={_short_id(item.get('seed_id'), full=full)} kind={kind} "
+        f"coverage={_text(item.get('coverage'))} score={_text(item.get('score'))}"
+    )
+    evidence = item.get("evidence") or {}
+    if "support_ids" in evidence or "support" in evidence:
+        summary += f" {_session_support(evidence)}"
+    if decision is None:
+        if item.get("status"):
+            summary += f" status={item['status']}"
+        if item.get("draft") is not None:
+            summary += f" draft.premises={len(item['draft'].get('premises') or [])}"
+        summary += " decision=null"
+    else:
+        summary += f" decision={_text(decision.get('action'))} premises={len(decision.get('premises') or [])}"
+
+    lines = [summary]
+    if conclusion.get("text"):
+        lines.append(f"    conclusion: {_truncate(conclusion['text'], full=full)}")
+    members = item.get("members") or []
+    snippets = item.get("snippets") or []
+    sources = (members or snippets) if full else (snippets or members)[:3]
+    for source in sources:
+        ident = _short_id(source.get("id"), full=full)
+        text = source.get("text") or source.get("snippet")
+        lines.append(f"    - {ident}: {_truncate(text, full=full)}")
+    return lines
 
 
 def _render_prune(index: int, item: dict[str, Any], *, full: bool) -> list[str]:
@@ -144,6 +181,7 @@ _RENDERERS = {
     "merge": _render_merge,
     "contradiction": _render_contradiction,
     "pattern": _render_pattern,
+    "reflect": _render_reflect,
     "prune": _render_prune,
     "derive": _render_derive,
 }

@@ -22,11 +22,13 @@ external session workspace so relative output paths stay outside the checkout.
 """
 import argparse
 import contextlib
-import io
+import hashlib
 import json
 import os
 import sys
 import tempfile
+import time
+from urllib.parse import quote
 
 import dream_harvest
 import dream_ontology
@@ -172,6 +174,8 @@ def summarize_report(report: dict) -> str:
     lines.append(f"palace: {report.get('palace')}")
     lines.append(f"wings ({len(report.get('wings') or [])}): {', '.join(report.get('wings') or [])}")
     lines.append("")
+    for failure in report.get("unverified", []):
+        lines.append(f"UNVERIFIED {failure['scope']}: {failure['error']}")
     for task, summ in (report.get("tasks") or {}).items():
         total = summ.get("total", 0)
         header = f"[{task}] total={total}"
@@ -206,17 +210,29 @@ def _format_example(task: str, ex: dict) -> str:
 # --------------------------------------------------------------------------
 # Orchestration (palace-facing) — validated by live smoke test
 # --------------------------------------------------------------------------
-def _run_main(argv: list) -> None:
-    """Call dream_harvest.main in-process, suppressing its stderr chatter."""
-    stderr = io.StringIO()
-    with contextlib.redirect_stderr(stderr):
-        rc = dream_harvest.main(argv)
+def _run_main(argv: list, **inputs) -> None:
+    """Keep progress on stderr; stdout is reserved for the survey report."""
+    stream = sys.stderr
+
+    class Progress:
+        tail = ""
+
+        def write(self, text):
+            self.tail = (self.tail + text)[-2048:]
+            return stream.write(text)
+
+        def flush(self):
+            stream.flush()
+
+    with contextlib.redirect_stderr(Progress()) as progress:
+        rc = dream_harvest.main(argv, **inputs)
     if rc != 0:
-        raise RuntimeError(f"dream_harvest.main {argv} returned {rc}: {stderr.getvalue().strip()}")
+        raise RuntimeError(f"harvest returned {rc}: {progress.tail.strip()}")
 
 
 def harvest(task: str, palace: str, wing: str | None = None, *, tau: float = 0.9,
-            min_support: int = 2, v_min: float = 0.35, age_floor_days: int = 30) -> dict:
+            min_support: int = 2, v_min: float = 0.35, age_floor_days: int = 30,
+            **inputs) -> dict:
     """Run a single read-only harvest and return its worklist dict."""
     with tempfile.TemporaryDirectory() as td:
         out = os.path.join(td, "wl.json")
@@ -234,14 +250,15 @@ def harvest(task: str, palace: str, wing: str | None = None, *, tau: float = 0.9
         elif task == "reflect":
             # Constructive cluster path (no --source); recurrence/converge is
             # already covered by the pattern task. Bound clusters for a survey.
-            argv += ["--min-support", str(min_support), "--max-candidates", "10"]
+            argv += ["--max-candidates", "3"]
+            inputs["survey_reflect"] = True
             if wing:
                 argv += ["--wing", wing]
         elif task == "prune":
             argv += ["--v-min", str(v_min), "--age-floor-days", str(age_floor_days)]
             if wing:
                 argv += ["--wing", wing]
-        _run_main(argv)
+        _run_main(argv, **inputs)
         with open(out, encoding="utf-8") as fh:
             return json.load(fh)
 
@@ -255,51 +272,216 @@ def induce(palace: str, min_support: int = 2) -> list:
         return dream_ontology.read_ontology_doc(onto).get("rules", [])
 
 
+def _checkpoint(directory, name, key, resume, run):
+    """Keep raw survey results separate from review files and decisions."""
+    if not directory:
+        return run(), False
+    cache = os.path.join(directory, ".survey")
+    os.makedirs(cache, exist_ok=True)
+    path = os.path.join(cache, name)
+    if resume:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                entry = json.load(fh)
+            result = entry["result"]
+            if entry["key"] == key and entry["digest"] == _digest([key, result]):
+                return result, True
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    if os.path.exists(path):
+        os.unlink(path)
+    result = run()
+    _dump(cache, name, {"key": key, "result": result, "digest": _digest([key, result])})
+    return result, False
+
+
+def _digest(result):
+    return hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
+
+
+def _budget_reflections(by_wing):
+    ranked = []
+    for wing, wl in by_wing.items():
+        for item in wl["items"]:
+            ranked.append((wing, item))
+        wl["items"] = []
+    ranked.sort(key=lambda pair: (-pair[1]["score"], pair[0], pair[1]["seed_id"]))
+    remaining = 50
+    for wing, item in ranked:
+        if not remaining:
+            break
+        if len(by_wing[wing]["items"]) < 3:
+            by_wing[wing]["items"].append(item)
+            remaining -= 1
+
+
+def _scope_name(task, wing, room=None):
+    parts = [quote(value, safe="").replace(".", "%2E") for value in (wing, room) if value is not None]
+    return ".".join([task, *parts])
+
+
+def _block_previous(directory, name, task):
+    """Do not leave an old worklist actionable after a failed refresh."""
+    path = os.path.join(directory, name)
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as fh:
+        previous = json.load(fh)
+    if previous.get("status") == "blocked":
+        return
+    if task == "induce-rules":
+        with open(os.path.join(directory, ".survey", name), encoding="utf-8") as fh:
+            checkpoint = json.load(fh)
+        if _digest([checkpoint["key"], previous]) != checkpoint["digest"]:
+            raise ValueError("ontology candidates were edited; use a fresh worklists directory")
+    if any(i.get("decision") is not None or i.get("draft") not in (None, {"premises": []})
+           for i in previous.get("items", [])):
+        raise ValueError("output contains review work; use a fresh worklists directory")
+    _dump(directory, name, {"task": task, "status": "blocked",
+                            "reason": "survey_incomplete", "items": []})
+
+
 def survey(palace: str, wings: list | None = None, tasks: list | None = None, *,
            tau: float = 0.9, min_support: int = 2, v_min: float = 0.35,
-           age_floor_days: int = 30, n: int = 3, worklists_dir: str | None = None) -> dict:
+           age_floor_days: int = 30, n: int = 3, worklists_dir: str | None = None,
+           resume: bool = False) -> dict:
     palace = os.path.abspath(os.path.expanduser(palace))
     dream_palace.bind_palace(palace)
     tasks = tasks or list(DEFAULT_TASKS)
+    if resume and not worklists_dir:
+        raise ValueError("--resume requires --worklists-dir")
+    if set(tasks) - set(DEFAULT_TASKS):
+        raise ValueError("unknown survey task")
+    collected, timings, unverified = {}, [], []
     review_wings = wings
     if wings is None:
         if "procedural-review" in tasks:
             from dream_procedural_review import list_wings
             from dream_procedural_store import store_for
-            review_wings = list_wings(store_for(palace))
-        wings = dream_palace.list_wings(palace) if set(tasks) - {"procedural-review"} else review_wings
+            try:
+                review_wings = list_wings(store_for(palace))
+            except Exception as exc:
+                review_wings = []
+                unverified.append(dict(scope="procedural-review discovery", task="procedural-review",
+                                       wing=None, error=str(exc)))
+        if set(tasks) - {"procedural-review"}:
+            try:
+                wings = dream_palace.list_wings(palace)
+            except Exception as exc:
+                wings = []
+                unverified.append(dict(scope="wing discovery", task=None, wing=None, error=str(exc)))
+        else:
+            wings = review_wings
 
     if worklists_dir:
         os.makedirs(worklists_dir, exist_ok=True)
+    merge_outputs = {}
+    if worklists_dir and "merge" in tasks:
+        # A wing can cross the room-split threshold in either direction.
+        cache = os.path.join(worklists_dir, ".survey")
+        if os.path.isdir(cache):
+            for name in os.listdir(cache):
+                if name.startswith("merge.") and name.endswith(".json"):
+                    wing_scope = ".".join(name.split(".", 2)[:2])
+                    merge_outputs.setdefault(wing_scope, []).append(name)
 
-    collected = {}
+    options = dict(tau=tau, min_support=min_support, v_min=v_min, age_floor_days=age_floor_days)
+    snapshot = {}
+
+    def once(name, read):
+        # A failed full scan blocks dependent scopes, never authorizes an empty set.
+        if name not in snapshot:
+            try:
+                snapshot[name] = read(palace)
+            except Exception as exc:
+                snapshot[name] = RuntimeError(f"{name} unavailable: {exc}")
+        if isinstance(snapshot[name], Exception):
+            raise RuntimeError(str(snapshot[name]))
+        return snapshot[name]
+
+    def scan(task, wing, room):
+        if task == "induce-rules":
+            return {"rules": induce(palace, min_support=min_support)}
+        inputs = {}
+        if task in {"merge", "prune"}:
+            inputs["protected"] = once("protection", dream_harvest.live_protected_drawer_ids)
+        if task == "merge":
+            return dream_harvest.harvest_merge_worklist(palace, wing=wing, room=room, tau=tau, **inputs)
+        if task == "prune":
+            inputs["degrees"] = once("KG", dream_palace.kg_protection_degree)
+        return harvest(task, palace, wing=wing, **options, **inputs)
+
+    def unit(task, wing, room=None):
+        scope = _scope_name(task, wing, room)
+        name = scope + ".json"
+        key = [1, os.path.realpath(palace), task, wing, room, options]
+        start = time.monotonic()
+        status = "unverified"
+        try:
+            output = os.path.join(worklists_dir, name) if worklists_dir else None
+            if output:
+                _block_previous(worklists_dir, name, task)
+            wl, reused = _checkpoint(worklists_dir, name, key, resume, lambda: scan(task, wing, room))
+            if worklists_dir and task != "reflect" and (wing is None or count(wl) or os.path.isfile(output)):
+                _dump(worklists_dir, name, wl)
+            status = "resumed" if reused else "ok"
+            return wl
+        except Exception as exc:
+            unverified.append(dict(scope=scope, task=task, wing=wing, room=room, error=str(exc)))
+            return None
+        finally:
+            elapsed = round(time.monotonic() - start, 3)
+            timings.append(dict(scope=scope, seconds=elapsed, status=status))
+            print(f"{scope}: {status} ({elapsed:.3f}s)", file=sys.stderr, flush=True)
+
     for task in tasks:
         if task == "induce-rules":
-            collected[task] = induce(palace, min_support=min_support)
-            if worklists_dir:
-                _dump(worklists_dir, "induce-rules.json", {"rules": collected[task]})
+            collected[task] = (unit(task, None) or {}).get("rules", [])
         elif task in PALACE_WIDE:
-            wl = harvest(task, palace, tau=tau, min_support=min_support,
-                         v_min=v_min, age_floor_days=age_floor_days)
-            collected[task] = wl
-            if worklists_dir:
-                _dump(worklists_dir, f"{task}.json", wl)
+            collected[task] = unit(task, None) or {}
         else:
             by_wing = {}
             for wing in review_wings if task == "procedural-review" else wings:
-                wl = harvest(task, palace, wing=wing, tau=tau, min_support=min_support,
-                             v_min=v_min, age_floor_days=age_floor_days)
-                by_wing[wing] = wl
-                if worklists_dir and count(wl):
-                    _dump(worklists_dir, f"{task}.{wing}.json", wl)
+                if task == "merge":
+                    try:
+                        for name in merge_outputs.get(_scope_name(task, wing), []):
+                            _block_previous(worklists_dir, name, task)
+                        rooms = dream_palace.merge_survey_rooms(palace, wing)
+                    except Exception as exc:
+                        unverified.append(dict(scope=_scope_name(task, wing), task=task,
+                                               wing=wing, room=None, error=str(exc)))
+                        continue
+                    # Only combine counts/examples. Adoption must re-harvest the original room.
+                    by_wing[wing] = {"items": []}
+                    for room in rooms:
+                        wl = unit(task, wing, room)
+                        if wl is not None:
+                            by_wing[wing]["items"].extend(wl["items"])
+                    continue
+                wl = unit(task, wing)
+                if wl is not None:
+                    by_wing[wing] = wl
+            if task == "reflect":
+                _budget_reflections(by_wing)
+                if worklists_dir:
+                    for wing, wl in by_wing.items():
+                        name = _scope_name(task, wing) + ".json"
+                        if count(wl) or os.path.isfile(os.path.join(worklists_dir, name)):
+                            _dump(worklists_dir, name, wl)
             collected[task] = by_wing
 
-    return build_report(palace, wings, collected, n=n)
+    return dict(build_report(palace, wings, collected, n=n), timings=timings, unverified=unverified)
 
 
 def _dump(directory: str, name: str, obj) -> None:
-    with open(os.path.join(directory, name), "w", encoding="utf-8") as fh:
-        json.dump(obj, fh, indent=2, ensure_ascii=False)
+    with tempfile.NamedTemporaryFile("w", dir=directory, encoding="utf-8", delete=False) as fh:
+        try:
+            json.dump(obj, fh, indent=2, ensure_ascii=False)
+            fh.close()
+            os.replace(fh.name, os.path.join(directory, name))
+        finally:
+            if os.path.exists(fh.name):
+                os.unlink(fh.name)
 
 
 def main(argv: list | None = None) -> int:
@@ -318,10 +500,13 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--examples", type=int, default=3, help="Max examples per task (default 3)")
     ap.add_argument("--worklists-dir", default=None,
                     help="Optional dir to dump non-empty worklists for later adjudication")
+    ap.add_argument("--resume", action="store_true", help="Reuse successful matching survey checkpoints")
     ap.add_argument("--out", default=None, help="Write the full report JSON to this path")
     ap.add_argument("--format", choices=["summary", "json", "both"], default="summary",
                     help="Output format (default summary)")
     args = ap.parse_args(argv)
+    if args.resume and not args.worklists_dir:
+        ap.error("--resume requires --worklists-dir")
 
     tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
     wings = [w.strip() for w in args.wings.split(",") if w.strip()] if args.wings else None
@@ -335,7 +520,7 @@ def main(argv: list | None = None) -> int:
         effective_palace, wings=wings, tasks=tasks, tau=args.tau,
         min_support=args.min_support, v_min=args.v_min,
         age_floor_days=args.age_floor_days, n=args.examples,
-        worklists_dir=args.worklists_dir,
+        worklists_dir=args.worklists_dir, resume=args.resume,
     )
 
     if args.out:
@@ -345,7 +530,7 @@ def main(argv: list | None = None) -> int:
         print(summarize_report(report))
     if args.format in ("json", "both"):
         print(json.dumps(report, indent=2, ensure_ascii=False))
-    return 0
+    return 1 if report["unverified"] else 0
 
 
 if __name__ == "__main__":

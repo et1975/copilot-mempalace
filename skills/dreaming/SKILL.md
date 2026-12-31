@@ -38,8 +38,10 @@ into a stream of per-phase approval prompts.
   1. **Harvest everything once** with the read-only survey, dumping worklists:
      `dream_survey.py --palace <p> --worklists-dir <dir>` (all tasks × wings in
      one process — see "Fast reconnaissance" below).
-  2. **Adjudicate** the dumped worklists in-context; write `decisions.json`.
-  3. **Adopt + verify in one call**: `dream_adopt.py --palace <p> --decisions
+  2. **Adjudicate** the dumped worklists in-context; save a separate decisions
+     file per worklist, including reasons for skips. Check coverage below.
+  3. **Queue approved merge/prune work** for attended maintenance. For other
+     authorized tasks, **adopt + verify**: `dream_adopt.py --palace <p> --decisions
      <d> --verify` (optionally `--archive-file <f>`). `--verify` re-harvests the
      same scope after adopting and prints the residual count, so you do not run a
      separate verify command. Use `--dry-run` only when a human wants to preview
@@ -90,12 +92,18 @@ tables below are shorthand for `"$MPY" "$DREAM_SCRIPTS/<name>"`.
 > `contradiction, induce-rules, pattern, reflect, merge, prune, procedural-review`.
 > The procedural pass discovers wings from the hub's `procedural` room.
 >
-> If a wing exceeds **512 physical rows** (including chunks and protected
-> drawers), its merge scan stops the survey. Survey accepts `--wings` but
-> not `--room`. Run the other tasks with
-> `--tasks contradiction,induce-rules,pattern,reflect,prune,procedural-review`,
-> then run `dream_harvest.py --task merge --palace <p> --wing <w> --room <r> --out worklist.json`
-> separately for each room. Report any oversized room as unverified.
+> Use a fresh `--worklists-dir` per survey. After interruption, repeat with
+> `--resume` and the same directory. Successful matching checkpoints (including
+> empty scopes) are reused, not refreshed. Timings go to stderr. Exit 1 means
+> partial coverage: inspect `unverified` before interpreting totals. Never
+> treat a failed scope as empty or adopt files from `.survey/`.
+>
+> Never call `mempalace_find_duplicates` without a wing. Above **512 physical
+> rows** (including chunks and protected drawers), the survey splits merge by
+> room. Keep each room's worklist separate for adoption and verification.
+> Oversized rooms stay unverified; other rooms and tasks continue.
+> Survey reflect clusters need three distinct drawers, with at most three
+> seeds per wing and 50 overall by score. Pattern recurrence is separate.
 >
 > **Legacy read boundary:** "read-only" here means no adoption, not a universal
 > filesystem guarantee. Existing collection opens and KG premise loading can
@@ -114,17 +122,19 @@ tables below are shorthand for `"$MPY" "$DREAM_SCRIPTS/<name>"`.
 | 4 | Adopt | script | `dream_adopt.py --palace <p> --decisions decisions.json [--verify]` (merge: add merged/delete originals; contradiction: soft-invalidate stale KG facts; pattern: add surfaced lessons only; prune: archive to JSONL then delete; procedural-review: append confidence verdict or pending proposal only) |
 | 5 | Verify | script | Pass `--verify` to Phase 4 to re-harvest the same scope. For a report-only merge check, run `dream_verify.py --palace <p> --wing <w> --room <r> --tau 0.9 --strict` with the original scope and threshold. Residuals can include intentionally skipped items. |
 
-For an *attended* run, `dream_adopt.py --dry-run` first previews the exact
-writes. For an *unattended* dream (the default), skip the separate dry-run and
-adopt with `--verify` in one call, subject to each task's authority limits.
-Destructive merge/prune requires [exclusive maintenance](references/procedural.md#storage-and-support-boundary);
-never stop a live hub or bypass protection to run unattended.
+**Unattended dreams never delete.** For reviewed and approved merge/prune
+work, use `dream_adopt.py --palace <p> --decisions decisions.json --queue pending.json`
+with a new file in the session workspace. Report it as queued, not adopted.
+An attended operator previews `--decisions pending.json --dry-run` while
+the hub is running, then arranges [exclusive maintenance](references/procedural.md#storage-and-support-boundary)
+before applying `--decisions pending.json --offline --verify`. Never stop a
+live hub or bypass protection to run unattended.
 
-For add-only pattern or reflect adoption while the local hub is running, pass
-`--mcp-hub`. It uses the bound palace's writable hub without falling back to a
-local writer. It refuses reflect `connect` decisions because tunnel failure can
-require a drawer rollback. If the hub cannot confirm a write, reconcile what
-landed before retrying.
+`--mcp-hub` supports add-only **legacy pattern** decisions. Do not combine
+it with `--verify` or `--dry-run`. Current pattern harvests produce reflect
+worklists: never relabel these as pattern. Reflect needs local source and
+novelty checks, and `connect` can require rollback. Defer those writes
+until local access is safe. Reconcile unconfirmed writes before retrying.
 
 Wing and ordinary drawer reads use bounded pages; paging is not a snapshot of a
 changing palace. Reflection and prune redundancy compare vectors in blocks,
@@ -178,6 +188,16 @@ before the sanctioned delete; `--archive-file` sets the path for either (default
 
 ## Phase 2 — how you adjudicate (the cognitive step)
 
+Record a decision for **every** reviewed item, including a specific nonblank
+`reason` for each `skip`. A null or absent decision means pending, not skipped.
+Run `dream_decide.py --worklist decisions.json --check` before reporting a
+review complete. This checks accounting, not evidence or permission to adopt.
+Preserve unreviewed items and report partial coverage.
+For a common rationale use `dream_decide.py --worklist worklist.json --only
+<ids> --action skip --reason "<why>" --out decisions.json`. Procedural review
+keeps its exact skip object and records `skip_reasons` by rule ID at the
+worklist root.
+
 For each `"kind": "merge"` item in `worklist.json`, read the `members[].text`
 (near-duplicate drawers, cosine ≥ `tau`) and set `item["decision"]`:
 
@@ -191,7 +211,7 @@ For each `"kind": "merge"` item in `worklist.json`, read the `members[].text`
   Default `wing`/`room`/`supersedes` come from the item if you omit them.
 - **Skip** — the members only *look* similar but shouldn't be merged:
   ```json
-  {"action": "skip"}
+  {"action": "skip", "reason": "The two entries describe different deployments."}
   ```
 
 Honour the worklist's `instructions` if present (focus areas, what to preserve,
@@ -210,7 +230,7 @@ multi-valued.
   If you omit `invalidate`, adoption invalidates every candidate except `keep`.
 - **Legitimately multi-valued or uncertain** — do not revise the KG:
   ```json
-  {"action": "skip"}
+  {"action": "skip", "reason": "Both dependencies are current."}
   ```
 
 Examples: `lives_in` and `status_is` are usually functional; `knows` and
@@ -233,7 +253,7 @@ support a generalizable rule across at least `min_support` **distinct**
 - **Skip** — unsupported, too specific, already covered, or not actually
   generalizable:
   ```json
-  {"action": "skip"}
+  {"action": "skip", "reason": "The existing lesson already covers these sessions."}
   ```
 
 Anti-proliferation discipline: never surface an unsupported generalization, and
@@ -381,11 +401,15 @@ there is no separate skill.
 - `tension` — surface a contradiction or tradeoff between premises.
 - `shared_constraint` — identify a common constraint or limiting factor across premises.
 
-**Grounding discipline (kind-specific):**
+**Grounding discipline (kind-specific):** Harvest returns **undrafted seeds**,
+not failed reflections. Inspect `dream_show.py --worklist worklist.json --full`.
+Use `draft.premises` as a scratch template; only `decision` is actionable.
+Draft the insight first, then check its grounding. Never score a null decision
+as a quote failure.
 
-- All kinds **except** `converge`: each candidate must have >=2 member drawers
-  with exact-substring quote premises (`evidence.premises[].quote` is a literal
-  substring of `evidence.premises[].drawer_id`'s text). No quotes ⇒ reject.
+- All kinds **except** `converge`: each proposed `surface` decision must cite
+  >=2 member drawers. Each `decision.premises[].quote` must be a literal
+  substring of the named `drawer_id`'s text. No quotes ⇒ reject the draft.
 - `converge` only: grounding is **recurrence** over the worklist's declared
   `min_support` distinct original sessions (at least two); adoption re-reads
   those sources and hashes. Three is required for separate procedural
@@ -393,8 +417,8 @@ there is no separate skill.
 
 **Admission gates:**
 
-1. **Structural**: coverage (at least 2 premises, kind-appropriate grounding) +
-   top-K cap per seed cluster.
+1. **Structural**: member coverage and a ranked seed limit, before drafting.
+   Check kind-specific grounding on the proposed decision, not the seed.
 2. **Novelty**: cosine distance to nearest existing drawer ≥ threshold (default
    0.15). Merge handles near-duplicates; reflect must add something net-new.
 3. **Review-before-adopt**: every reflect candidate is adjudicated by the agent
