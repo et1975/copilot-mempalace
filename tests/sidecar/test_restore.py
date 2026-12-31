@@ -93,6 +93,21 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(state_to_dict(log.state), before)
         self.assertIsNone(log.historical_outcome(old["epoch_id"], fixtures.uid(20)))
 
+    def test_stage_activates_legacy_only_authority_without_rewriting_history(self):
+        self.fixture.store_legacy_prefix(fixtures.OTHER)
+        self.logs = self.restore.read_task_logs(self.data)
+        before = deepcopy(self.logs[fixtures.OTHER])
+
+        result = self.prepare(expected_authorities=[fixtures.AUTHORITY, fixtures.OTHER])
+        after = self.restore.read_task_logs(self.data)[fixtures.OTHER]
+
+        self.assertTrue(result["publishable"])
+        self.assertIsNotNone(after.epoch_id)
+        self.assertEqual(state_to_dict(after.state), state_to_dict(before.state))
+        self.assertEqual(after.history[:-1], before.history)
+        self.assertEqual(after.history[-1]["disposition"], "activated")
+        self.assertEqual(after.outcomes, {})
+
     def test_restore_ignores_missing_or_discarded_future_sidecar_files(self):
         outside = self.fixture.root / "future"
         outside.mkdir()

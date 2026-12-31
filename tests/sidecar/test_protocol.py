@@ -1,5 +1,6 @@
 from copy import deepcopy
 import unittest
+from uuid import UUID, uuid5
 
 from mempalace_tasks.codec import canonical_json, payload_hash
 from mempalace_tasks.model import DomainError, state_to_dict
@@ -23,7 +24,7 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             make_proposal(LogState(AUTHORITY), genesis(), NOW)
 
-    def test_obsolete_v1_envelope_is_rejected_not_replayed_or_fenced(self):
+    def test_legacy_envelope_with_epoch_metadata_is_rejected(self):
         legacy = deepcopy(self.genesis)
         legacy.pop("epoch_id", None)
         legacy["schema_version"] = 1
@@ -33,6 +34,46 @@ class ProtocolTests(unittest.TestCase):
         for log in (LogState(AUTHORITY), deepcopy(self.log)):
             with self.subTest(activated=log.epoch_id is not None), self.assertRaises(ProtocolError):
                 fold_record(log, event)
+
+    def test_legacy_frames_after_activation_cannot_change_active_state(self):
+        proposal = self.proposal()
+        legacy = {key: value for key, value in proposal.items() if key != "epoch_id"}
+        legacy["schema_version"] = 1
+        legacy["payload_hash"] = payload_hash(legacy)
+        event = raw(proposal, 2)
+        event["body"] = canonical_json(legacy)
+        event["metadata"].pop("epoch_id")
+
+        fold_record(self.log, event)
+
+        self.assertEqual(self.log.history[-1]["disposition"], "stale")
+        self.assertEqual(self.log.domain_head, "evt-000001")
+        self.assertEqual(self.log.state.tasks, {})
+        self.assertNotIn(uid(2), self.log.outcomes)
+        with self.assertRaises(ProtocolError):
+            make_settlement(legacy)
+
+    def test_legacy_settlement_replays_before_activation_with_original_identity(self):
+        proposal = self.proposal()
+        legacy = {key: value for key, value in proposal.items() if key != "epoch_id"}
+        legacy["schema_version"] = 1
+        legacy["payload_hash"] = payload_hash(legacy)
+        settlement = make_settlement(proposal)
+        control = {**settlement, "schema_version": 1, "proposal_hash": legacy["payload_hash"]}
+        control.pop("epoch_id")
+        control["control_id"] = str(uuid5(
+            UUID(AUTHORITY), f"mptask.settle:{uid(2)}:{legacy['payload_hash']}"))
+        control["payload_hash"] = payload_hash(control)
+        log = LogState(AUTHORITY)
+        for index, payload, routing in ((1, control, settlement), (2, legacy, proposal)):
+            event = raw(routing, index)
+            event["body"] = canonical_json(payload)
+            event["metadata"].pop("epoch_id")
+            fold_record(log, event)
+
+        self.assertEqual(log.outcomes[uid(2)]["outcome"], "abandoned")
+        self.assertEqual(log.domain_ordinal, 0)
+        self.assertEqual(log.history[-1]["disposition"], "abandoned")
 
     def test_historical_lookup_rejects_null_epoch(self):
         with self.assertRaises(DomainError) as caught:
@@ -209,7 +250,6 @@ class ProtocolTests(unittest.TestCase):
                     "command_hash": proposal["command_hash"],
                     "proposal_hash": proposal["payload_hash"], "task_ids": proposal["task_ids"],
                 }
-                from uuid import UUID, uuid5
                 control["control_id"] = str(uuid5(UUID(AUTHORITY),
                     f"mptask.settle:{EPOCH}:{uid(2)}:{proposal['payload_hash']}"))
                 control["payload_hash"] = payload_hash(control)

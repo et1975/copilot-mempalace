@@ -2,8 +2,8 @@
 
 LogState belongs to one serialized owner. fold_record mutates it only after an
 entire record validates and returns it for convenience. Consumers must receive
-a detached copy, never the owner's mutable instance. Only v2 envelopes are
-supported; None means no accepted activation, not an implicit request scope.
+a detached copy, never the owner's mutable instance. V1 history has an implicit
+pre-activation scope; new envelopes always require an explicit v2 epoch.
 """
 
 from copy import copy, deepcopy
@@ -145,7 +145,8 @@ def make_proposal(log, command, now):
 
 
 def _control_id(authority_id, command_id, proposal_hash, epoch_id):
-    return str(uuid5(UUID(authority_id), f"mptask.settle:{epoch_id}:{command_id}:{proposal_hash}"))
+    scope = "" if epoch_id is None else f"{epoch_id}:"
+    return str(uuid5(UUID(authority_id), f"mptask.settle:{scope}{command_id}:{proposal_hash}"))
 
 
 def make_settlement(proposal):
@@ -161,7 +162,7 @@ def make_settlement(proposal):
                                             proposal["payload_hash"], proposal["epoch_id"])})
 
 
-def _validate_payload(payload, authority_id):
+def _validate_payload(payload, authority_id, *, allow_legacy=False):
     try:
         encoded = canonical_json(payload)
         _require(type(payload) is dict, "Protocol payload must be an object")
@@ -170,15 +171,20 @@ def _validate_payload(payload, authority_id):
                  and record_type in {"mptask.command", "mptask.settle", "mptask.epoch"},
                  "Unknown record type")
         version = payload.get("schema_version")
-        _require(type(version) is int and version == 2, "Unsupported protocol schema")
+        legacy = allow_legacy and type(version) is int and version == 1
+        _require(type(version) is int and (version == 2 or (legacy and record_type != "mptask.epoch")),
+                 "Unsupported protocol schema")
         if record_type == "mptask.epoch":
             expected = _EPOCH
         else:
-            expected = (_PROPOSAL if record_type == "mptask.command" else _SETTLEMENT) | {"epoch_id"}
+            expected = _PROPOSAL if record_type == "mptask.command" else _SETTLEMENT
+            if not legacy:
+                expected = expected | {"epoch_id"}
         _require(set(payload) == expected, "Missing or unknown protocol fields")
         identifier(payload["authority_id"], "authority_id")
         _require(payload["authority_id"] == authority_id, "Foreign authority")
-        identifier(payload["epoch_id"], "epoch_id")
+        if not legacy:
+            identifier(payload["epoch_id"], "epoch_id")
         _require(type(payload["payload_hash"]) is str
                  and _HASH.fullmatch(payload["payload_hash"]) is not None, "Malformed hash")
         _require(payload_hash(payload) == payload["payload_hash"], "Payload hash mismatch")
@@ -240,7 +246,7 @@ def _validate_payload(payload, authority_id):
             identifier(payload["control_id"], "control_id")
             _require(payload["control_id"] == _control_id(
                 authority_id, payload["command_id"], payload["proposal_hash"],
-                payload["epoch_id"]),
+                payload.get("epoch_id")),
                 "Unstable settlement identity")
     except DomainError as error:
         raise ProtocolError("invariant_violation", "Invalid protocol value",
@@ -282,7 +288,7 @@ def _decode_raw(log, raw):
         _require(len(raw["body"].encode("utf-8")) <= MAX_PAYLOAD_BYTES, "Oversized raw body")
         payload = json.loads(raw["body"], object_pairs_hook=_pairs, parse_float=_invalid_number,
                              parse_constant=_invalid_number)
-        _validate_payload(payload, log.authority_id)
+        _validate_payload(payload, log.authority_id, allow_legacy=True)
         identity = "activation_id" if payload["record_type"] == "mptask.epoch" else "command_id"
         _require(raw["type"] == payload["record_type"]
                  and raw["correlation_id"] == payload[identity], "Raw routing mismatch")
@@ -290,8 +296,11 @@ def _decode_raw(log, raw):
                  and raw["metadata"].get("authority_id") == log.authority_id
                  and raw["metadata"].get(identity) == payload[identity],
                  "Raw metadata mismatch")
-        _require(raw["metadata"].get("epoch_id") == payload["epoch_id"],
-                 "Raw epoch metadata mismatch")
+        if payload["schema_version"] == 2:
+            _require(raw["metadata"].get("epoch_id") == payload["epoch_id"],
+                     "Raw epoch metadata mismatch")
+        else:
+            _require("epoch_id" not in raw["metadata"], "Legacy record has epoch metadata")
         _require(len(canonical_json(raw["metadata"]).encode("utf-8")) <= 64 * 1024,
                  "Oversized raw metadata")
         return payload
@@ -352,7 +361,7 @@ def fold_record(log, raw_event):
     payload = _decode_raw(log, raw_event)
     if payload["record_type"] == "mptask.epoch":
         return _fold_epoch(log, raw_event, payload)
-    epoch_id = payload["epoch_id"]
+    epoch_id = payload.get("epoch_id")
     command_id = payload["command_id"]
     if epoch_id != log.epoch_id:
         history = {"record_seq": len(log.history) + 1, "event_id": raw_event["id"],

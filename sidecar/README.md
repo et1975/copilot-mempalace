@@ -933,11 +933,12 @@ unsafe work can be repeated.
 
 ### Supported data and administration
 
-Only the current schema-2 configuration and epoch-bound journal envelopes are
-accepted. The original experimental authority, schema-1 configuration and
-pre-epoch journal formats have no compatibility or migration path. Unsupported
-records fail explicitly; they are never silently skipped or replaced with a new
-authority. Removing this code does not delete stored palace records.
+Configuration and new journal writes require schema 2. Replay validates
+schema-1 command and settlement records in their original format. Those records
+affect task state only before the first accepted epoch activation; later
+schema-1 records are audit-only. Replay does not rewrite records or authorize
+pre-epoch requests. The original experimental authority and schema-1
+configuration are not supported. Invalid or unknown records fail explicitly.
 
 With all other owners stopped, `mempalace-tasks reconcile --config CONFIG`
 is exclusive **mutating** administration, not inspection; it also opens a new

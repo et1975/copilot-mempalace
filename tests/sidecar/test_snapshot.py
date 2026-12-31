@@ -69,8 +69,9 @@ def create(number, **fields):
 def raw_record(payload, number):
     authority = payload["authority_id"]
     identity = "activation_id" if payload["record_type"] == "mptask.epoch" else "command_id"
-    metadata = {"authority_id": authority, identity: payload[identity],
-                "epoch_id": payload["epoch_id"]}
+    metadata = {"authority_id": authority, identity: payload[identity]}
+    if "epoch_id" in payload:
+        metadata["epoch_id"] = payload["epoch_id"]
     return {
         "id": f"evt-{number:06}", "seq": number, "type": payload["record_type"],
         "stream": f"mptask/{authority}", "room": "tasks", "from_agent": "mempalace-tasks",
@@ -133,6 +134,18 @@ class SnapshotTests(unittest.TestCase):
         if log.epoch_id is None:
             self.append(make_epoch(log, uid(9001), uid(9002), NOW), log=log)
         return self.append(make_proposal(log, cmd, NOW), log=log)
+
+    def store_legacy_prefix(self, authority=AUTHORITY):
+        producer = LogState(authority)
+        fold_record(producer, raw_record(make_epoch(producer, uid(8001), uid(8002), NOW), 0))
+        for cmd in (genesis(), create(2)):
+            payload = make_proposal(producer, cmd, NOW)
+            fold_record(producer, raw_record(payload, self.next_row))
+            payload.pop("epoch_id")
+            payload["schema_version"] = 1
+            payload["payload_hash"] = payload_hash(payload)
+            self.store(raw_record(payload, self.next_row))
+            self.next_row += 1
 
     def graph(self):
         self.send(genesis())
@@ -213,6 +226,20 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(authority["task_count"], 4)
         self.assertEqual(authority["tasks"][second]["title"], "Current epoch task")
         self.assertEqual(authority["tasks"][first]["hold_reason"], "operator review")
+
+    def test_snapshot_replays_legacy_prefix_and_preserves_original_journal(self):
+        self.store_legacy_prefix()
+        activation = make_epoch(LogState(AUTHORITY), uid(100), uid(200), NOW)
+        self.store(raw_record(activation, self.next_row))
+        before = self.image()
+
+        authority = self.verify(expected_authorities=[AUTHORITY])["authorities"][AUTHORITY]
+
+        self.assertEqual(authority["epoch_id"], uid(100))
+        self.assertEqual(authority["domain_ordinal"], 2)
+        self.assertEqual(authority["raw_record_count"], 3)
+        self.assertEqual([task["title"] for task in authority["tasks"].values()], ["Task 2"])
+        self.assertEqual(self.image(), before)
 
     def test_notes_keep_full_source_content_hashes_and_external_references(self):
         first, _ = self.graph()
