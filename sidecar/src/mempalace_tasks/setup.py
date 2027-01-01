@@ -173,6 +173,53 @@ def configure(command, args):
         staging.rmdir()
 
 
+def _registration_options(value):
+    supported = {
+        "type",
+        "command",
+        "args",
+        "tools",
+        "enabled",
+        "env",
+        "headers",
+        "source",
+        "timeout",
+        "description",
+    }
+    require(
+        not value.keys() - supported
+        and value.get("env") in (None, {})
+        and value.get("headers") in (None, {}),
+        "custom_registration",
+    )
+    require(
+        value.get("enabled", True) is True and value.get("tools") == ["*"],
+        "restricted_registration",
+    )
+
+
+def _user_registration(value):
+    # CLI 1.0.129 omits the transport from `mcp get` for local servers.
+    require(value.get("source") == "user", "registration_mismatch")
+    home = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
+    try:
+        data = platform.read_regular(home / "mcp-config.json")
+    except platform.PlatformError:
+        raise SetupError("registration_mismatch") from None
+    servers = document(data, "registration_mismatch").get("mcpServers")
+    require(type(servers) is dict, "registration_mismatch")
+    stored = servers.get("mempalace-tasks")
+    require(
+        type(stored) is dict
+        and stored.get("type") == "local"
+        and stored.get("source", "user") == "user"
+        and stored.get("command") == value.get("command")
+        and stored.get("args") == value.get("args"),
+        "registration_mismatch",
+    )
+    _registration_options(stored)
+
+
 def registration(task, copilot, args):
     result = copilot.run("mcp", "get", "mempalace-tasks", "--json")
     if result.returncode:
@@ -181,10 +228,7 @@ def registration(task, copilot, args):
         return False
     value = document(result.stdout).get("mempalace-tasks")
     require(type(value) is dict, "registration_query_failed")
-    supported = {"type", "command", "args", "tools", "enabled", "env", "headers",
-                 "source", "timeout", "description"}
-    require(not value.keys() - supported and value.get("env") in (None, {})
-            and value.get("headers") in (None, {}), "custom_registration")
+    _registration_options(value)
     prefix = list(task.argv[1:])
     variants = [
         ["mcp", "--config", args.config],
@@ -193,11 +237,15 @@ def registration(task, copilot, args):
         ["mcp", "--config", args.config, "--timeout", "60s"],
         ["mcp", "--timeout", "60s", "--config", args.config],
     ]
-    require(value.get("type") == "local" and value.get("command") == task.argv[0]
-            and value.get("args") in [prefix + variant for variant in variants],
-            "registration_mismatch")
-    require(value.get("enabled", True) is True and value.get("tools") == ["*"],
-            "restricted_registration")
+    require(
+        value.get("command") == task.argv[0]
+        and value.get("args") in [prefix + variant for variant in variants],
+        "registration_mismatch",
+    )
+    if "type" not in value:
+        _user_registration(value)
+    else:
+        require(value["type"] == "local", "registration_mismatch")
     return True
 
 
