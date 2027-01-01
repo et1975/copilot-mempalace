@@ -202,6 +202,7 @@ def deployment(tmp_path, monkeypatch):
     (tmp_path / "registrations.json").write_text(json.dumps({"unrelated": {"env": {"KEEP": "yes"}}}))
     monkeypatch.setenv("PATH", str(binary) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("SETUP_FIXTURE_ROOT", str(tmp_path))
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
     monkeypatch.setenv("SETUP_SIDECAR_SOURCE", str(REPOSITORY / "sidecar" / "src"))
     monkeypatch.setenv("PYTHONPATH", str(REPOSITORY / "sidecar" / "src"))
     config = tmp_path / "private" / "config.json"
@@ -333,6 +334,56 @@ def test_enable_order_and_idempotence(deployment):
     assert snapshot(root) == before
     assert not any(call[1] in ("init", "start") for call in calls(deployment)[offset:])
     assert json.loads((root / "registrations.json").read_text())["unrelated"] == {"env": {"KEEP": "yes"}}
+
+
+@pytest.mark.parametrize(
+    "reported, stored",
+    [
+        ({"source": "user"}, {}),
+        ({"source": "workspace"}, {}),
+        ({}, {}),
+        ({"source": "user", "type": None}, {}),
+        ({"source": "user", "type": "http"}, {}),
+        ({"source": "user"}, None),
+        ({"source": "user"}, {"type": "http"}),
+        ({"source": "user"}, {"command": "other"}),
+        ({"source": "user"}, {"args": []}),
+        ({"source": "user"}, {"tools": []}),
+        ({"source": "user"}, {"enabled": False}),
+        ({"source": "user"}, {"env": {"TOKEN": "SECRET-DO-NOT-PRINT"}}),
+    ],
+)
+def test_cli_transport_requires_matching_user_registration(
+    deployment, reported, stored
+):
+    ready(deployment)
+    root, _ = deployment
+    path = root / "registrations.json"
+    registrations = json.loads(path.read_text())
+    entry = registrations["mempalace-tasks"]
+    if stored is not None:
+        local = entry.copy()
+        del local["enabled"]
+        disk = {"mcpServers": {"mempalace-tasks": {**local, **stored}}}
+        (root / "mcp-config.json").write_text(json.dumps(disk))
+    del entry["type"]
+    entry.update(reported)
+    path.write_text(json.dumps(registrations))
+    before = snapshot(root)
+    offset = len(calls(deployment))
+    ok = reported == {"source": "user"} and stored == {}
+    summary = invoke(deployment, "check", ok=ok)
+    assert snapshot(root) == before
+    if ok:
+        assert summary["registration_verified"] is True
+    else:
+        assert summary["phase"] == "preflight"
+        assert summary["code"] in {
+            "registration_mismatch",
+            "restricted_registration",
+            "custom_registration",
+        }
+        assert not any(call[1] == "connect" for call in calls(deployment)[offset:])
 
 
 def test_enable_without_initialize_never_creates_genesis(deployment):

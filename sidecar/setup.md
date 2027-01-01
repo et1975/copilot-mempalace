@@ -192,6 +192,13 @@ you still need. If you intentionally replace that registration, remove only
 that named entry through Copilot's MCP manager, then rerun
 `enable --register-copilot`. The helper never overwrites custom commands,
 arguments or restricted tool selections.
+
+When `copilot mcp get --json` omits `type` (Copilot CLI 1.0.129), setup
+requires a user-scoped result and verifies the same command and arguments
+against an explicit `local` entry in `$COPILOT_HOME/mcp-config.json`
+(default `~/.copilot/mcp-config.json`). Both entries must pass the usual
+tool and customization checks. Setup never edits this file directly.
+
 New registrations include `--timeout 60s` to give the task frontend more time
 to connect and complete requests while the owner verifies journal freshness.
 This is a timeout mitigation, not a startup or replay performance fix; an
